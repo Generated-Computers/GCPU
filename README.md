@@ -26,28 +26,13 @@
   <a href="docs/RUNNING.md"><b>Documentation</b></a>
 </p>
 
-> **New: GPU-only mode.** `AGENTD_GPU_ONLY=1` (`run_gcpu.py --gpu-only`) switches the host jail off. A tool call
-> runs on the GPU or gets the answer `not available on this GPU system: <program>`. It never falls back to the
-> CPU. On our 100 test-verified coding tasks, GPU-only GCPU passed 64/100 in its first run, against 66.0/100
-> (mean of 3) with the jail and 66.3/100 for vLLM with a host agent loop (same model, same agent). 95% of tool calls ran on the GPU; the
-> other 5% were answered `not available`, and none ran on the CPU.
+## The console
 
-> **New: Python on the GPU.** `python3` is real, unmodified CPython 3.12, with its standard library and sqlite3.
-> It runs in `rvvm`, our RISC-V virtual machine, inside the agent runtime on the GPU. Each call starts from a
-> snapshot of a warmed-up interpreter. Its outputs match a native CPython 3.12 on 68 of 74 test commands from
-> the benchmark repos (the rest are temp-file names, timing, ctypes and subprocesses). A `unittest` run that
-> needs 12 M guest instructions takes 3.5 s on one A100 thread. A single GPU thread is a slow computer; we
-> measured why, and halved the time (see [vm/README.md](vm/README.md)).
+![GCPU console: live agent log](docs/img/console_log.png)
 
-> **New: the GPU shell grew up.** The bash subset now has the whole language (functions, arrays, `[[ ]]`,
-> arithmetic, here-docs, traps), plus `awk`, `jq`, `sed`, `od`/`xxd`, `md5sum`/`sha256sum` and `make`.
-> 218 of the 241 non-Python commands that agents used to send to the host jail now run on the GPU, byte for
-> byte the same as bash and GNU tools (make: 57/57 against GNU make 4.2).
-
-> **Experimental: git and a C compiler on the GPU.** `git` is a native GPU implementation that writes real git
-> repositories (`git fsck --strict` is clean). It matches git 2.50 on 129 of 131 differential cases; the other
-> two are the intended refusal of `git clone` (no network). `cc`/`gcc` is TinyCC, running in a 64-bit RISC-V
-> VM on the GPU: hello world compiles in 0.9 s, and the programs it builds run on the GPU too.
+The console shows everything the system does, in a 1280x800 text screen: agent turns and tool calls, GPU, memory,
+inference and agent runtime. People use it in a terminal or a browser; agents use the same commands as text
+(`gcpu_console.py --cmd ...`, `POST /console/cmd`). See [sandbox/py/console/README.md](sandbox/py/console/README.md).
 
 ## Why
 
@@ -96,14 +81,6 @@ Then:
   `GET /v1/agent/tasks/<id>/diff` for the changes as a `git diff`.
 - **From the console:** `gcpu_console.py --cmd "submit --repo ~/proj fix the failing test"`. Agents can drive the
   system through the console's text commands.
-
-## The console
-
-![GCPU console: live agent log](docs/img/console_log.png)
-
-The console shows everything the system does, in a 1280x800 text screen: agent turns and tool calls, GPU, memory,
-inference and agent runtime. People use it in a terminal or a browser; agents use the same commands as text
-(`gcpu_console.py --cmd ...`, `POST /console/cmd`). See [sandbox/py/console/README.md](sandbox/py/console/README.md).
 
 ## Measured (A100-SXM4-80GB, Qwen4-35B-A3B FP8, one GPU)
 
