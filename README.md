@@ -112,6 +112,8 @@ Details and methods: [core/README.md](core/README.md), [sandbox/README.md](sandb
 
 ## Work in progress
 
+Current state, results and next steps: [docs/STATUS.md](docs/STATUS.md).
+
 - **Faster `python3`.** A call takes seconds today; the JIT and a leaner guest image are next.
 - **Every tool call on the GPU.** 97.8% run on the GPU now. Next: associative arrays, the remaining `tar` and
   `find` options, `sqlite3`.
