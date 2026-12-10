@@ -29,6 +29,8 @@ struct SbxVar { uint8_t name[32]; uint32_t nlen; const uint8_t *val; uint32_t vl
 struct ShVar { const uint8_t *name; uint32_t nlen; const uint8_t *val; uint32_t vlen; uint32_t flags; };
 #define SHV_EXPORT 1u
 #define SHV_ARRAY 2u            // val: packed elements (u32 length, bytes)*, vlen = bytes
+#define SHV_ASSOC 4u            // val: packed pairs (u32 klen, kbytes, u32 vlen, vbytes)*, vlen = bytes
+#define SHV_ANY_ARR (SHV_ARRAY | SHV_ASSOC)
 struct ShAst;
 struct ShFunc { const uint8_t *name; uint32_t nlen; const ShAst *T; int node; };
 struct ShOpts { uint8_t e, u, pipefail, nullglob, noglob, x; };
@@ -78,6 +80,7 @@ struct SbxSh {
     const uint8_t *trap_exit; uint32_t ntrap_exit;   // trap ACTION EXIT of the running shell process (sbx_tools2b.h)
     SbxBuf *xerr;               // set -x: the stderr of the [[ ]] being traced
     uint64_t tmo_ns;            // `timeout DUR CMD` running: CMD's time budget in ns (0: none; python3 maps it to its budget)
+    const void *net;            // GPU network grant: the agent's SbxPolicy (sbx_net.h); 0: no GPU network for this shell
 };
 
 SBX_HD static inline void sh_utoa(int64_t v, uint8_t *t, uint32_t *n) {
@@ -181,6 +184,153 @@ SBX_HD static inline bool sh_arr_set(SbxSh *S, const uint8_t *name, uint32_t nn,
     }
     S->var[k].val = b; S->var[k].vlen = tot; S->var[k].flags = (S->var[k].flags & SHV_EXPORT) | SHV_ARRAY;
     return true;
+}
+// Associative arrays (declare -A): packed (u32 klen, kbytes, u32 vlen, vbytes)*; bash 5.0 FNV-1a bucket order.
+SBX_HD static inline uint32_t sh_assoc_fnv(const uint8_t *p, uint32_t n) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < n; i++) h = (h * 16777619u) ^ p[i];
+    return h;
+}
+SBX_HD static inline bool sh_assoc_get(const uint8_t *v, uint32_t vn, const uint8_t *key, uint32_t kn, SbxArg *out) {
+    uint32_t o = 0;
+    while (o + 4 <= vn) {
+        uint32_t kl; memcpy(&kl, v + o, 4); o += 4;
+        if (o + kl + 4 > vn) break;
+        const uint8_t *kp = v + o; o += kl;
+        uint32_t vl; memcpy(&vl, v + o, 4); o += 4;
+        if (o + vl > vn) break;
+        if (sbx_eq(kp, kl, key, kn)) { out->p = v + o; out->n = vl; return true; }
+        o += vl;
+    }
+    return false;
+}
+SBX_HD static inline long sh_assoc_len(const uint8_t *v, uint32_t vn) {
+    uint32_t o = 0; long cnt = 0;
+    while (o + 4 <= vn) {
+        uint32_t kl; memcpy(&kl, v + o, 4); o += 4 + kl;
+        if (o + 4 > vn) break;
+        uint32_t vl; memcpy(&vl, v + o, 4); o += 4 + vl;
+        cnt++;
+    }
+    return cnt;
+}
+SBX_HD static inline bool sh_assoc_init(SbxSh *S, const uint8_t *name, uint32_t nn, uint32_t flags) {
+    int k = sh_var_find(S, name, nn);
+    if (k >= 0) {
+        if (S->var[k].flags & SHV_ASSOC) { S->var[k].flags |= flags; return true; }
+        S->var[k].val = 0; S->var[k].vlen = 0; S->var[k].flags = (S->var[k].flags & SHV_EXPORT) | flags | SHV_ASSOC;
+        return true;
+    }
+    if (S->nvar >= SH_MAXVAR) { S->unsup = true; S->why = "too many shell variables"; return false; }
+    const uint8_t *nm = sh_hdup(S, name, nn);
+    if (!nm) return false;
+    k = S->nvar++; S->var[k].name = nm; S->var[k].nlen = nn;
+    S->var[k].val = 0; S->var[k].vlen = 0; S->var[k].flags = flags | SHV_ASSOC;
+    return true;
+}
+SBX_HD static SBX_NOINLINE bool sh_assoc_set_elem(SbxSh *S, const uint8_t *name, uint32_t nn,
+                                                  const uint8_t *key, uint32_t kn, const uint8_t *val, uint32_t vn, bool append) {
+    int k = sh_var_find(S, name, nn);
+    if (k < 0 || !(S->var[k].flags & SHV_ASSOC)) return false;
+    const uint8_t *old = S->var[k].val; uint32_t oldn = S->var[k].vlen;
+    // compute new total size (replacing existing key if found, else appending)
+    uint32_t tot = 0, o = 0; bool found = false;
+    while (o + 4 <= oldn) {
+        uint32_t kl; memcpy(&kl, old + o, 4);
+        const uint8_t *kp = old + o + 4;
+        uint32_t vl; memcpy(&vl, old + o + 4 + kl, 4);
+        if (sbx_eq(kp, kl, key, kn)) { tot += 4 + kl + 4 + (append ? vl + vn : vn); found = true; }
+        else tot += 4 + kl + 4 + vl;
+        o += 4 + kl + 4 + vl;
+    }
+    if (!found) tot += 4 + kn + 4 + vn;
+    uint8_t *b = sh_halloc(S, tot + 1);
+    if (!b) return false;
+    uint32_t w = 0; o = 0;
+    while (o + 4 <= oldn) {
+        uint32_t kl; memcpy(&kl, old + o, 4);
+        const uint8_t *kp = old + o + 4;
+        uint32_t vl; memcpy(&vl, old + o + 4 + kl, 4);
+        const uint8_t *vp = old + o + 4 + kl + 4;
+        if (sbx_eq(kp, kl, key, kn)) {
+            uint32_t nvl = append ? vl + vn : vn;
+            memcpy(b + w, &kl, 4); w += 4;
+            for (uint32_t i = 0; i < kl; i++) b[w++] = kp[i];
+            memcpy(b + w, &nvl, 4); w += 4;
+            if (append) for (uint32_t i = 0; i < vl; i++) b[w++] = vp[i];
+            for (uint32_t i = 0; i < vn; i++) b[w++] = val[i];
+        } else {
+            uint32_t rec = 4 + kl + 4 + vl;
+            for (uint32_t i = 0; i < rec; i++) b[w++] = old[o + i];
+        }
+        o += 4 + kl + 4 + vl;
+    }
+    if (!found) {
+        memcpy(b + w, &kn, 4); w += 4;
+        for (uint32_t i = 0; i < kn; i++) b[w++] = key[i];
+        memcpy(b + w, &vn, 4); w += 4;
+        for (uint32_t i = 0; i < vn; i++) b[w++] = val[i];
+    }
+    S->var[k].val = b; S->var[k].vlen = w;
+    return true;
+}
+SBX_HD static SBX_NOINLINE bool sh_assoc_del_elem(SbxSh *S, const uint8_t *name, uint32_t nn, const uint8_t *key, uint32_t kn) {
+    int k = sh_var_find(S, name, nn);
+    if (k < 0 || !(S->var[k].flags & SHV_ASSOC)) return false;
+    const uint8_t *old = S->var[k].val; uint32_t oldn = S->var[k].vlen;
+    uint8_t *b = sh_halloc(S, oldn + 1);
+    if (!b) return false;
+    uint32_t w = 0, o = 0;
+    while (o + 4 <= oldn) {
+        uint32_t kl; memcpy(&kl, old + o, 4);
+        const uint8_t *kp = old + o + 4;
+        uint32_t vl; memcpy(&vl, old + o + 4 + kl, 4);
+        uint32_t rec = 4 + kl + 4 + vl;
+        if (!sbx_eq(kp, kl, key, kn)) { for (uint32_t i = 0; i < rec; i++) b[w++] = old[o + i]; }
+        o += rec;
+    }
+    S->var[k].val = b; S->var[k].vlen = w;
+    return true;
+}
+// Collect keys or values of an associative array in bash 5.0's exact FNV-1a bucket order.
+SBX_HD static SBX_NOINLINE int sh_assoc_elems(SbxSh *S, const uint8_t *v, uint32_t vn, bool keys, SbxArg **out_el) {
+    int ne = (int)sh_assoc_len(v, vn);
+    SbxArg *el = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * (ne + 1));
+    if (!el) return -1;
+    *out_el = el;
+    if (ne == 0) return 0;
+    // Collect raw entries (insertion order)
+    SbxArg *ks = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * ne);
+    SbxArg *vs = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * ne);
+    uint32_t *hs = (uint32_t *)sbx_alloc(S->C->A, sizeof(uint32_t) * ne);
+    if (!ks || !vs || !hs) return -1;
+    uint32_t o = 0; int n = 0;
+    while (o + 4 <= vn && n < ne) {
+        uint32_t kl; memcpy(&kl, v + o, 4); o += 4;
+        ks[n].p = v + o; ks[n].n = kl; o += kl;
+        uint32_t vl; memcpy(&vl, v + o, 4); o += 4;
+        vs[n].p = v + o; vs[n].n = vl; o += vl;
+        hs[n] = sh_assoc_fnv(ks[n].p, ks[n].n);
+        n++;
+    }
+    // Bash 5.0 assoc_create(0): 128 buckets, doubles when nentries > nbuckets * 2; prepend to bucket chain.
+    uint32_t nb = 128;
+    while ((uint32_t)n > nb * 2) nb <<= 1;
+    uint32_t mask = nb - 1;
+    int *head = (int *)sbx_alloc(S->C->A, sizeof(int) * nb);
+    int *nxt = (int *)sbx_alloc(S->C->A, sizeof(int) * n);
+    if (!head || !nxt) return -1;
+    for (uint32_t b = 0; b < nb; b++) head[b] = -1;
+    for (int i = 0; i < n; i++) {
+        uint32_t b = hs[i] & mask;
+        nxt[i] = head[b];
+        head[b] = i;
+    }
+    int w = 0;
+    for (uint32_t b = 0; b < nb; b++) {
+        for (int idx = head[b]; idx >= 0; idx = nxt[idx]) el[w++] = keys ? ks[idx] : vs[idx];
+    }
+    return w;
 }
 
 SBX_HD static inline bool sh_num(const struct SbxArg &a, long *v);

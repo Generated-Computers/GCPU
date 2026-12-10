@@ -359,7 +359,7 @@ SBX_HD static SBX_NOINLINE int bi_diff(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     DfFile *F = (DfFile *)sbx_alloc(S->C->A, sizeof(DfFile) * 2);
     if (!F) return SBX_UNSUPPORTED;
     uint32_t mt[2] = {0, 0}; bool isin[2] = {false, false};
-    int nstdin = 0;
+    int nstdin = 0; bool miss = false;
     for (int f = 0; f < 2; f++) {
         const SbxArg &a = ops[f];
         const uint8_t *d; uint32_t n;
@@ -373,12 +373,13 @@ SBX_HD static SBX_NOINLINE int bi_diff(SbxSh *S, int argc, SbxArg *av, SbxIO *io
             int r = S->gpu_only ? sbx_path_norm(S->cwd, S->ncwd, a.p, a.n, rel) : sh_path(S, a, rel);
             if (r < 0 && !S->gpu_only) return SBX_UNSUPPORTED;
             int idx = r < 0 ? -1 : r == 0 ? -2 : sbx_vfs_lookup(S->C->V, rel, (uint32_t)r);
-            if (idx == -1) { sb_s(io->err, "diff: "); sb_put(io->err, a.p, a.n); sb_s(io->err, ": No such file or directory\n"); return 2; }
+            if (idx == -1) { sb_s(io->err, "diff: "); sb_put(io->err, a.p, a.n); sb_s(io->err, ": No such file or directory\n"); miss = true; continue; }   // GNU diff stats both
             if (idx == -2 || (S->C->V->ino[idx].flags & SBX_I_DIR)) { S->why = "diff of a directory"; return SBX_UNSUPPORTED; }
             d = sbx_vfs_data(S->C->V, idx); n = S->C->V->ino[idx].size; mt[f] = S->C->V->ino[idx].mtime;
         }
         F[f].d = d; F[f].n = n;
     }
+    if (miss) return 2;
     if (nstdin > 1) { S->why = "diff - -"; return SBX_UNSUPPORTED; }
     const bool samebytes = sbx_eq(F[0].d, F[0].n, F[1].d, F[1].n);
     bool binary = false;

@@ -972,6 +972,20 @@ for ((i=0, j=10; i<3; i++, j--)); do echo $i $j; done
 #---
 declare -a arr=(1 2 3); echo ${arr[@]}
 #---
+declare -A a; a[foo]=1; a[bar]=2; echo "${a[foo]} ${a[bar]} ${#a[@]}"
+#---
+declare -A a=([x]=10 [y]=20 [z]=30); echo "${a[x]} ${a[y]} ${a[z]} ${#a[@]}"
+#---
+declare -A a; for k in alpha beta gamma delta epsilon zeta eta theta iota kappa; do a[$k]=1; done; echo "${!a[@]}"
+#---
+declare -A a; a[foo]=hello; a[foo]+=" world"; unset "a[missing]"; echo "${a[foo]}"
+#---
+declare -A a; a[k1]=v1; a[k2]=v2; unset "a[k1]"; echo "${a[k1]:-NONE} ${a[k2]} ${#a[@]}"
+#---
+declare -A a; k=mykey; a[$k]=42; echo "${a[$k]} $(( a[$k] + 8 ))"
+#---
+f() { local -A m; m[a]=7; echo "${m[a]}"; }; f; echo "${m[a]:-unset}"
+#---
 export A=1 B; echo $A
 #---
 unset nothere; echo ok

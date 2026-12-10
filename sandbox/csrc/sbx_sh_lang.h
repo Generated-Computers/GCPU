@@ -821,6 +821,10 @@ SBX_HD static SBX_NOINLINE bool sh_value(SbxSh *S, const uint8_t *nm, uint32_t n
         if (sh_unmodeled(nm, n)) { S->why = "bash variable not modeled"; return false; }
         return true;
     }
+    if (x->flags & SHV_ASSOC) {
+        if (sh_assoc_get(x->val, x->vlen, hassub ? sub : (const uint8_t *)"", hassub ? nsub : 0, v)) *set = true;
+        return true;
+    }
     if (x->flags & SHV_ARRAY) {
         long idx = 0;
         if (hassub) {
@@ -976,9 +980,9 @@ SBX_HD static SBX_NOINLINE int sh_brace_param(SbxSh *S, ShXB *X, const uint8_t *
     uint32_t end = sh_scan_from(s, n, i + 2, quoted ? 'Q' : '}', &bad);     // just after the closing '}'
     if (bad || end > n || end < i + 3) { S->why = "${...}"; return -1; }
     uint32_t k = i + 2, close = end - 1;
-    bool len_op = false;
-    if (s[k] == '!') { S->why = "${!...}"; return -1; }
-    if (s[k] == '#' && k + 1 < close) len_op = true, k++;
+    bool len_op = false, keys_op = false;
+    if (s[k] == '!') { keys_op = true; k++; }
+    else if (s[k] == '#' && k + 1 < close) len_op = true, k++;
     // name
     uint32_t ns = k;
     if (k < close && (s[k] == '@' || s[k] == '*' || s[k] == '#' || s[k] == '?' || s[k] == '$' || s[k] == '!' || s[k] == '-')) k++;
@@ -994,6 +998,15 @@ SBX_HD static SBX_NOINLINE int sh_brace_param(SbxSh *S, ShXB *X, const uint8_t *
         if (nsub == 1 && (sub[0] == '@' || sub[0] == '*')) all = true;
         k = e + 1;
     }
+    if (keys_op && (!all || k != close)) { S->why = "${!...}"; return -1; }
+    if (hassub && !all) {
+        const ShVar *xa = sh_getvar(S, nm, nn);
+        if (xa && (xa->flags & SHV_ASSOC)) {
+            ShXB kx{};
+            if (sh_xpart(S, &kx, sub, nsub, false, false, cs, depth + 1) < 0) return -1;
+            sub = kx.b ? kx.b : (const uint8_t *)""; nsub = kx.n;
+        }
+    }
     bool is_at = nn == 1 && (nm[0] == '@' || nm[0] == '*');
     uint8_t tmp[24];
     // the list for ${arr[@]} / ${@}
@@ -1001,7 +1014,7 @@ SBX_HD static SBX_NOINLINE int sh_brace_param(SbxSh *S, ShXB *X, const uint8_t *
         if (k != close) { S->why = "${#...}"; return -1; }
         int64_t L = 0;
         if (is_at) L = S->npos;
-        else if (all) { const ShVar *x = sh_getvar(S, nm, nn); L = x ? ((x->flags & SHV_ARRAY) ? sh_arr_len(x->val, x->vlen) : 1) : 0; }
+        else if (all) { const ShVar *x = sh_getvar(S, nm, nn); L = x ? ((x->flags & SHV_ARRAY) ? sh_arr_len(x->val, x->vlen) : (x->flags & SHV_ASSOC) ? sh_assoc_len(x->val, x->vlen) : 1) : 0; }
         else {
             SbxArg v; bool set;
             if (!sh_value(S, nm, nn, sub, nsub, hassub, &v, &set, tmp)) return -1;
@@ -1015,6 +1028,25 @@ SBX_HD static SBX_NOINLINE int sh_brace_param(SbxSh *S, ShXB *X, const uint8_t *
     if (is_at || all) {
         // ${@:off[:len]} / ${a[@]:off[:len]}: a slice of the elements
         bool slice = k < close && s[k] == ':' && !(k + 1 < close && (s[k + 1] == '-' || s[k + 1] == '=' || s[k + 1] == '+' || s[k + 1] == '?'));
+        if (k < close && (s[k] == '+' || s[k] == '-')) {
+            // ${a[@]+word} / ${@-word}: set = at least one element (quoted and empty: no word at all, like "$@")
+            int64_t cnt = 0;
+            if (is_at) cnt = S->npos;
+            else { const ShVar *x = sh_getvar(S, nm, nn); cnt = x ? ((x->flags & SHV_ARRAY) ? sh_arr_len(x->val, x->vlen) : (x->flags & SHV_ASSOC) ? sh_assoc_len(x->val, x->vlen) : 1) : 0;
+                   if (!x && sh_unmodeled(nm, nn)) { S->why = "bash variable not modeled"; return -1; } }
+            if (s[k] == '+') {
+                if (!cnt) { if (quoted) X->at_empty = true; return (int)(end - i); }
+                if (quoted && !xb_c(S, X, 0, 4)) return -1;
+                if (sh_xpart(S, X, s + k + 1, close - k - 1, quoted, false, cs, depth + 1) < 0) return -1;
+                return (int)(end - i);
+            }
+            if (!cnt) {
+                if (quoted && !xb_c(S, X, 0, 4)) return -1;
+                if (sh_xpart(S, X, s + k + 1, close - k - 1, quoted, false, cs, depth + 1) < 0) return -1;
+                return (int)(end - i);
+            }
+            k = close;                                    // set: the elements, as ${a[@]}
+        }
         if (k != close && !slice) { S->why = "${@...} operator"; return -1; }
         int64_t soff = 0, slen = -1;
         if (slice) {
@@ -1030,12 +1062,29 @@ SBX_HD static SBX_NOINLINE int sh_brace_param(SbxSh *S, ShXB *X, const uint8_t *
         else {
             if (sbx_eqs(nm, nn, "PIPESTATUS") && !sh_pipestatus_sync(S)) return -1;
             const ShVar *x = sh_getvar(S, nm, nn);
-            if (x && (x->flags & SHV_ARRAY)) {
+            if (x && (x->flags & SHV_ASSOC)) {
+                ne = sh_assoc_elems(S, x->val, x->vlen, keys_op, &el);
+                if (ne < 0) return -1;
+            } else if (x && (x->flags & SHV_ARRAY)) {
                 ne = (int)sh_arr_len(x->val, x->vlen);
                 el = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * (ne + 1));
                 if (!el) return -1;
-                for (int q = 0; q < ne; q++) sh_arr_get(x->val, x->vlen, q, &el[q]);
-            } else if (x) { el = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg)); if (!el) return -1; el[0] = SbxArg{x->val, x->vlen}; ne = 1; }
+                if (keys_op) {
+                    for (int q = 0; q < ne; q++) {
+                        uint8_t *ib = (uint8_t *)sbx_alloc(S->C->A, 24);
+                        if (!ib) return -1;
+                        uint32_t iln; sh_utoa(q, ib, &iln);
+                        el[q] = SbxArg{ib, iln};
+                    }
+                } else {
+                    for (int q = 0; q < ne; q++) sh_arr_get(x->val, x->vlen, q, &el[q]);
+                }
+            } else if (x) {
+                el = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg)); if (!el) return -1;
+                if (keys_op) el[0] = SbxArg{(const uint8_t *)"0", 1};
+                else el[0] = SbxArg{x->val, x->vlen};
+                ne = 1;
+            }
             else if (sh_unmodeled(nm, nn)) { S->why = "bash variable not modeled"; return -1; }
         }
         if (slice) {
@@ -1470,7 +1519,7 @@ SBX_HD static SBX_NOINLINE bool ar_store(ShAr *A, const uint8_t *nm, uint32_t nn
     if (A->noeval) return true;
     uint8_t t[24]; uint32_t k; sh_utoa(v, t, &k);
     const ShVar *x = sh_getvar(A->S, nm, nn);
-    if (x && (x->flags & SHV_ARRAY)) { ar_fail(A, "arithmetic on an array"); return false; }
+    if (x && (x->flags & SHV_ANY_ARR)) { ar_fail(A, "arithmetic on an array"); return false; }
     if (!sh_setvar(A->S, nm, nn, t, k)) { ar_fail(A, "shell heap"); return false; }
     return true;
 }
@@ -1481,10 +1530,43 @@ SBX_HD static SBX_NOINLINE int64_t ar_varval(ShAr *A, const uint8_t *nm, uint32_
         if (A->S->o.u) { ar_fail(A, "set -u: unbound variable"); return 0; }
         return 0;
     }
+    if (x->flags & SHV_ASSOC) { SbxArg e; if (!sh_assoc_get(x->val, x->vlen, (const uint8_t *)"", 0, &e)) return 0; int64_t v; if (sh_arith(A->S, e.p, e.n, &v, A->vdepth + 1) < 0) { A->err = true; return 0; } return v; }
     if (x->flags & SHV_ARRAY) { SbxArg e; if (!sh_arr_get(x->val, x->vlen, 0, &e)) return 0; int64_t v; if (sh_arith(A->S, e.p, e.n, &v, A->vdepth + 1) < 0) { A->err = true; return 0; } return v; }
     if (x->vlen == 0) return 0;
     int64_t v;
     if (sh_arith(A->S, x->val, x->vlen, &v, A->vdepth + 1) < 0) { A->err = true; return 0; }
+    return v;
+}
+// NAME[EXPR] in arithmetic, read only (an assignment to an element declines)
+SBX_HD static SBX_NOINLINE int64_t ar_elem(ShAr *A, const uint8_t *nm, uint32_t nn) {
+    uint32_t b = A->i + 1, k = b; int dep = 0;
+    for (; k < A->n; k++) { if (A->s[k] == '[') dep++; else if (A->s[k] == ']') { if (!dep) break; dep--; } }
+    if (k >= A->n) { ar_fail(A, "arithmetic syntax"); return 0; }
+    A->i = k + 1;
+    ar_ws(A);
+    if (A->i < A->n) {
+        uint8_t c = A->s[A->i], d = A->i + 1 < A->n ? A->s[A->i + 1] : 0;
+        if ((c == '=' && d != '=') || ((c == '+' || c == '-') && d == c) ||
+            ((c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^') && d == '=') ||
+            ((c == '<' || c == '>') && d == c && A->i + 2 < A->n && A->s[A->i + 2] == '=')) { ar_fail(A, "arithmetic: array element assignment"); return 0; }
+    }
+    if (A->noeval) return 0;
+    const ShVar *x = sh_getvar(A->S, nm, nn);
+    if (!x) { if (A->S->o.u) { ar_fail(A, "set -u: unbound variable"); return 0; } return 0; }
+    SbxArg e;
+    if (x->flags & SHV_ASSOC) {
+        if (!sh_assoc_get(x->val, x->vlen, A->s + b, k - b, &e)) return 0;
+    } else {
+        int64_t ix;
+        if (sh_arith(A->S, A->s + b, k - b, &ix, A->vdepth + 1) < 0) { A->err = true; return 0; }
+        if (x->flags & SHV_ARRAY) {
+            if (ix < 0) { long L = sh_arr_len(x->val, x->vlen); ix += L; if (ix < 0) { ar_fail(A, "bad array subscript"); return 0; } }
+            if (!sh_arr_get(x->val, x->vlen, ix, &e)) return 0;
+        } else { if (ix != 0 && ix != -1) return 0; e = SbxArg{x->val, x->vlen}; }
+    }
+    if (!e.n) return 0;
+    int64_t v;
+    if (sh_arith(A->S, e.p, e.n, &v, A->vdepth + 1) < 0) { A->err = true; return 0; }
     return v;
 }
 SBX_HD static SBX_NOINLINE int64_t ar_primary(ShAr *A) {
@@ -1511,7 +1593,7 @@ SBX_HD static SBX_NOINLINE int64_t ar_primary(ShAr *A) {
         const uint8_t *nm = A->s + A->i; uint32_t nn = e - A->i;
         A->i = e;
         ar_ws(A);
-        if (A->i < A->n && A->s[A->i] == '[') { ar_fail(A, "arithmetic: array element"); return 0; }
+        if (A->i < A->n && A->s[A->i] == '[') return ar_elem(A, nm, nn);   // a[i] (read only)
         if (ar_is(A, "++") || ar_is(A, "--")) {
             bool inc = A->s[A->i] == '+'; A->i += 2;
             int64_t v = ar_varval(A, nm, nn);
@@ -1666,8 +1748,21 @@ SBX_HD static SBX_NOINLINE int64_t ar_assign(ShAr *A) {
     A->depth--;
     return c;
 }
+// Arithmetic text that still holds $name / ${...} (array subscripts, ${x:o:l} operands): bash expands those first
+SBX_HD static SBX_NOINLINE int sh_arith_expand(SbxSh *S, const uint8_t *s, uint32_t n, const uint8_t **o, uint32_t *on) {
+    for (uint32_t k = 0; k + 1 < n; k++) if ((s[k] == '$' && s[k + 1] == '(') || s[k] == '`') { S->why = "command substitution in arithmetic"; return -1; }
+    ShXB X; X.b = X.q = 0; X.n = X.cap = 0; X.at_empty = false;
+    if (sh_xpart(S, &X, s, n, true, false, 0, 0) < 0) return -1;
+    uint8_t *b = (uint8_t *)sbx_alloc(S->C->A, X.n + 1); uint32_t m = 0;
+    if (!b) { S->why = "out of memory"; return -1; }
+    for (uint32_t k = 0; k < X.n; k++) if (X.q[k] < 3) b[m++] = X.b[k];
+    for (uint32_t k = 0; k < m; k++) if (b[k] == '$') { S->why = "arithmetic syntax"; return -1; }
+    *o = b; *on = m;
+    return 0;
+}
 SBX_HD static SBX_NOINLINE int sh_arith(SbxSh *S, const uint8_t *s, uint32_t n, int64_t *out, int depth) {
     if (depth > 4 || sbx_stack_low(S->sp0, S->stack_room)) { S->why = "arithmetic recursion"; return -1; }
+    for (uint32_t k = 0; k < n; k++) if (s[k] == '$' || s[k] == '`') { if (sh_arith_expand(S, s, n, &s, &n) < 0) return -1; break; }
     ShAr A; A.S = S; A.s = s; A.n = n; A.i = 0; A.depth = 0; A.vdepth = depth; A.noeval = false; A.err = false;
     ar_ws(&A);
     if (A.i >= n) { *out = 0; return 0; }
@@ -1680,7 +1775,7 @@ SBX_HD static SBX_NOINLINE int sh_arith(SbxSh *S, const uint8_t *s, uint32_t n, 
 }
 
 // ------------------------------------------------------------------ [[ ]]
-struct ShCond { SbxSh *S; const ShWord *w; int n, i; ShCs *cs; bool err, noeval; int depth; };
+struct ShCond { SbxSh *S; const ShWord *w; int n, i; ShCs *cs; bool err, noeval, xneg; int depth; };   // xneg: set -x shows "! "
 SBX_HD static inline bool cd_op(ShCond *K, const char *op) { return K->i < K->n && (K->w[K->i].f & W_OP) && sbx_eqs(K->w[K->i].p, K->w[K->i].n, op); }
 SBX_HD static inline bool cd_word(ShCond *K, int k, int mode, SbxArg *out) {
     int na = 0;
@@ -1710,17 +1805,19 @@ SBX_HD static SBX_NOINLINE bool sh_file_test(SbxSh *S, uint8_t c, const SbxArg &
 }
 SBX_HD static bool cd_or(ShCond *K);
 SBX_HD static SBX_NOINLINE int sh_regex_match(SbxSh *S, const SbxArg &s, const SbxArg &re);   // sbx_tools2.h: [[ =~ ]]
-SBX_HD static SBX_NOINLINE void sh_xt_cond(SbxSh *S, const SbxArg *a, const uint8_t *op, uint32_t nop, const SbxArg *b);   // sbx_tools2b.h: set -x
+SBX_HD static SBX_NOINLINE void sh_xt_cond(SbxSh *S, const SbxArg *a, const uint8_t *op, uint32_t nop, const SbxArg *b, bool neg);   // sbx_tools2b.h: set -x
 SBX_HD static SBX_NOINLINE bool cd_prim(ShCond *K) {
     if (++K->depth > 12 || K->i >= K->n || sbx_stack_low(K->S->sp0, K->S->stack_room)) { if (K->depth > 12 || K->i < K->n) K->S->why = "[[ ]] nesting"; K->err = true; return false; }
     bool r = false;
     if (cd_op(K, "(")) {
         K->i++;
+        bool sv = K->xneg; K->xneg = false;          // bash's trace: no "! " for the primaries in ! ( ... )
         r = cd_or(K);
+        K->xneg = sv;
         if (!cd_op(K, ")")) { K->err = true; return false; }
         K->i++;
     } else if (!(K->w[K->i].f & W_OP) && sbx_eqs(K->w[K->i].p, K->w[K->i].n, "!")) {
-        K->i++; r = !cd_prim(K);
+        K->i++; bool sv = K->xneg; K->xneg = true; r = !cd_prim(K); K->xneg = sv;
     } else {
         const ShWord &w = K->w[K->i];
         bool unary = !(w.f & W_OP) && w.n == 2 && w.p[0] == '-' && K->i + 1 < K->n &&
@@ -1736,7 +1833,7 @@ SBX_HD static SBX_NOINLINE bool cd_prim(ShCond *K) {
             else if (c == 'v' && a.n && sh_isname0(a.p[0])) { bool ok = true; for (uint32_t z = 0; z < a.n; z++) if (!sh_isname(a.p[z])) ok = false; if (!ok) { K->S->why = "[[ -v ]] form"; K->err = true; return false; } r = sh_getvar(K->S, a.p, a.n) != 0; }
             else if (c == 'v' || c == 'o' || c == 't' || c == 'R' || c == 'N' || c == 'O' || c == 'G' || c == 'u' || c == 'g' || c == 'k') { K->S->why = "[[ -v/-o/-t ]]"; K->err = true; return false; }
             else if (!K->noeval && !sh_file_test(K->S, c, a, &r)) { K->err = true; return false; }
-            if (K->S->o.x && !K->noeval) sh_xt_cond(K->S, 0, w.p, w.n, &a);
+            if (K->S->o.x && !K->noeval) sh_xt_cond(K->S, 0, w.p, w.n, &a, K->xneg);
             K->i += 2;
         } else {
             SbxArg a;
@@ -1778,7 +1875,7 @@ SBX_HD static SBX_NOINLINE bool cd_prim(ShCond *K) {
                 if (K->S->o.x && !K->noeval) {
                     SbxArg b2; bool pat = !isop && (op.p[0] == '=' || op.p[0] == '!') && !sbx_eqs(op.p, op.n, "=~");
                     if (!cd_word(K, ri, pat ? EX_PAT : EX_STR, &b2)) return false;
-                    sh_xt_cond(K->S, &a, op.p, op.n, &b2);
+                    sh_xt_cond(K->S, &a, op.p, op.n, &b2, K->xneg);
                 }
                 K->i = ri + 1;
             } else {

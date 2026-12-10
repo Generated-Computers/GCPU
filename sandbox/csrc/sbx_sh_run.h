@@ -59,6 +59,7 @@ SBX_HD static int sh_trap(SbxSh *S, int argc, SbxArg *av, const ShIO &io);
 SBX_HD static int sh_mapfile(SbxSh *S, int argc, SbxArg *av, ShIO *io);
 SBX_HD static int sh_hash(SbxSh *S, int argc, SbxArg *av, SbxBuf *err);
 SBX_HD static int sh_date(SbxSh *S, int argc, SbxArg *av, SbxBuf *out);
+SBX_HD static int sh_mktemp(SbxSh *S, int argc, SbxArg *av, SbxBuf *out, SbxBuf *err);
 SBX_HD static bool sh_decl_arrays(SbxSh *S, ShFrame *F, ShSim *X);
 SBX_HD static int sh_env_print(SbxSh *S, int argc, SbxArg *av, SbxBuf *out, SbxBuf *err);       // sbx_tools2b.h: timeout / env / nohup / nice / command
 
@@ -547,13 +548,51 @@ SBX_HD static inline const ShFunc *sh_findfn(SbxSh *S, const uint8_t *nm, uint32
 SBX_HD static SBX_NOINLINE bool sh_assign_word(SbxSh *S, const ShWord &w, ShCs *cs, bool temp, ShFrame *owner) {
     uint32_t e = 0;
     while (e < w.n && sh_isname(w.p[e])) e++;
-    if (e < w.n && w.p[e] == '[') { S->why = "array element assignment"; return false; }
+    const uint8_t *nm = w.p; uint32_t nn = e;
+    if (e < w.n && w.p[e] == '[') {
+        if (temp) { S->why = "array element assignment before a command"; return false; }
+        uint32_t rb = e + 1; int dep = 0;
+        while (rb < w.n && !(w.p[rb] == ']' && dep == 0)) { if (w.p[rb] == '[') dep++; else if (w.p[rb] == ']') dep--; rb++; }
+        if (rb >= w.n) { S->why = "array element assignment"; return false; }
+        bool app = rb + 1 < w.n && w.p[rb + 1] == '+';
+        uint32_t vs = rb + (app ? 3 : 2);
+        if (vs > w.n || w.p[vs - 1] != '=') { S->why = "array element assignment"; return false; }
+        const ShVar *x = sh_getvar(S, nm, nn);
+        if (x && (x->flags & SHV_ASSOC)) {
+            SbxArg key, val; int nk = 0, nv = 0;
+            if (sh_xword(S, w.p + e + 1, rb - e - 1, EX_STR, cs, &key, 1, &nk) < 0 || nk != 1) return false;
+            if (sh_xword(S, w.p + vs, w.n - vs, EX_STR, cs, &val, 1, &nv) < 0 || nv != 1) return false;
+            return sh_assoc_set_elem(S, nm, nn, key.p, key.n, val.p, val.n, app);
+        }
+        S->why = "array element assignment"; return false;
+    }
     bool app = e < w.n && w.p[e] == '+';
     uint32_t vs = e + (app ? 2 : 1);
-    const uint8_t *nm = w.p; uint32_t nn = e;
     if (temp && !sh_save_var(S, owner, nm, nn)) return false;
     if (w.f & W_ARR) {
         if (temp) { S->why = "array assignment before a command"; return false; }
+        const ShVar *xa = sh_getvar(S, nm, nn);
+        if (xa && (xa->flags & SHV_ASSOC)) {
+            if (!app) { if (!sh_assoc_init(S, nm, nn, xa->flags & SHV_EXPORT)) return false; }
+            const uint8_t *b = w.arr; uint32_t n = w.narr, i = 0;
+            while (i < n) {
+                while (i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n')) i++;
+                if (i >= n) break;
+                if (b[i] == '#') { S->why = "comment in an array literal"; return false; }
+                bool bad = false; uint32_t j = sh_scan_word(b, n, i, &bad);
+                if (bad || j == i) { S->why = "array literal"; return false; }
+                if (b[i] != '[') { S->why = "assoc array literal without [k]=v"; return false; }
+                uint32_t rb = i + 1; int dep = 0;
+                while (rb < j && !(b[rb] == ']' && dep == 0)) { if (b[rb] == '[') dep++; else if (b[rb] == ']') dep--; rb++; }
+                if (rb >= j || rb + 1 >= j || b[rb + 1] != '=') { S->why = "assoc array [k]=v"; return false; }
+                SbxArg key, val; int nk = 0, nv = 0;
+                if (sh_xword(S, b + i + 1, rb - i - 1, EX_STR, cs, &key, 1, &nk) < 0 || nk != 1) return false;
+                if (sh_xword(S, b + rb + 2, j - rb - 2, EX_STR, cs, &val, 1, &nv) < 0 || nv != 1) return false;
+                if (!sh_assoc_set_elem(S, nm, nn, key.p, key.n, val.p, val.n, false)) return false;
+                i = j;
+            }
+            return true;
+        }
         // the body: words separated by blanks / newlines, each expanded to fields
         SbxArg *el = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * 4096); int ne = 0;
         if (!el) return false;
@@ -967,10 +1006,11 @@ SBX_HD static SBX_NOINLINE int sh_command_body(SbxSh *S, ShFrame *F, ShSim *X) {
             return 1;
         }
         int i = 1;
-        bool fx = exp, fa = false;
+        bool fx = exp, fa = false, fA = false;
         for (; i < argc && av[i].n > 1 && av[i].p[0] == '-'; i++) {
             if (sbx_eqs(av[i].p, av[i].n, "-x") && !local) { fx = true; continue; }
             if (sbx_eqs(av[i].p, av[i].n, "-a") && !exp) { fa = true; continue; }   // indexed array (an empty one if no value)
+            if (sbx_eqs(av[i].p, av[i].n, "-A") && !exp) { fA = true; continue; }   // associative array
             if (sbx_eqs(av[i].p, av[i].n, "--")) { i++; break; }
             S->why = "declare / local / export option"; return SBX_UNSUPPORTED;
         }
@@ -985,7 +1025,12 @@ SBX_HD static SBX_NOINLINE int sh_command_body(SbxSh *S, ShFrame *F, ShSim *X) {
                 S->why = "invalid identifier"; return SBX_UNSUPPORTED;
             }
             if (local && !sh_save_var(S, FF, a.p, e)) return SBX_UNSUPPORTED;
-            if (e < a.n) { if (!sh_setvar_f(S, a.p, e, a.p + e + 1, a.n - e - 1, fx ? SHV_EXPORT : 0)) return SBX_UNSUPPORTED; }
+            if (fA) {
+                if (!sh_assoc_init(S, a.p, e, fx ? SHV_EXPORT : 0)) return SBX_UNSUPPORTED;
+                // If declare -A a=([k]=v) was parsed as W_ARR, sh_decl_arrays will populate it right after this returns.
+                if (e < a.n && a.n > e + 1) { S->why = "declare -A scalar value"; return SBX_UNSUPPORTED; }
+            }
+            else if (e < a.n) { if (!sh_setvar_f(S, a.p, e, a.p + e + 1, a.n - e - 1, fx ? SHV_EXPORT : 0)) return SBX_UNSUPPORTED; }
             else if (local) sh_unsetvar(S, a.p, e);
             else if (fa) {}                                  // declare -a NAME: stays unset until assigned (set -u sees it so)
             else {
@@ -1004,6 +1049,14 @@ SBX_HD static SBX_NOINLINE int sh_command_body(SbxSh *S, ShFrame *F, ShSim *X) {
         else if (i < argc && sbx_eqs(av[i].p, av[i].n, "-v")) i++;
         for (; i < argc; i++) {
             if (sbx_eqs(av[i].p, av[i].n, "PATH") || sbx_eqs(av[i].p, av[i].n, "PWD") || sbx_eqs(av[i].p, av[i].n, "HOME")) { S->why = "unset PATH"; return SBX_UNSUPPORTED; }
+            // unset 'a[k]' for associative arrays
+            if (!f && av[i].n > 3 && av[i].p[av[i].n - 1] == ']') {
+                uint32_t lb = 0; while (lb < av[i].n && sh_isname(av[i].p[lb])) lb++;
+                if (lb > 0 && lb < av[i].n && av[i].p[lb] == '[') {
+                    const ShVar *xv = sh_getvar(S, av[i].p, lb);
+                    if (xv && (xv->flags & SHV_ASSOC)) { sh_assoc_del_elem(S, av[i].p, lb, av[i].p + lb + 1, av[i].n - lb - 2); continue; }
+                }
+            }
             if (!f && sh_var_find(S, av[i].p, av[i].n) >= 0) { sh_unsetvar(S, av[i].p, av[i].n); continue; }
             for (int k = 0; k < S->nfn; k++) if (sbx_eq(S->fn[k].name, S->fn[k].nlen, av[i].p, av[i].n)) { S->fn[k] = S->fn[--S->nfn]; break; }
         }
@@ -1091,54 +1144,7 @@ SBX_HD static SBX_NOINLINE int sh_command_body(SbxSh *S, ShFrame *F, ShSim *X) {
         P->io.out = io.out; P->io.err = io.err;
         return 0;
     }
-    if (is("mktemp")) {
-        // a fresh random name (like the jail's); if the name reaches the output or a workspace file the call declines
-        bool dir = false; int i = 1; const uint8_t *tdir = 0; uint32_t ntdir = 0; SbxArg tmpl{(const uint8_t *)"tmp.XXXXXXXXXX", 14}; bool have_t = false;
-        for (; i < argc; i++) {
-            const SbxArg &a = av[i];
-            if (sbx_eqs(a.p, a.n, "-d") || sbx_eqs(a.p, a.n, "--directory")) dir = true;
-            else if (sbx_eqs(a.p, a.n, "-p") && i + 1 < argc) { tdir = av[i + 1].p; ntdir = av[i + 1].n; i++; }
-            else if (sbx_eqs(a.p, a.n, "-t")) {}
-            else if (a.n && a.p[0] == '-') { S->why = "mktemp option"; return SBX_UNSUPPORTED; }
-            else if (!have_t) { tmpl = a; have_t = true; }
-            else { S->why = "mktemp operands"; return SBX_UNSUPPORTED; }
-        }
-        uint32_t nx = 0; while (nx < tmpl.n && tmpl.p[tmpl.n - 1 - nx] == 'X') nx++;
-        if (nx < 3 || nx > 20 || S->ntmp >= 4) { S->why = "mktemp template"; return SBX_UNSUPPORTED; }
-        bool slash = false; for (uint32_t k = 0; k < tmpl.n; k++) if (tmpl.p[k] == '/') slash = true;
-        uint8_t *path = sbx_tmp(S->C->A, SBX_PATH_MAX); uint32_t np = 0;   // arena: keeps sh_command's stack frame small
-        if (!slash || tdir) {
-            const uint8_t *d0 = tdir ? tdir : (const uint8_t *)"/tmp"; uint32_t nd0 = tdir ? ntdir : 4;
-            if (nd0 + tmpl.n + 2 >= SBX_PATH_MAX) return SBX_UNSUPPORTED;
-            for (uint32_t k = 0; k < nd0; k++) path[np++] = d0[k];
-            if (np && path[np - 1] != '/') path[np++] = '/';
-        }
-        if (np + tmpl.n >= SBX_PATH_MAX) return SBX_UNSUPPORTED;
-        for (uint32_t k = 0; k < tmpl.n; k++) path[np++] = tmpl.p[k];
-        static const char al[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
-        for (int tries = 0; tries < 16; tries++) {
-            for (uint32_t k = 0; k < nx; k++) {
-                S->rng ^= S->rng << 13; S->rng ^= S->rng >> 7; S->rng ^= S->rng << 17;
-                path[np - nx + k] = (uint8_t)al[S->rng % 62];
-            }
-            int r = sbx_path_norm(S->cwd, S->ncwd, path, np, rel);
-            if (r <= 0 || rel[0] != SBX_TMP_MARK) { S->why = "mktemp outside /tmp"; return SBX_UNSUPPORTED; }
-            if (sbx_vfs_lookup(S->C->V, rel, (uint32_t)r) >= 0) continue;
-            uint32_t pl = (uint32_t)r; while (pl > 0 && rel[pl - 1] != '/') pl--;
-            if (pl > 0) { int pd = sbx_vfs_lookup(S->C->V, rel, pl - 1); if (pd < 0 || !(S->C->V->ino[pd].flags & SBX_I_DIR)) { S->why = "mktemp in a missing directory"; return SBX_UNSUPPORTED; } }
-            int ix;
-            if (dir) ix = sbx_vfs_get(S->C->V, rel, (uint32_t)r, true);
-            else ix = sbx_vfs_write(S->C->V, rel, (uint32_t)r, (const uint8_t *)"", 0);
-            if (ix < 0) { S->why = "workspace full"; return SBX_UNSUPPORTED; }
-            S->C->V->ino[ix].mode = dir ? 0700 : 0600;
-            for (uint32_t k = 0; k < nx; k++) S->tmpnames[S->ntmp][k] = path[np - nx + k];
-            S->tmpnames[S->ntmp][nx] = 0; S->ntmp++;
-            sb_put(io.out, path, np); sb_c(io.out, '\n');
-            return 0;
-        }
-        S->why = "mktemp collisions"; return SBX_UNSUPPORTED;
-    }
+    if (is("mktemp")) return sh_mktemp(S, argc, av, io.out, io.err);   // sbx_tools2b.h
     // which / command -v: the programs this shell has (on a GPU-only system, nothing else exists)
     if ((is("which") || (is("command") && argc >= 2 && sbx_eqs(av[1].p, av[1].n, "-v"))) && S->gpu_only) {
         const bool cmdv = is("command");
@@ -1661,7 +1667,7 @@ SBX_HD static SBX_NOINLINE int sh_step_loop(SbxSh *S, ShFrame *F) {
         if (r < 0) return -1;
         if (r == 1) return 0;
         S->lineno = T->line0 + x.line + (S->cmode ? 0 : 1);
-        ShCond K; K.S = S; K.w = T->w + x.w0; K.n = x.nw; K.i = 0; K.cs = L->cs; K.err = false; K.noeval = false; K.depth = 0;
+        ShCond K; K.S = S; K.w = T->w + x.w0; K.n = x.nw; K.i = 0; K.cs = L->cs; K.err = false; K.noeval = false; K.depth = 0; K.xneg = false;
         S->xerr = F->io.err;
         bool v = cd_or(&K);
         if (K.err || K.i != K.n) { if (!S->why) S->why = "[[ ]] syntax"; return -1; }

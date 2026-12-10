@@ -35,6 +35,8 @@ struct SdState {
     bool quiet, ext, sep, inplace, zero; long lwidth;
     const uint8_t *suffix; uint32_t nsuffix;
     uint8_t delim;
+    const char *perr; uint32_t perr_at;          // a compile error GNU sed reports (char perr_at of the joined script)
+    uint32_t estart[8]; int ne; bool efile;      // where each -e expression starts; a -f script (not emulated)
     bool miss_nl;                        // the last write to stdout lacked its delimiter
     int32_t *caps;                       // 20 capture slots
 };
@@ -304,10 +306,10 @@ SBX_HD static SBX_NOINLINE bool sd_parse(SbxSh *S, SdState *X, const uint8_t *p,
             if (i >= n || p[i] == '\n' || p[i] == '\\') return fail("sed s delimiter");
             uint8_t d = p[i++];
             uint32_t rst, rlen;
-            if (!scan(d, &rst, &rlen)) return fail("sed unterminated s");
+            if (!scan(d, &rst, &rlen)) { if (i >= n) { X->perr = "unterminated `s' command"; X->perr_at = n; } return fail("sed unterminated s"); }
             uint32_t rs = i;
             while (i < n && p[i] != d) { if (p[i] == '\\' && i + 1 < n) i++; i++; }
-            if (i >= n) return fail("sed unterminated s");
+            if (i >= n) { X->perr = "unterminated `s' command"; X->perr_at = n; return fail("sed unterminated s"); }
             C.rep = p + rs; C.nrep = i - rs; i++;
             for (;;) {
                 if (i >= n) break;
@@ -374,7 +376,10 @@ SBX_HD static SBX_NOINLINE bool sd_parse(SbxSh *S, SdState *X, const uint8_t *p,
         X->nc++;
         if (needs_end) {
             ws();
-            if (i < n && !(p[i] == ';' || p[i] == '\n' || p[i] == '}' || p[i] == '#')) return fail("sed extra characters");
+            if (i < n && !(p[i] == ';' || p[i] == '\n' || p[i] == '}' || p[i] == '#')) {
+                X->perr = C.op == 's' ? "unknown option to `s'" : "extra characters after command"; X->perr_at = i + 1;
+                return fail("sed extra characters");
+            }
         }
     }
     if (nb) return fail("sed unmatched {");
@@ -463,16 +468,19 @@ SBX_HD static SBX_NOINLINE int sbx_sed_main(SbxSh *S, int argc, SbxArg *av, SbxI
     X->nc = 0; X->nw = 0; X->nrp = 0; X->last_re = 0;
     X->ps = X->hs = X->out = X->app = X->tmp = X->cvis = X->cstk = SdBuf{0, 0, 0};
     X->quiet = X->ext = X->sep = X->inplace = X->zero = false; X->lwidth = 70; X->suffix = 0; X->nsuffix = 0;
-    X->miss_nl = false;
+    X->miss_nl = false; X->perr = 0; X->perr_at = 0; X->ne = 0; X->efile = false;
     X->caps = (int32_t *)sbx_alloc(S->C->A, 20 * 4);
     SdBuf script = {0, 0, 0};
     int files[64], nf = 0; bool have_script = false, opts_done = false;
     auto add_script = [&](const uint8_t *p, uint32_t n) -> bool {
         if (have_script && !sd_c(S, &script, '\n')) return false;
         have_script = true;
+        if (X->ne < 8) X->estart[X->ne] = script.n;
+        X->ne++;
         return sd_put(S, &script, p, n);
     };
     auto script_file = [&](const SbxArg &f) -> int {
+        X->efile = true;
         const uint8_t *d; uint32_t n;
         if (sbx_eqs(f.p, f.n, "-")) { d = io->in; n = io->nin; io->took = 1; }
         else if (sbx_eqs(f.p, f.n, "/dev/null")) { d = (const uint8_t *)""; n = 0; }
@@ -547,7 +555,17 @@ SBX_HD static SBX_NOINLINE int sbx_sed_main(SbxSh *S, int argc, SbxArg *av, SbxI
     }
     if (X->suffix && X->nsuffix) for (uint32_t k = 0; k < X->nsuffix; k++) if (X->suffix[k] == '*' || X->suffix[k] == '/') { S->why = "sed -i suffix"; return SBX_UNSUPPORTED; }
     if (script.n >= 2 && script.p[0] == '#' && script.p[1] == 'n' && (script.n == 2 || script.p[2] == '\n')) X->quiet = true;
-    if (!sd_parse(S, X, script.p, script.n)) { if (!S->why) S->why = "sed script"; return SBX_UNSUPPORTED; }
+    if (!sd_parse(S, X, script.p, script.n)) {
+        if (X->perr && !X->efile && X->ne >= 1 && X->ne <= 8 && X->perr_at) {
+            // GNU sed: "sed: -e expression #K, char N: MSG" (N counted in that expression), exit 1
+            int k = X->ne - 1; while (k > 0 && X->estart[k] >= X->perr_at) k--;
+            S->why = 0;
+            sb_s(io->err, "sed: -e expression #"); sb_u(io->err, (uint64_t)k + 1); sb_s(io->err, ", char ");
+            sb_u(io->err, X->perr_at - X->estart[k]); sb_s(io->err, ": "); sb_s(io->err, X->perr); sb_c(io->err, '\n');
+            return 1;
+        }
+        if (!S->why) S->why = "sed script"; return SBX_UNSUPPORTED;
+    }
     for (int c = 0; c < X->nc; c++) {          // w files outside the workspace (except /dev/stdout, /dev/stderr)
         if (c < X->nw && X->w[c].kind == 0) {
             uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);

@@ -1798,6 +1798,10 @@ SBX_HD static SBX_NOINLINE int sh_run_argv(SbxSh *S, int argc, SbxArg *av, SbxIO
         return SBX_UNSUPPORTED;
 #endif
     }
+#ifdef SBX_NET_RUN
+    // curl: GCPU's GPU network stack (sbx_net.h: TCP/IP, TLS 1.3, HTTP/1.1 in device code)
+    if (is("curl") || is("/usr/bin/curl")) return SBX_NET_RUN(S, argc, av, io);
+#endif
     static const char *known[] = {"not a GPU builtin: od", "not a GPU builtin: xxd", "not a GPU builtin: jq", "not a GPU builtin: diff",
         "not a GPU builtin: cmp", "not a GPU builtin: md5sum", "not a GPU builtin: sha256sum", "not a GPU builtin: file",
         "not a GPU builtin: bc", "not a GPU builtin: stat", "not a GPU builtin: du", "not a GPU builtin: comm",

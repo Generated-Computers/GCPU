@@ -111,7 +111,7 @@ __device__ __noinline__ int cc_job(SbxSh *S, int sys, const uint8_t *elf, uint32
     uint32_t envc = 0;
     for (int i = 0; i < S->nvar; i++) {
         const ShVar &v = S->var[i];
-        if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ARRAY)) continue;
+        if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ANY_ARR)) continue;
         put(v.name, v.nlen); put((const uint8_t *)"=", 1); put(v.val, v.vlen);
         if (n < cap) q[n++] = 0; else fit = false;
         envc++;

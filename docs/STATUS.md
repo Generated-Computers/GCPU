@@ -13,7 +13,10 @@ and what is next. The numbers come from one A100-SXM4-80GB running Qwen4-35B-A3B
   - **A network stack on the GPU:** TCP/IP, TLS 1.3, HTTP, `curl`, and `git clone` over HTTPS. It fetches real
     sites from a GPU thread through a test link.
 - **In progress:**
-  - **Native CPython on the GPU, with no emulator.** It is compiled and linked, but has not been run yet.
+  - **Native CPython on the GPU, with no emulator.** Compiled, linked with SQLite 3.55.0 (`_sqlite3`), and verified on
+    an A100: **15x–28x faster** than the RISC-V emulator (`print(6*7)` 0.016 s, `fib(22)` 0.456 s, 1M loop 20.06 s,
+    `01_stats_median` unittest 0.144 s), raises `RecursionError` cleanly, and matches `rvvm`'s **68/74** parity on
+    `npy_diff` (median 0.420 s, mean 0.551 s, max 2.947 s).
   - **The network card path for the GPU network stack (DOCA GPUNetIO).** It is written, but enabling it needs
     administrator setup on the machine.
 
@@ -98,10 +101,12 @@ These changes are in the development tree. They land on `main` after one integra
 - **Effect on the benchmark:** replaying the declined calls, build 3 drops from 103 to 30 and build 4 from 64 to 22.
   Build 4 would then run about 99.3% of tool calls on the GPU.
 - **Still declined:**
-  - `declare -A`.
   - Some `tar` options (`--transform`, `--mtime`).
   - `sh -c` inside `xargs` or `find -exec`.
   - `free`, `df`, `ulimit` and `ln -s`.
+- **Newly added on `main`:**
+  - `declare -A` / `local -A` (associative arrays with exact bash 5.0 FNV-1a bucket order), `a=([k]=v ...)`, `a[k]=v`,
+    `a[k]+=v`, `unset "a[k]"`, `${!a[@]}` / `${!arr[@]}`, and arithmetic reads `$(( a[k] ))`.
 
 ### Network on the GPU
 
@@ -170,8 +175,16 @@ today.
   - The C recursion limit is lowered to 200, to stay inside the GPU stack.
 - **Linking was the blocker.** NVIDIA's stack-size analysis follows every indirect call through CPython's recursive
   call graph, about 98,000 indirect call sites, and never finished. Trampolines cut those sites to 63. The CPython
-  module then linked as a 188 MB cubin in about two minutes. It was linked just before work stopped and has not yet
-  been run.
+  module then linked as a 188 MB cubin in about two minutes.
+- **First GPU runs (A100-SXM4-80GB, `npy_run` + `npy_diff.py`):**
+  - `print(6*7)`: **0.016 s** (vs 0.28 s on rvvm interpreter — **17.5x faster**).
+  - `fib(22)`: **0.456 s** (vs 12.7 s on rvvm interpreter — **27.9x faster**).
+  - 1 M-iteration loop: **20.06 s** (vs 307 s on rvvm interpreter — **15.3x faster**).
+  - `01_stats_median` (`unittest`): **0.143 s** (vs 2.1 s interpreter / 1.25 s JIT — **8.7x–14.7x faster**).
+  - Deep recursion cleanly raises `RecursionError` (`exit=0`, no GPU stack fault).
+  - `npy_diff.py` (74 benchmark repos, with SQLite 3.55.0 / `_sqlite3` linked into `python_sql.cubin`, 204.5 MiB):
+    **68/74 identical** (median 0.420 s, mean 0.551 s, max 2.947 s) — full parity with `rvvm`. The remaining 6 diffs
+    are identical to `rvvm`: temp-file names in warnings (3), `_ctypes` (1), and `subprocess` `ENOSYS` (2).
 - **Runtime pieces are written:**
   - `sandbox/csrc/npyvm.cu`: a drop-in for `pyvm.cu`, with one module per slot.
   - `vm/native/gcpu_rt.cpp`: a persistent kernel for each module that restores the post-start snapshot before every
@@ -181,10 +194,9 @@ today.
 
 ### Next
 
-1. First run: `print`, a loop, then the `unittest` call. Measure against the emulator (2.1 s, or 1.25 s with the JIT)
-   and check `py_diff`, which must stay at 68/74 or better.
-2. Test that deep recursion raises `RecursionError` rather than faulting.
-3. **Isolation, required before shipping.** Native code shares an address space with whatever is loaded in the
+1. Bridge `subprocess` (`ENOSYS` on 2 of the 6 remaining diffs) to the GPU shell (`sbx_sh`) to push `npy_diff` to
+   **70/74**.
+2. **Isolation, required before shipping.** Native code shares an address space with whatever is loaded in the
    same CUDA context. Each Python slot will get a GPU-enforced boundary, either its own CUDA context or an MPS client
    with a separate address space, and the cost will be measured.
 

@@ -331,7 +331,7 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     for (int i = 0; i < argc; i++) { put(av[i].p, av[i].n); q[n++] = 0; }
     for (int i = 0; i < S->nvar; i++) {
         const ShVar &v = S->var[i];
-        if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ARRAY)) continue;
+        if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ANY_ARR)) continue;
         put(v.name, v.nlen); puts_("="); put(v.val, v.vlen); q[n++] = 0;
     }
     const uint32_t nin = io->nin < J->incap ? io->nin : J->incap;

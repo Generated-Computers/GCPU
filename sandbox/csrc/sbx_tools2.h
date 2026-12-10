@@ -188,10 +188,60 @@ SBX_HD static SBX_NOINLINE int bi_stat(SbxSh *S, int argc, SbxArg *av, SbxIO *io
 }
 
 // ------------------------------------------------------------------ file (libmagic 5.38's answers for common inputs)
+// ctime(3) in UTC: "Mon May  6 12:53:20 2024"
+SBX_HD static SBX_NOINLINE void t2_ctime(SbxBuf *o, int64_t secs) {
+    int64_t days = secs / 86400; int64_t sod = secs % 86400; if (sod < 0) { sod += 86400; days--; }
+    static const char *wd[] = {"Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"};
+    static const char *mn[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    uint64_t doe = (uint64_t)(z - era * 146097);
+    uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = (int64_t)yoe + era * 400;
+    uint64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    uint64_t mp = (5 * doy + 2) / 153;
+    uint64_t dd = doy - (153 * mp + 2) / 5 + 1;
+    uint64_t mm = mp < 10 ? mp + 3 : mp - 9;
+    if (mm <= 2) y++;
+    sb_s(o, wd[((days % 7) + 7) % 7]); sb_c(o, ' '); sb_s(o, mn[mm - 1]); sb_c(o, ' '); sb_upad(o, dd, 2, ' '); sb_c(o, ' ');
+    sb_upad(o, (uint64_t)sod / 3600, 2, '0'); sb_c(o, ':'); sb_upad(o, ((uint64_t)sod / 60) % 60, 2, '0'); sb_c(o, ':');
+    sb_upad(o, (uint64_t)sod % 60, 2, '0'); sb_c(o, ' '); sb_u(o, (uint64_t)y);
+}
+// libmagic's "compress" rules for gzip (\037\213): flags, name, mtime (ledate, UTC), xfl, OS, the size modulo 2^32
+SBX_HD static SBX_NOINLINE int t2_file_gzip(SbxSh *S, const uint8_t *d, uint32_t n, SbxBuf *o, bool mime, bool mtype) {
+    if (n < 18 || d[2] != 8 || (d[3] & 0xE2)) { S->why = "file: gzip details"; return -1; }
+    if (mime) { sb_s(o, mtype ? "application/gzip" : "application/gzip; charset=binary"); return 0; }
+    const uint8_t fl = d[3];
+    sb_s(o, "gzip compressed data");
+    if (fl & 1) sb_s(o, ", ASCII");
+    if (fl & 4) sb_s(o, ", extra field");
+    if ((fl & 0xC) == 0x8) {
+        uint32_t e = 10; while (e < n && d[e]) e++;
+        if (e >= n || e - 10 > 60) { S->why = "file: gzip name"; return -1; }
+        for (uint32_t k = 10; k < e; k++) if (d[k] < 0x20 || d[k] >= 0x7f) { S->why = "file: gzip name"; return -1; }
+        sb_s(o, ", was \""); sb_put(o, d + 10, e - 10); sb_c(o, '"');
+    }
+    if (fl & 0x10) sb_s(o, ", has comment");
+    int32_t mt = (int32_t)((uint32_t)d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24));
+    if (mt > 0) { sb_s(o, ", last modified: "); t2_ctime(o, mt); }
+    if (d[8] == 2) sb_s(o, ", max compression"); else if (d[8] == 4) sb_s(o, ", max speed");
+    switch (d[9]) {
+        case 0: sb_s(o, ", from FAT filesystem (MS-DOS, OS/2, NT)"); break;
+        case 1: sb_s(o, ", from Amiga"); break;
+        case 3: sb_s(o, ", from Unix"); break;
+        case 7: sb_s(o, ", from MacOS"); break;
+        case 11: sb_s(o, ", from NTFS filesystem (NT)"); break;
+        case 255: break;
+        default: S->why = "file: gzip OS"; return -1;
+    }
+    uint32_t sz = (uint32_t)d[n - 4] | ((uint32_t)d[n - 3] << 8) | ((uint32_t)d[n - 2] << 16) | ((uint32_t)d[n - 1] << 24);
+    sb_s(o, ", original size modulo 2^32 "); sb_u(o, sz);
+    return 0;
+}
 SBX_HD static SBX_NOINLINE int t2_file_kind(SbxSh *S, const uint8_t *d, uint32_t n, SbxBuf *o, bool mime, bool mtype) {
     if (n == 0) { sb_s(o, mime ? (mtype ? "inode/x-empty" : "inode/x-empty; charset=binary") : "empty"); return 0; }
     if (n >= 4 && d[0] == 0x7f && d[1] == 'E' && d[2] == 'L' && d[3] == 'F') { if (n == 4 && !mime) { sb_s(o, "ELF"); return 0; } S->why = "file: ELF details"; return -1; }
-    if (n >= 2 && d[0] == 0x1f && d[1] == 0x8b) { S->why = "file: gzip details"; return -1; }
+    if (n >= 2 && d[0] == 0x1f && d[1] == 0x8b) return t2_file_gzip(S, d, n, o, mime, mtype);
     // text?
     bool ascii = true, utf8 = true, bin = false;
     for (uint32_t k = 0; k < n && !bin;) {
@@ -255,7 +305,22 @@ SBX_HD static SBX_NOINLINE int t2_file_kind(SbxSh *S, const uint8_t *d, uint32_t
         // anything that may match a magic rule: decline (the jail's libmagic answers)
         static const char *trig[] = {"import ", "from ", "def ", "class ", "#include", "#define", "#ifndef", "<?xml", "<!DOCTYPE", "<!doctype",
             "<html", "<HTML", "<svg", "%PDF", "package ", "function ", "#!", "{\\rtf", "%!", "/*", "//", "<?php", "BEGIN", "diff ", "--- ",
-            "From ", "Return-Path", "#!/", "@echo", "[", "<", "\\documentclass", "\\begin", ".TH", "all:", "CC", "obj", "#ifdef", "%", "msgid"};
+            "From ", "Return-Path", "#!/", "@echo", "<", "\\documentclass", "\\begin", ".TH", "all:", "CC", "obj", "#ifdef", "%", "msgid"};
+        // '[' sections are plain text, except the Windows ones libmagic searches for (any case, anywhere)
+        static const char *ini[] = {"[version]", "[strings]", "[autorun", "[internetshortcut", "[.shellclassinfo"};
+        for (uint32_t q = 0; q < n; q++) {
+            if (d[q] != '[') continue;
+            for (unsigned t = 0; t < sizeof(ini) / sizeof(ini[0]); t++) {
+                uint32_t m = sbx_strlen(ini[t]), z = 0;
+                while (z < m && q + z < n && (d[q + z] | (d[q + z] >= 'A' && d[q + z] <= 'Z' ? 0x20 : 0)) == (uint8_t)ini[t][z]) z++;
+                if (z == m) { S->why = "file: a Windows INI section"; return -1; }
+            }
+        }
+        {   // libmagic's "Generic INItialization configuration": a file starting with '[' or ';', CRLF, a second section
+            uint32_t secs = 0; bool cr = false;
+            for (uint32_t q = 0; q < n; q++) { if (d[q] == '\r') cr = true; if (d[q] == '[' && (q == 0 || d[q - 1] == '\n')) secs++; }
+            if ((d[0] == '[' || d[0] == ';') && cr && secs >= 2) { S->why = "file: an INI file with CRLF"; return -1; }
+        }
         uint32_t k = 0;
         while (k < n) {
             uint32_t e = k; while (e < n && d[e] != '\n') e++;
@@ -271,7 +336,14 @@ SBX_HD static SBX_NOINLINE int t2_file_kind(SbxSh *S, const uint8_t *d, uint32_t
         bool js = false;
         {
             uint32_t q = 0; while (q < n && (d[q] == ' ' || d[q] == '\t' || d[q] == '\n' || d[q] == '\r')) q++;
-            if (q < n && (d[q] == '{' || d[q] == '[')) { S->why = "file: JSON detection"; return -1; }
+            bool notjs = false;               // "[name]": a bare word is no JSON value (is_json fails there)
+            if (q + 1 < n && d[q] == '[') {
+                uint32_t w0 = q + 1; while (w0 < n && (d[w0] == '[' || d[w0] == ' ' || d[w0] == '\t')) w0++;
+                uint32_t w = w0; while (w < n && ((d[w] | 0x20) >= 'a' && (d[w] | 0x20) <= 'z')) w++;
+                const uint8_t *wp = d + w0; uint32_t wn = w - w0;
+                notjs = wn && !sbx_eqs(wp, wn, "true") && !sbx_eqs(wp, wn, "false") && !sbx_eqs(wp, wn, "null");
+            }
+            if (q < n && (d[q] == '{' || d[q] == '[') && !notjs) { S->why = "file: JSON detection"; return -1; }
         }
         (void)js;
         // is_csv: up to 10 lines with the same non-zero number of commas (quotes skipped), more than 2 lines

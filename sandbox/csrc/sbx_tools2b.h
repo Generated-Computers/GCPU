@@ -301,6 +301,26 @@ SBX_HD static SBX_NOINLINE bool sh_xt_word(SbxBuf *e, const uint8_t *p, uint32_t
     sb_c(e, '\'');
     return true;
 }
+// An array literal as bash's trace shows it: its words as written, one space apart
+SBX_HD static SBX_NOINLINE bool sh_xt_arrlit(SbxBuf *e, const uint8_t *p, uint32_t n) {
+    uint32_t i = 0; bool first = true;
+    for (;;) {
+        while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n')) i++;
+        if (i >= n) return true;
+        if (p[i] == '#') return false;
+        uint32_t st = i; uint8_t q = 0;
+        while (i < n) {
+            uint8_t c = p[i];
+            if (q) { if (c == '\\' && q == '"' && i + 1 < n) { i += 2; continue; } if (c == q) q = 0; i++; continue; }
+            if (c == '\\' && i + 1 < n) { i += 2; continue; }
+            if (c == '\'' || c == '"') { q = c; i++; continue; }
+            if (c == ' ' || c == '\t' || c == '\n') break;
+            i++;
+        }
+        if (!first) sb_c(e, ' ');
+        sb_put(e, p + st, i - st); first = false;
+    }
+}
 // A simple command after its expansions: the assignments (one line each, with their values), then the words.
 SBX_HD static SBX_NOINLINE bool sh_xt_simple(SbxSh *S, ShFrame *F, ShSim *X) {
     const ShNode &x = F->T->nd[F->nd];
@@ -319,13 +339,25 @@ SBX_HD static SBX_NOINLINE bool sh_xt_simple(SbxSh *S, ShFrame *F, ShSim *X) {
     if (!X->na) return true;
     const SbxArg &c = X->av[0];
     bool dbl = sbx_eqs(c.p, c.n, "export") || sbx_eqs(c.p, c.n, "readonly");
-    if (sbx_eqs(c.p, c.n, "declare") || sbx_eqs(c.p, c.n, "typeset")) {
-        for (int k = 1; k < X->na; k++) for (uint32_t q = 0; q < X->av[k].n; q++) if (X->av[k].p[q] == '=') { S->why = "set -x of declare NAME=VALUE"; return false; }
+    // declare / local / typeset NAME=( ... ): bash traces "NAME=( ... )" (as written) first, then the command with NAME
+    bool arrs = false;
+    for (int k = X->nasg; k < x.nw; k++) if (F->T->w[x.w0 + k].f & W_ARR) arrs = true;
+    if (arrs) {
+        if (X->na != x.nw - X->nasg) { S->why = "set -x of declare with an array literal"; return false; }
+        for (int k = 1; k < X->na; k++) {
+            const ShWord &w = F->T->w[x.w0 + X->nasg + k];
+            if (!(w.f & W_ARR)) continue;
+            sh_xt_pfx(S, e); sb_put(e, w.p, w.n); sb_c(e, '(');
+            if (!sh_xt_arrlit(e, w.arr, w.narr)) { S->why = "set -x of an array literal with a comment"; return false; }
+            sb_s(e, ")\n");
+        }
     }
     sh_xt_pfx(S, e);
     for (int k = 0; k < X->na; k++) {
         if (k) sb_c(e, ' ');
-        if (!sh_xt_word(e, X->av[k].p, X->av[k].n)) { S->why = "set -x of a control character"; return false; }
+        const SbxArg &a = X->av[k];
+        bool arr = arrs && k && (F->T->w[x.w0 + X->nasg + k].f & W_ARR);
+        if (!sh_xt_word(e, a.p, arr && a.n && a.p[a.n - 1] == '=' ? a.n - 1 : a.n)) { S->why = "set -x of a control character"; return false; }
     }
     sb_c(e, '\n');
     if (dbl) for (int k = 1; k < X->na; k++) {      // export / readonly NAME=VALUE: the assignment is traced too
@@ -349,9 +381,9 @@ SBX_HD static SBX_NOINLINE bool sh_xt_for(SbxSh *S, ShFrame *F, const ShWord &v,
     return true;
 }
 // [[ ]]: each test as it is evaluated; operands as they expanded ('' when empty)
-SBX_HD static SBX_NOINLINE void sh_xt_cond(SbxSh *S, const SbxArg *a, const uint8_t *op, uint32_t nop, const SbxArg *b) {
+SBX_HD static SBX_NOINLINE void sh_xt_cond(SbxSh *S, const SbxArg *a, const uint8_t *op, uint32_t nop, const SbxArg *b, bool neg) {
     SbxBuf *e = S->xerr; if (!e) return;
-    sh_xt_pfx(S, e); sb_s(e, "[[ ");
+    sh_xt_pfx(S, e); sb_s(e, neg ? "[[ ! " : "[[ ");
     if (a) { if (a->n) sb_put(e, a->p, a->n); else sb_s(e, "''"); sb_c(e, ' '); }
     sb_put(e, op, nop); sb_c(e, ' ');
     if (b->n) sb_put(e, b->p, b->n); else sb_s(e, "''");
@@ -381,7 +413,7 @@ SBX_HD static SBX_NOINLINE int sh_env_print(SbxSh *S, int argc, SbxArg *av, SbxB
         for (int i = 1; i < argc; i++) {
             if (av[i].n && av[i].p[0] == '-') { S->why = "printenv option"; return SBX_UNSUPPORTED; }
             const ShVar *v = sh_getvar(S, av[i].p, av[i].n);
-            if (!v || !(v->flags & SHV_EXPORT) || (v->flags & SHV_ARRAY)) { st = 1; continue; }
+            if (!v || !(v->flags & SHV_EXPORT) || (v->flags & SHV_ANY_ARR)) { st = 1; continue; }
             sb_put(out, v->val, v->vlen); sb_c(out, '\n');
         }
         return st;
@@ -398,7 +430,7 @@ SBX_HD static SBX_NOINLINE int sh_env_print(SbxSh *S, int argc, SbxArg *av, SbxB
     };
     for (int k = 0; k < S->nvar; k++) {
         const ShVar &v = S->var[k];
-        if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ARRAY)) continue;
+        if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ANY_ARR)) continue;
         const SbxArg *ov = 0;
         if (override(v.name, v.nlen, &ov)) { sb_put(out, ov->p, ov->n); sb_c(out, '\n'); continue; }
         sb_put(out, v.name, v.nlen); sb_c(out, '='); sb_put(out, v.val, v.vlen); sb_c(out, '\n');
@@ -406,7 +438,7 @@ SBX_HD static SBX_NOINLINE int sh_env_print(SbxSh *S, int argc, SbxArg *av, SbxB
     for (int i = 1; i < argc; i++) {
         uint32_t e = 0; while (av[i].p[e] != '=') e++;
         const ShVar *x = sh_getvar(S, av[i].p, e);
-        if (x && (x->flags & SHV_EXPORT) && !(x->flags & SHV_ARRAY)) continue;
+        if (x && (x->flags & SHV_EXPORT) && !(x->flags & SHV_ANY_ARR)) continue;
         bool later = false; for (int j = i + 1; j < argc; j++) { uint32_t f = 0; while (av[j].p[f] != '=') f++; if (sbx_eq(av[j].p, f, av[i].p, e)) later = true; }
         if (later) continue;
         sb_put(out, av[i].p, av[i].n); sb_c(out, '\n');
@@ -426,7 +458,7 @@ SBX_HD static SBX_NOINLINE bool sh_decl_arrays(SbxSh *S, ShFrame *F, ShSim *X) {
         const uint8_t *c = X->av[0].p; uint32_t cn = X->av[0].n;
         if (sbx_eqs(c, cn, "readonly") || sbx_eqs(c, cn, "export")) { S->why = "readonly / export of an array"; return false; }
         for (int q = 1; q < X->na; q++) if (X->av[q].n > 1 && X->av[q].p[0] == '-') {
-            for (uint32_t z = 1; z < X->av[q].n; z++) if (X->av[q].p[z] != 'a') { S->why = "declare option with an array literal"; return false; }
+            for (uint32_t z = 1; z < X->av[q].n; z++) if (X->av[q].p[z] != 'a' && X->av[q].p[z] != 'A') { S->why = "declare option with an array literal"; return false; }
         }
         if (!sh_assign_word(S, w, 0, false, F)) { if (!S->why) S->why = "array literal"; return false; }
     }
@@ -512,4 +544,118 @@ SBX_HD static SBX_NOINLINE int sh_date(SbxSh *S, int argc, SbxArg *av, SbxBuf *o
     }
     sh_date_fmt(out, t, fmt, nf); sb_c(out, '\n');
     return 0;
+}
+
+// ------------------------------------------------------------------ mktemp (GNU coreutils 8.x)
+// [-d] [-q] [-u] [-p DIR | --tmpdir[=DIR]] [-t] [--suffix=S] [TEMPLATE]: a fresh random name (letters and digits like
+// the jail's). With a jail to compare with, the name must stay in /tmp and out of the output (sh_run's final check);
+// GPU-only, the name is just random and the file may go anywhere in the workspace.
+SBX_HD static SBX_NOINLINE int sh_mktemp(SbxSh *S, int argc, SbxArg *av, SbxBuf *out, SbxBuf *err) {
+    bool dir = false, quiet = false, dry = false, topt = false, tmpdir = false, opts = true;
+    const uint8_t *pdir = 0; uint32_t npdir = 0; const uint8_t *suf = 0; uint32_t nsuf = 0; bool hsuf = false;
+    SbxArg tmpl{(const uint8_t *)"tmp.XXXXXXXXXX", 14}; int nt = 0;
+    for (int i = 1; i < argc; i++) {
+        const SbxArg &a = av[i];
+        if (opts && a.n >= 2 && a.p[0] == '-') {
+            if (sbx_eqs(a.p, a.n, "--")) { opts = false; continue; }
+            if (a.p[1] == '-') {
+                if (sbx_eqs(a.p, a.n, "--directory")) dir = true;
+                else if (sbx_eqs(a.p, a.n, "--quiet")) quiet = true;
+                else if (sbx_eqs(a.p, a.n, "--dry-run")) dry = true;
+                else if (sbx_eqs(a.p, a.n, "--tmpdir")) tmpdir = true;
+                else if (a.n > 9 && sbx_eq(a.p, 9, (const uint8_t *)"--tmpdir=", 9)) { tmpdir = true; pdir = a.p + 9; npdir = a.n - 9; }
+                else if (a.n >= 9 && sbx_eq(a.p, 9, (const uint8_t *)"--suffix=", 9)) { suf = a.p + 9; nsuf = a.n - 9; hsuf = true; }
+                else if (sbx_eqs(a.p, a.n, "--suffix") && i + 1 < argc) { suf = av[i + 1].p; nsuf = av[i + 1].n; hsuf = true; i++; }
+                else { S->why = "mktemp option"; return SBX_UNSUPPORTED; }
+                continue;
+            }
+            for (uint32_t k = 1; k < a.n; k++) {
+                uint8_t c = a.p[k];
+                if (c == 'd') dir = true; else if (c == 'q') quiet = true; else if (c == 'u') dry = true; else if (c == 't') topt = true;
+                else if (c == 'p') {
+                    tmpdir = true;
+                    if (k + 1 < a.n) { pdir = a.p + k + 1; npdir = a.n - k - 1; }
+                    else if (i + 1 < argc) { pdir = av[i + 1].p; npdir = av[i + 1].n; i++; }
+                    else { S->why = "mktemp -p without a directory"; return SBX_UNSUPPORTED; }
+                    break;
+                } else { S->why = "mktemp option"; return SBX_UNSUPPORTED; }
+            }
+            continue;
+        }
+        if (nt++) { sb_s(err, "mktemp: too many templates\nTry 'mktemp --help' for more information.\n"); return 1; }
+        tmpl = a;
+    }
+    if (!nt) tmpdir = true;                                  // no template: tmp.XXXXXXXXXX in the temporary directory
+    if (hsuf) {
+        for (uint32_t k = 0; k < nsuf; k++) if (suf[k] == '/') { S->why = "mktemp suffix with a slash"; return SBX_UNSUPPORTED; }
+        if (!tmpl.n || tmpl.p[tmpl.n - 1] != 'X') {
+            sb_s(err, "mktemp: with --suffix, template \xe2\x80\x98"); sb_put(err, tmpl.p, tmpl.n); sb_s(err, "\xe2\x80\x99 must end in X\n"); return 1;
+        }
+    }
+    // the directory: -t: $TMPDIR, else -p DIR, else /tmp; -p DIR / --tmpdir: DIR, else $TMPDIR, else /tmp
+    const uint8_t *dd = 0; uint32_t ndd = 0;
+    if (topt || tmpdir) {
+        const ShVar *tv = sh_getvar(S, (const uint8_t *)"TMPDIR", 6);
+        bool env = tv && !(tv->flags & SHV_ANY_ARR) && tv->vlen;
+        if (topt) { if (env) { dd = tv->val; ndd = tv->vlen; } else if (npdir) { dd = pdir; ndd = npdir; } }
+        else { if (npdir) { dd = pdir; ndd = npdir; } else if (env) { dd = tv->val; ndd = tv->vlen; } }
+        if (!dd) { dd = (const uint8_t *)"/tmp"; ndd = 4; }
+        bool sl = false; for (uint32_t k = 0; k < tmpl.n; k++) if (tmpl.p[k] == '/') sl = true;
+        if (topt && sl) {
+            sb_s(err, "mktemp: invalid template, \xe2\x80\x98"); sb_put(err, tmpl.p, tmpl.n); sb_s(err, "\xe2\x80\x99, contains directory separator\n"); return 1;
+        }
+        if (!topt && tmpl.n && tmpl.p[0] == '/') {
+            sb_s(err, "mktemp: invalid template, \xe2\x80\x98"); sb_put(err, tmpl.p, tmpl.n); sb_s(err, "\xe2\x80\x99; with --tmpdir, it may not be absolute\n"); return 1;
+        }
+    }
+    uint8_t *path = sbx_tmp(S->C->A, SBX_PATH_MAX); uint32_t np = 0;
+    if (ndd + tmpl.n + nsuf + 2 >= SBX_PATH_MAX) return SBX_UNSUPPORTED;
+    if (dd) { for (uint32_t k = 0; k < ndd; k++) path[np++] = dd[k]; if (path[np - 1] != '/') path[np++] = '/'; }
+    for (uint32_t k = 0; k < tmpl.n; k++) path[np++] = tmpl.p[k];
+    for (uint32_t k = 0; k < nsuf; k++) path[np++] = suf[k];
+    // the X's: the last run of them (before --suffix, or before the text after the last X)
+    uint32_t xe = np - nsuf;
+    if (!hsuf) { while (xe > np - tmpl.n && path[xe - 1] != 'X') xe--; }
+    uint32_t nx = 0; while (nx < xe && path[xe - 1 - nx] == 'X') nx++;
+    if (nx < 3) { sb_s(err, "mktemp: too few X's in template \xe2\x80\x98"); sb_put(err, tmpl.p, tmpl.n); sb_put(err, suf, nsuf); sb_s(err, "\xe2\x80\x99\n"); return 1; }
+    if (nx > 64) { S->why = "mktemp template"; return SBX_UNSUPPORTED; }
+    if (!S->gpu_only && (S->ntmp >= 4 || nx > 23)) { S->why = "mktemp template"; return SBX_UNSUPPORTED; }
+    static const char al[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
+    for (int tries = 0; tries < 16; tries++) {
+        for (uint32_t k = 0; k < nx; k++) {
+            S->rng ^= S->rng << 13; S->rng ^= S->rng >> 7; S->rng ^= S->rng << 17;
+            path[xe - nx + k] = (uint8_t)al[S->rng % 62];
+        }
+        int r = sbx_path_norm(S->cwd, S->ncwd, path, np, rel);
+        if (r <= 0) { S->why = "mktemp outside the workspace and /tmp"; return SBX_UNSUPPORTED; }
+        if (!S->gpu_only && rel[0] != SBX_TMP_MARK) { S->why = "mktemp outside /tmp"; return SBX_UNSUPPORTED; }
+        if (sbx_vfs_lookup(S->C->V, rel, (uint32_t)r) >= 0) continue;
+        uint32_t pl = (uint32_t)r; while (pl > 0 && rel[pl - 1] != '/') pl--;
+        if (pl > 0) {
+            int pd = sbx_vfs_lookup(S->C->V, rel, pl - 1);
+            if (pd == -1 && S->gpu_only) {
+                // the template (its X's as given)
+                for (uint32_t k = 0; k < nx; k++) path[xe - nx + k] = 'X';
+                if (!quiet) { sb_s(err, dir ? "mktemp: failed to create directory via template \xe2\x80\x98" : "mktemp: failed to create file via template \xe2\x80\x98");
+                              sb_put(err, path, np); sb_s(err, "\xe2\x80\x99: No such file or directory\n"); }
+                return 1;
+            }
+            if (pd < 0 || !(S->C->V->ino[pd].flags & SBX_I_DIR)) { S->why = "mktemp in a missing directory"; return SBX_UNSUPPORTED; }
+        }
+        if (!dry) {
+            int ix;
+            if (dir) ix = sbx_vfs_get(S->C->V, rel, (uint32_t)r, true);
+            else ix = sbx_vfs_write(S->C->V, rel, (uint32_t)r, (const uint8_t *)"", 0);
+            if (ix < 0) { S->why = "workspace full"; return SBX_UNSUPPORTED; }
+            S->C->V->ino[ix].mode = dir ? 0700 : 0600;
+        }
+        if (!S->gpu_only) {
+            for (uint32_t k = 0; k < nx; k++) S->tmpnames[S->ntmp][k] = path[xe - nx + k];
+            S->tmpnames[S->ntmp][nx] = 0; S->ntmp++;
+        }
+        sb_put(out, path, np); sb_c(out, '\n');
+        return 0;
+    }
+    S->why = "mktemp collisions"; return SBX_UNSUPPORTED;
 }

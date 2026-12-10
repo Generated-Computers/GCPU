@@ -20,6 +20,9 @@ struct JqCtx {
     uint64_t steps;
     uint8_t *scratch;
     SbxBuf *err;
+    bool rt;                  // why is a jq runtime error (jq prints em and goes on with the next input), not a decline
+    uint8_t *em; uint32_t emn;
+    const void *rP, *rx; Jv *rin; const void *renv; void *rout;   // jq_rt_partial's arguments (no stack for them)
 };
 #define JQ_MAXDEPTH 24        // jq_eval nesting (GPU stack: each level is jq_eval + one case function)
 #define JQ_FAIL(J, w) do { if (!(J)->why) (J)->why = (w); } while (0)
@@ -334,7 +337,8 @@ struct JqNode {
 struct JqProg { JqNode *nd; int n, cap; };
 
 struct JqDefs { const uint8_t *nm[32]; uint32_t nn[32]; int node[32]; int n; };   // def NAME: BODY; (no parameters)
-struct JqP { JqCtx *J; JqProg *P; const uint8_t *s; uint32_t n, i; int depth; JqDefs *defs; };
+struct JqP { JqCtx *J; JqProg *P; const uint8_t *s; uint32_t n, i; int depth; JqDefs *defs;
+             int nonterm1, nonterm2; };   // the last if/reduce node and the last `TERM?`: no Terms in jq 1.6's grammar
 SBX_HD static inline void jp_ws(JqP *p) {
     for (;;) {
         while (p->i < p->n && jq_ws(p->s[p->i])) p->i++;
@@ -373,7 +377,8 @@ SBX_HD static SBX_NOINLINE int jp_string(JqP *p) {
     JqCtx *J = p->J;
     p->i++;                                    // opening quote
     int nd = jp_node(p, Q_STR);
-    int parts[32]; int np = 0;
+    int *parts = (int *)sbx_alloc(J->A, sizeof(int) * 32); int np = 0;     // arena: the parser recurses through here
+    if (!parts) { JQ_FAIL(J, "out of memory"); return 0; }
     uint8_t *buf = (uint8_t *)sbx_alloc(J->A, p->n - p->i + 1); uint32_t bo = 0;
     if (!buf) { JQ_FAIL(J, "out of memory"); return 0; }
     auto flush = [&]() -> bool {
@@ -433,6 +438,7 @@ SBX_HD static SBX_NOINLINE int jp_string(JqP *p) {
 
 // .foo .[e] .[a:b] .[] chains after a term
 SBX_HD static SBX_NOINLINE int jp_suffix(JqP *p, int t) {
+    int lastpp = -1;                 // the pipe of the last .foo / .[e] / .[] step (its `?` covers only that step)
     for (;;) {
         if (p->J->why) return t;
         jp_ws(p);
@@ -465,47 +471,23 @@ SBX_HD static SBX_NOINLINE int jp_suffix(JqP *p, int t) {
                 if (!jp_eat(p, "]")) { JQ_FAIL(p->J, "jq: missing ]"); return t; }
             }
         } else if (c == '?') {
+            // jq 1.6: `.a?` / `.[e]?` / `.[]?` (INDEX_OPT, EACH_OPT) suppress the error of that step only;
+            // `TERM?` is try TERM (which also stops on errors raised after it: the try's continuation)
             p->i++;
-            int tr = jp_node(p, Q_TRY); p->P->nd[tr].a = t;
-            t = tr; continue;
+            int tr = jp_node(p, Q_TRY);
+            if (t == lastpp) { p->P->nd[tr].a = p->P->nd[t].b; p->P->nd[tr].op = 's'; p->P->nd[t].b = tr; }
+            else { p->P->nd[tr].a = t; p->P->nd[tr].op = 'g'; t = tr; p->nonterm2 = tr; }
+            lastpp = -1;
+            continue;
         } else return t;
         int pp = jp_node(p, Q_PIPE); p->P->nd[pp].a = t; p->P->nd[pp].b = step;
-        t = pp;
+        t = pp; lastpp = pp;
     }
 }
 
-SBX_HD static SBX_NOINLINE int jp_term(JqP *p) {
-    JqCtx *J = p->J;
-    if (++p->depth > 40 || sbx_stack_low(J->S->sp0, J->S->stack_room)) { JQ_FAIL(J, "jq: filter nested too deep"); return 0; }
-    jp_ws(p);
-    if (p->i >= p->n) { JQ_FAIL(J, "jq: syntax"); return 0; }
-    uint8_t c = p->s[p->i];
-    int t = -1;
-    if (c == '.') {
-        if (p->i + 1 < p->n && p->s[p->i + 1] == '.') { p->i += 2; t = jp_node(p, Q_RECURSE); }
-        else if (p->i + 1 < p->n && (sh_isname0(p->s[p->i + 1]) || p->s[p->i + 1] == '"' || p->s[p->i + 1] == '[')) { t = jp_node(p, Q_IDENT); }
-        else { p->i++; t = jp_node(p, Q_IDENT); }
-    } else if (c == '"') t = jp_string(p);
-    else if ((c >= '0' && c <= '9')) {
-        uint32_t e = p->i;
-        while (e < p->n && ((p->s[e] >= '0' && p->s[e] <= '9') || p->s[e] == '.' || p->s[e] == 'e' || p->s[e] == 'E' ||
-                            ((p->s[e] == '+' || p->s[e] == '-') && (p->s[e - 1] == 'e' || p->s[e - 1] == 'E')))) e++;
-        double x;
-        if (!num_parse_fast(p->s + p->i, e - p->i, &x)) { JQ_FAIL(J, "jq: number constant"); return 0; }
-        t = jp_node(p, Q_LIT); p->P->nd[t].lit = jq_num(J, x); p->i = e;
-    } else if (c == '(') {
-        p->i++;
-        t = jp_pipe(p);
-        if (!jp_eat(p, ")")) { JQ_FAIL(J, "jq: missing )"); return 0; }
-    } else if (c == '[') {
-        p->i++;
-        if (jp_eat(p, "]")) t = jp_node(p, Q_EMPTYARR);
-        else {
-            int b = jp_pipe(p);
-            if (!jp_eat(p, "]")) { JQ_FAIL(J, "jq: missing ]"); return 0; }
-            t = jp_node(p, Q_ARR); p->P->nd[t].a = b;
-        }
-    } else if (c == '{') {
+// { ... } (out of jp_term: the parser recurses through jp_term, keep its frame small)
+SBX_HD static SBX_NOINLINE int jp_object(JqP *p) {
+    JqCtx *J = p->J; (void)J; int t = -1;
         p->i++;
         int *ents = (int *)sbx_alloc(J->A, sizeof(int) * 128); int ne = 0;
         if (!ents) { JQ_FAIL(J, "out of memory"); return 0; }
@@ -531,7 +513,12 @@ SBX_HD static SBX_NOINLINE int jp_term(JqP *p) {
                 if (jp_eat(p, ":")) {
                     // the value: an expression without ',' (jq: ExpD)
                     val = jp_postfix(p);
-                    while (jp_is(p, "|")) { p->i++; int r = jp_postfix(p); int pp = jp_node(p, Q_PIPE); p->P->nd[pp].a = val; p->P->nd[pp].b = r; val = pp; }
+                    if (val == p->nonterm1 || val == p->nonterm2) { JQ_FAIL(J, "jq 1.6 syntax: an object value that is no Term"); return 0; }
+                    while (jp_is(p, "|")) {
+                        p->i++; int r = jp_postfix(p);
+                        if (r == p->nonterm1 || r == p->nonterm2) { JQ_FAIL(J, "jq 1.6 syntax: an object value that is no Term"); return 0; }
+                        int pp = jp_node(p, Q_PIPE); p->P->nd[pp].a = val; p->P->nd[pp].b = r; val = pp;
+                    }
                 } else {
                     // {name} = {name: .name}
                     if (p->P->nd[key].k != Q_LIT) { JQ_FAIL(J, "jq: object shorthand"); return 0; }
@@ -544,20 +531,11 @@ SBX_HD static SBX_NOINLINE int jp_term(JqP *p) {
         if (!e) return 0;
         for (int k = 0; k < ne; k++) e[k] = ents[k];
         t = jp_node(p, Q_OBJ); p->P->nd[t].args = e; p->P->nd[t].nargs = ne;
-    } else if (c == '$') {
-        p->i++;
-        const uint8_t *nm; uint32_t nn;
-        if (!jp_ident(p, &nm, &nn)) { JQ_FAIL(J, "jq: variable"); return 0; }
-        if (sbx_eqs(nm, nn, "__loc__")) { JQ_FAIL(J, "jq: $__loc__"); return 0; }
-        t = jp_node(p, Q_VAR); p->P->nd[t].name = nm; p->P->nd[t].nn = nn;
-    } else if (c == '@') {
-        p->i++;
-        const uint8_t *nm; uint32_t nn;
-        if (!jp_ident(p, &nm, &nn)) { JQ_FAIL(J, "jq: format"); return 0; }
-        jp_ws(p);
-        if (p->i < p->n && p->s[p->i] == '"') { JQ_FAIL(J, "jq: format string"); return 0; }
-        t = jp_node(p, Q_FORMAT); p->P->nd[t].name = nm; p->P->nd[t].nn = nn;
-    } else if (jp_is(p, "if")) {
+    return t;
+}
+// if ... then ... (elif ...) else ... end
+SBX_HD static SBX_NOINLINE int jp_if(JqP *p) {
+    JqCtx *J = p->J; (void)J; int t = -1;
         p->i += 2;
         int cond = jp_pipe(p);
         if (!jp_eat(p, "then")) { JQ_FAIL(J, "jq: if syntax"); return 0; }
@@ -578,7 +556,12 @@ SBX_HD static SBX_NOINLINE int jp_term(JqP *p) {
             if (!jp_eat(p, "end")) { JQ_FAIL(J, "jq: if syntax"); return 0; }
             break;
         }
-    } else if (jp_is(p, "reduce")) {
+        p->nonterm1 = t;
+    return t;
+}
+// reduce SRC as $x (INIT; UPDATE)
+SBX_HD static SBX_NOINLINE int jp_reduce(JqP *p) {
+    JqCtx *J = p->J; (void)J; int t = -1;
         p->i += 6;
         int src = jp_postfix(p);
         if (!jp_eat(p, "as") || !jp_eat(p, "$")) { JQ_FAIL(J, "jq: reduce syntax"); return 0; }
@@ -589,6 +572,61 @@ SBX_HD static SBX_NOINLINE int jp_term(JqP *p) {
         int upd = jp_pipe(p);
         if (!jp_eat(p, ")")) { JQ_FAIL(J, "jq: reduce syntax"); return 0; }
         t = jp_node(p, Q_REDUCE); JqNode &x = p->P->nd[t]; x.a = src; x.b = init; x.c = upd; x.name = nm; x.nn = nn;
+        p->nonterm1 = t;
+    return t;
+}
+SBX_HD static SBX_NOINLINE int jp_term(JqP *p) {
+    JqCtx *J = p->J;
+    if (++p->depth > 40 || sbx_stack_low(J->S->sp0, J->S->stack_room)) { JQ_FAIL(J, "jq: filter nested too deep"); return 0; }
+    jp_ws(p);
+    if (p->i >= p->n) { JQ_FAIL(J, "jq: syntax"); return 0; }
+    uint8_t c = p->s[p->i];
+    int t = -1;
+    if (c == '.') {
+        if (p->i + 1 < p->n && p->s[p->i + 1] == '.') { p->i += 2; t = jp_node(p, Q_RECURSE); }
+        else if (p->i + 1 < p->n && (sh_isname0(p->s[p->i + 1]) || p->s[p->i + 1] == '"' || p->s[p->i + 1] == '[')) { t = jp_node(p, Q_IDENT); }
+        else { p->i++; t = jp_node(p, Q_IDENT); }
+    } else if (c == '"') t = jp_string(p);
+    else if ((c >= '0' && c <= '9')) {
+        uint32_t e = p->i;
+        while (e < p->n && ((p->s[e] >= '0' && p->s[e] <= '9') || p->s[e] == '.' || p->s[e] == 'e' || p->s[e] == 'E' ||
+                            ((p->s[e] == '+' || p->s[e] == '-') && (p->s[e - 1] == 'e' || p->s[e - 1] == 'E')))) e++;
+        double x;
+        if (!num_parse_fast(p->s + p->i, e - p->i, &x)) { JQ_FAIL(J, "jq: number constant"); return 0; }
+        t = jp_node(p, Q_LIT); p->P->nd[t].lit = jq_num(J, x); p->i = e;
+    } else if (c == '(') {
+        p->i++;
+        t = jp_pipe(p);
+        if (!jp_eat(p, ")")) { JQ_FAIL(J, "jq: missing )"); return 0; }
+        if (t == p->nonterm1) p->nonterm1 = -1;
+        if (t == p->nonterm2) p->nonterm2 = -1;
+    } else if (c == '[') {
+        p->i++;
+        if (jp_eat(p, "]")) t = jp_node(p, Q_EMPTYARR);
+        else {
+            int b = jp_pipe(p);
+            if (!jp_eat(p, "]")) { JQ_FAIL(J, "jq: missing ]"); return 0; }
+            t = jp_node(p, Q_ARR); p->P->nd[t].a = b;
+        }
+    } else if (c == '{') {
+        t = jp_object(p); if (J->why) return 0;
+    } else if (c == '$') {
+        p->i++;
+        const uint8_t *nm; uint32_t nn;
+        if (!jp_ident(p, &nm, &nn)) { JQ_FAIL(J, "jq: variable"); return 0; }
+        if (sbx_eqs(nm, nn, "__loc__")) { JQ_FAIL(J, "jq: $__loc__"); return 0; }
+        t = jp_node(p, Q_VAR); p->P->nd[t].name = nm; p->P->nd[t].nn = nn;
+    } else if (c == '@') {
+        p->i++;
+        const uint8_t *nm; uint32_t nn;
+        if (!jp_ident(p, &nm, &nn)) { JQ_FAIL(J, "jq: format"); return 0; }
+        jp_ws(p);
+        if (p->i < p->n && p->s[p->i] == '"') { JQ_FAIL(J, "jq: format string"); return 0; }
+        t = jp_node(p, Q_FORMAT); p->P->nd[t].name = nm; p->P->nd[t].nn = nn;
+    } else if (jp_is(p, "if")) {
+        t = jp_if(p); if (J->why) return 0;
+    } else if (jp_is(p, "reduce")) {
+        t = jp_reduce(p); if (J->why) return 0;
     } else if (jp_is(p, "def")) {
         // a definition inside a term (e.g. after "(" ): parsed by jp_pipe
         t = jp_pipe(p);
@@ -717,6 +755,7 @@ SBX_HD static SBX_NOINLINE int jp_pipe(JqP *p) {
     uint32_t save = p->i;
     int src = jp_postfix(p);
     if (!p->J->why && jp_is(p, "as")) {
+        if (src == p->nonterm1 || src == p->nonterm2) { JQ_FAIL(p->J, "jq 1.6 syntax: `as` after a non-Term"); return 0; }
         p->i += 2;
         if (!jp_eat(p, "$")) { JQ_FAIL(p->J, "jq: destructuring"); return 0; }
         const uint8_t *nm; uint32_t nn;
@@ -742,9 +781,61 @@ SBX_HD static SBX_NOINLINE int jp_pipe(JqP *p) {
 struct JqEnv { const uint8_t *name; uint32_t nn; Jv *v; const JqEnv *next; };
 SBX_HD static bool jq_eval(JqCtx *J, const JqProg *P, int nd, Jv *in, const JqEnv *env, JqList *out);
 
+// ---- jq 1.6 runtime errors ("jq: error (at <stdin>:N): MSG", exit 5): the message text exactly as jq builds it
+SBX_HD static const char *jq_kname(uint8_t k) {
+    switch (k) { case JV_NULL: return "null"; case JV_FALSE: case JV_TRUE: return "boolean"; case JV_NUM: return "number";
+                 case JV_STR: return "string"; case JV_ARR: return "array"; default: return "object"; }
+}
+SBX_HD static SBX_NOINLINE SbxBuf *jq_rt_begin(JqCtx *J, uint32_t cap) {
+    if (J->why) return 0;
+    SbxBuf *b = (SbxBuf *)sbx_alloc(J->A, sizeof(SbxBuf));
+    uint8_t *m = (uint8_t *)sbx_alloc(J->A, cap);
+    if (!b || !m) { JQ_FAIL(J, "out of memory"); return 0; }
+    b->p = m; b->cap = cap; b->n = 0; b->trunc = 0;
+    return b;
+}
+SBX_HD static SBX_NOINLINE void jq_rt_end(JqCtx *J, SbxBuf *b) {
+    if (b->trunc) { JQ_FAIL(J, "jq: error message too long"); return; }
+    J->em = b->p; J->emn = (uint32_t)b->n; J->why = "jq runtime error"; J->rt = true;
+}
+// jv_dump_string_trunc(v, buf, 15): the compact dump, cut to 11 bytes + "..." past 14
+SBX_HD static SBX_NOINLINE void jq_rt_val(JqCtx *J, const Jv *v, SbxBuf *b) {
+    uint8_t t[24]; SbxBuf d; d.p = t; d.cap = sizeof(t); d.n = 0; d.trunc = 0;
+    const char *w = J->why;
+    if (!jq_dump(J, v, &d, -1, 0, false, false) && !d.trunc) { if (!w) JQ_FAIL(J, "jq: error value"); return; }
+    if (d.n > 14 || d.trunc) { sb_put(b, t, 11); sb_s(b, "..."); } else sb_put(b, t, (uint32_t)d.n);
+}
+SBX_HD static SBX_NOINLINE void jq_rt_iter(JqCtx *J, const Jv *v) {        // Cannot iterate over TYPE (VALUE)
+    SbxBuf *b = jq_rt_begin(J, 64); if (!b) return;
+    sb_s(b, "Cannot iterate over "); sb_s(b, jq_kname(v->k)); sb_s(b, " ("); jq_rt_val(J, v, b); sb_c(b, ')');
+    if (!J->why) jq_rt_end(J, b);
+}
+SBX_HD static SBX_NOINLINE void jq_rt_index(JqCtx *J, const Jv *v, const uint8_t *k, uint32_t kn, bool num) {
+    SbxBuf *b = jq_rt_begin(J, 48 + kn); if (!b) return;           // Cannot index TYPE with string "K" / with number
+    sb_s(b, "Cannot index "); sb_s(b, jq_kname(v->k));
+    if (num) sb_s(b, " with number");
+    else { sb_s(b, " with string \""); sb_put(b, k, kn); sb_c(b, '"'); }
+    jq_rt_end(J, b);
+}
+SBX_HD static SBX_NOINLINE void jq_rt_msg(JqCtx *J, const char *m, const Jv *v, const char *m2) {   // [m] or TYPE (VALUE) m2
+    SbxBuf *bf = jq_rt_begin(J, 96); if (!bf) return;
+    if (m) sb_s(bf, m);
+    if (v) { sb_s(bf, jq_kname(v->k)); sb_s(bf, " ("); jq_rt_val(J, v, bf); sb_s(bf, ") "); sb_s(bf, m2); }
+    if (!J->why) jq_rt_end(J, bf);
+}
+SBX_HD static SBX_NOINLINE void jq_rt_bin(JqCtx *J, const Jv *a, const Jv *b, const char *what) {   // type_error2
+    SbxBuf *bf = jq_rt_begin(J, 96); if (!bf) return;
+    sb_s(bf, jq_kname(a->k)); sb_s(bf, " ("); jq_rt_val(J, a, bf); sb_s(bf, ") and ");
+    sb_s(bf, jq_kname(b->k)); sb_s(bf, " ("); jq_rt_val(J, b, bf); sb_s(bf, ") "); sb_s(bf, what);
+    if (!J->why) jq_rt_end(J, bf);
+}
+// The generator of x.a failed with a jq error after producing L: jq (lazy) first ran the rest of the expression on
+// those outputs. mode 'p' pipe (x.b on each), 'a' `as` binding, 's' select, 'i' if (cond), 'd' `//`.
+// Gives false: the earlier error (the continuation's own one first, as in jq's order).
+SBX_HD static SBX_NOINLINE bool jq_rt_partial(JqCtx *J, const JqList *L);
 SBX_HD static SBX_NOINLINE Jv *jq_field(JqCtx *J, Jv *v, const uint8_t *k, uint32_t n) {
     if (v->k == JV_NULL) return J->vnull;
-    if (v->k != JV_OBJ) { JQ_FAIL(J, "jq: cannot index a non-object"); return J->vnull; }
+    if (v->k != JV_OBJ) { jq_rt_index(J, v, k, n, false); return J->vnull; }
     Jv *r = jq_get(v, k, n);
     return r ? r : J->vnull;
 }
@@ -752,7 +843,7 @@ SBX_HD static SBX_NOINLINE Jv *jq_index(JqCtx *J, Jv *v, Jv *k) {
     if (k->k == JV_STR) return jq_field(J, v, k->s, k->n);
     if (k->k == JV_NUM) {
         if (v->k == JV_NULL) return J->vnull;
-        if (v->k != JV_ARR) { JQ_FAIL(J, "jq: cannot index a non-array"); return J->vnull; }
+        if (v->k != JV_ARR) { jq_rt_index(J, v, 0, 0, true); return J->vnull; }
         double d = k->d; if (d != d) { JQ_FAIL(J, "jq: nan index"); return J->vnull; }
         double f = d >= 0 ? (double)(int64_t)d : -(double)(int64_t)(-d);
         if (f > d) f -= 1;                    // floor
@@ -834,7 +925,7 @@ SBX_HD static SBX_NOINLINE Jv *jq_arith(JqCtx *J, uint8_t op, Jv *a, Jv *b) {
             for (uint32_t k = 0; k < b->n; k++) r = jq_objset(J, r, b->key[k].p, b->key[k].n, b->a[k]);
             return r;
         }
-        JQ_FAIL(J, "jq: cannot add these types"); return J->vnull;
+        jq_rt_bin(J, a, b, "cannot be added"); return J->vnull;
     }
     if (op == '-') {
         if (a->k == JV_NUM && b->k == JV_NUM) return jq_num(J, NUM_SUB(a->d, b->d));
@@ -847,7 +938,7 @@ SBX_HD static SBX_NOINLINE Jv *jq_arith(JqCtx *J, uint8_t op, Jv *a, Jv *b) {
             }
             return jq_arr(J, &L);
         }
-        JQ_FAIL(J, "jq: cannot subtract these types"); return J->vnull;
+        jq_rt_bin(J, a, b, "cannot be subtracted"); return J->vnull;
     }
     if (op == '*') {
         if (a->k == JV_NUM && b->k == JV_NUM) return jq_num(J, NUM_MUL(a->d, b->d));
@@ -917,6 +1008,31 @@ SBX_HD static SBX_NOINLINE bool jq_ascii(const Jv *s) { for (uint32_t k = 0; k <
 SBX_HD static SBX_NOINLINE bool jq_call(JqCtx *J, const JqProg *P, const JqNode &x, Jv *in, const JqEnv *env, JqList *out);
 
 SBX_HD static bool jq_eval(JqCtx *J, const JqProg *P, int nd, Jv *in, const JqEnv *env, JqList *out);
+SBX_HD static SBX_NOINLINE bool jq_rt_partial(JqCtx *J, const JqList *L) {
+    if (!J->rt) return false;                       // a decline: nothing to replay
+    const JqProg *P = (const JqProg *)J->rP; const JqNode &x = *(const JqNode *)J->rx; Jv *in = J->rin;
+    const JqEnv *env = (const JqEnv *)J->renv; JqList *out = (JqList *)J->rout;
+    const char mode = x.k == Q_PIPE ? 'p' : x.k == Q_AS ? 'a' : x.k == Q_IF ? 'i' : x.k == Q_ALT ? 'd' : 's';
+    const char *w = J->why; uint8_t *em = J->em; uint32_t emn = J->emn;
+    J->why = 0; J->rt = false;
+    bool ok = true;
+    for (int k = 0; k < L->n && ok; k++) {
+        Jv *v = L->v[k];
+        if (mode == 'p') ok = jq_eval(J, P, x.b, v, env, out);
+        else if (mode == 'a') { JqEnv e{x.name, x.nn, v, env}; ok = jq_eval(J, P, x.b, in, &e, out); }
+        else if (mode == 's') { if (jq_truthy(v)) ok = jl_push(J, out, in); }
+        else if (mode == 'd') { if (jq_truthy(v)) ok = jl_push(J, out, v); }
+        else if (mode == 'i') {
+            if (jq_truthy(v)) ok = jq_eval(J, P, x.b, in, env, out);
+            else if (x.c >= 0) ok = jq_eval(J, P, x.c, in, env, out);
+            else ok = jl_push(J, out, in);
+        }
+        if (J->why) ok = false;
+    }
+    if (ok) { J->why = w; J->rt = true; J->em = em; J->emn = emn; }
+    return false;
+}
+
 SBX_HD static SBX_NOINLINE bool jq_ev_ident(JqCtx *J, const JqProg *P, const JqNode &x, Jv *in, const JqEnv *env, JqList *out) {
     bool ok = true;
     switch (0) { default:
@@ -949,7 +1065,7 @@ SBX_HD static SBX_NOINLINE bool jq_ev_iter(JqCtx *J, const JqProg *P, const JqNo
     switch (0) { default:
 
         if (in->k == JV_ARR || in->k == JV_OBJ) { for (uint32_t k = 0; k < in->n && ok; k++) ok = jl_push(J, out, in->a[k]); }
-        else { JQ_FAIL(J, "jq: cannot iterate"); ok = false; }
+        else { jq_rt_iter(J, in); ok = false; }
         break;
     }
     return ok;
@@ -979,8 +1095,10 @@ SBX_HD static SBX_NOINLINE bool jq_ev_index(JqCtx *J, const JqProg *P, const JqN
  {
         JqList A; A.v = 0; A.n = A.cap = 0;
         JqList B; B.v = 0; B.n = B.cap = 0;
-        if (x.a >= 0 && !jq_eval(J, P, x.a, in, env, &A)) { ok = false; break; }
-        if (x.k == Q_SLICE && x.b >= 0 && !jq_eval(J, P, x.b, in, env, &B)) { ok = false; break; }
+        if ((x.a >= 0 && !jq_eval(J, P, x.a, in, env, &A)) || (x.k == Q_SLICE && x.b >= 0 && !jq_eval(J, P, x.b, in, env, &B))) {
+            if (J->rt && (A.n || B.n)) { J->rt = false; J->why = "jq: error after the index's outputs"; }
+            ok = false; break;
+        }
         if (x.k == Q_INDEX) { for (int k = 0; k < A.n && ok; k++) { Jv *r = jq_index(J, in, A.v[k]); ok = !J->why && jl_push(J, out, r); } }
         else {
             int na = x.a >= 0 ? A.n : 1, nb = x.b >= 0 ? B.n : 1;
@@ -995,26 +1113,97 @@ SBX_HD static SBX_NOINLINE bool jq_ev_index(JqCtx *J, const JqProg *P, const JqN
     return ok;
 }
 
+// A chain of pipes / commas (nested on either side) as its operands in order, kept in the node (args, nargs): the
+// evaluator walks the chain in a loop, so its GPU stack does not grow with the chain's length
+SBX_HD static SBX_NOINLINE bool jq_chain(JqCtx *J, const JqProg *P, const JqNode &x) {
+    if (x.args) return true;
+    const uint8_t k = x.k;
+    // (an inner node of the chain that is flattened already is expanded again: same operands)
+    int n = 0, sp = 0, cap = 16;
+    int *st = (int *)sbx_alloc(J->A, sizeof(int) * 64), *ops = (int *)sbx_alloc(J->A, sizeof(int) * cap);
+    if (!st || !ops) { JQ_FAIL(J, "out of memory"); return false; }
+    st[sp++] = (int)(&x - P->nd);
+    while (sp) {                      // in-order over the nested nodes of the same kind (right child pushed first)
+        int nd = st[--sp];
+        const JqNode &y = P->nd[nd];
+        if (y.k == k) {
+            if (sp + 2 > 64) { JQ_FAIL(J, "jq: chain too deep"); return false; }
+            st[sp++] = y.b; st[sp++] = y.a; continue;
+        }
+        if (n >= cap) {
+            int *o2 = (int *)sbx_alloc(J->A, sizeof(int) * cap * 2);
+            if (!o2) { JQ_FAIL(J, "out of memory"); return false; }
+            for (int q = 0; q < n; q++) o2[q] = ops[q];
+            ops = o2; cap *= 2;
+        }
+        ops[n++] = nd;
+    }
+    JqNode &w = (JqNode &)x; w.nargs = n; w.args = ops;
+    return true;
+}
+// The stages ops[from..n) of a pipe chain on the values *cur (cold path: after a jq error in stage from-1, jq (lazy)
+// ran the later stages on that stage's outputs so far first; their own error comes first). Arguments P / env / out:
+// J->rP, J->renv, J->rout.
+SBX_HD static SBX_NOINLINE bool jq_pipe_rest(JqCtx *J, const int *ops, int n, int from, const JqList *cur0) {
+    const JqProg *P = (const JqProg *)J->rP; const JqEnv *env = (const JqEnv *)J->renv; JqList *out = (JqList *)J->rout;
+    JqList cur = *cur0;
+    for (int i = from; i < n - 1; i++) {
+        JqList nx; nx.v = 0; nx.n = nx.cap = 0;
+        for (int k = 0; k < cur.n; k++) if (!jq_eval(J, P, ops[i], cur.v[k], env, &nx)) {
+            if (!J->rt) return false;
+            const char *w = J->why; uint8_t *em = J->em; uint32_t emn = J->emn;
+            J->why = 0; J->rt = false;
+            J->rP = P; J->renv = env; J->rout = out;
+            if (jq_pipe_rest(J, ops, n, i + 1, &nx)) { J->why = w; J->rt = true; J->em = em; J->emn = emn; }
+            return false;
+        }
+        cur = nx;
+    }
+    for (int k = 0; k < cur.n; k++) if (!jq_eval(J, P, ops[n - 1], cur.v[k], env, out)) return false;
+    return true;
+}
+// (J->rP / rx / renv / rout set by the caller: no stack for them on the evaluator's chain)
+SBX_HD static SBX_NOINLINE bool jq_pipe_err(JqCtx *J, int from, const JqList *L) {
+    if (!J->rt) return false;
+    const JqNode &x = *(const JqNode *)J->rx;
+    const char *w = J->why; uint8_t *em = J->em; uint32_t emn = J->emn;
+    J->why = 0; J->rt = false;
+    if (jq_pipe_rest(J, x.args, x.nargs, from, L)) { J->why = w; J->rt = true; J->em = em; J->emn = emn; }
+    return false;
+}
+// a | b | c ...: stage by stage in a loop (the chain's length costs no GPU stack). The chain is flattened at parse
+// time (jq_chains); two stages take the smaller frame of jq_ev_pipe2.
 SBX_HD static SBX_NOINLINE bool jq_ev_pipe(JqCtx *J, const JqProg *P, const JqNode &x, Jv *in, const JqEnv *env, JqList *out) {
-    bool ok = true;
-    switch (0) { default:
- {
-        JqList L; L.v = 0; L.n = L.cap = 0;
-        if (!jq_eval(J, P, x.a, in, env, &L)) { ok = false; break; }
-        for (int k = 0; k < L.n && ok; k++) ok = jq_eval(J, P, x.b, L.v[k], env, out);
-        break;
+    JqList cur; cur.v = 0; cur.n = cur.cap = 0;
+    const int n = x.nargs;
+    if (!jq_eval(J, P, x.args[0], in, env, &cur)) return (J->rP = P, J->rx = &x, J->renv = env, J->rout = out, jq_pipe_err(J, 1, &cur));
+    for (int i = 1; i < n - 1; i++) {
+        JqList nx; nx.v = 0; nx.n = nx.cap = 0;
+        for (int k = 0; k < cur.n; k++) if (!jq_eval(J, P, x.args[i], cur.v[k], env, &nx)) return (J->rP = P, J->rx = &x, J->renv = env, J->rout = out, jq_pipe_err(J, i + 1, &nx));
+        cur = nx;
     }
+    for (int k = 0; k < cur.n; k++) if (!jq_eval(J, P, x.args[n - 1], cur.v[k], env, out)) return false;
+    return true;
+}
+SBX_HD static SBX_NOINLINE bool jq_ev_pipe2(JqCtx *J, const JqProg *P, const JqNode &x, Jv *in, const JqEnv *env, JqList *out) {
+    JqList L; L.v = 0; L.n = L.cap = 0;
+    if (!jq_eval(J, P, x.a, in, env, &L)) return (J->rP = P, J->rx = &x, J->renv = env, J->rout = out, jq_pipe_err(J, 1, &L));
+    for (int k = 0; k < L.n; k++) if (!jq_eval(J, P, x.b, L.v[k], env, out)) return false;
+    return true;
+}
+// flatten every pipe / comma chain of the program (before it runs)
+SBX_HD static SBX_NOINLINE bool jq_chains(JqCtx *J, const JqProg *P) {
+    for (int k = 0; k < P->n; k++) {
+        JqNode &y = P->nd[k];
+        if ((y.k == Q_PIPE || y.k == Q_COMMA) && !jq_chain(J, P, y)) return false;
+        if (y.k == Q_CALL && y.nargs == 1 && (sbx_eqs(y.name, y.nn, "map") || sbx_eqs(y.name, y.nn, "select"))) y.op = 'M';
     }
-    return ok;
+    return true;
 }
 
 SBX_HD static SBX_NOINLINE bool jq_ev_comma(JqCtx *J, const JqProg *P, const JqNode &x, Jv *in, const JqEnv *env, JqList *out) {
-    bool ok = true;
-    switch (0) { default:
- ok = jq_eval(J, P, x.a, in, env, out) && jq_eval(J, P, x.b, in, env, out); break;
-
-    }
-    return ok;
+    for (int k = 0; k < x.nargs; k++) if (!jq_eval(J, P, x.args[k], in, env, out)) return false;
+    return true;
 }
 
 SBX_HD static SBX_NOINLINE bool jq_ev_emptyarr(JqCtx *J, const JqProg *P, const JqNode &x, Jv *in, const JqEnv *env, JqList *out) {
@@ -1047,9 +1236,15 @@ SBX_HD static SBX_NOINLINE bool jq_ev_obj(JqCtx *J, const JqProg *P, const JqNod
         JqList cur; cur.v = 0; cur.n = cur.cap = 0;
         Jv *empty = jq_new(J, JV_OBJ);
         ok = jl_push(J, &cur, empty);
-        for (int e = 0; e + 1 < x.nargs && ok; e += 2) {
+        for (int e = 0; e + 1 < x.nargs && ok && cur.n; e += 2) {      // jq: no combination left, no more entries run
             JqList K; K.v = 0; K.n = K.cap = 0; JqList V; V.v = 0; V.n = V.cap = 0;
-            if (!jq_eval(J, P, x.args[e], in, env, &K) || !jq_eval(J, P, x.args[e + 1], in, env, &V)) { ok = false; break; }
+            bool kf = !jq_eval(J, P, x.args[e], in, env, &K);
+            if (kf || !jq_eval(J, P, x.args[e + 1], in, env, &V)) {
+                // jq nests the entries (the first one outermost, its key before its value): an error is jq's first one
+                // only if it came before any output of its generator and every generator before it had an output
+                if (J->rt && (!cur.n || (kf ? K.n != 0 : (V.n != 0 || !K.n)))) { J->rt = false; J->why = "jq: error inside an object's generator"; }
+                ok = false; break;
+            }
             JqList nx; nx.v = 0; nx.n = nx.cap = 0;
             for (int c = 0; c < cur.n && ok; c++) for (int k = 0; k < K.n && ok; k++) for (int v = 0; v < V.n && ok; v++) {
                 if (K.v[k]->k != JV_STR) { JQ_FAIL(J, "jq: object key is not a string"); ok = false; break; }
@@ -1068,12 +1263,21 @@ SBX_HD static SBX_NOINLINE bool jq_ev_str(JqCtx *J, const JqProg *P, const JqNod
     bool ok = true;
     switch (0) { default:
  {
-        // string interpolation: product of the parts' outputs (strings as is, others as JSON)
+        // string interpolation: product of the parts' outputs (strings as is, others as JSON). jq evaluates the last
+        // part first (the outermost loop): an empty part ends it there, an error is its first one if before any output
+        JqList *Ls = (JqList *)sbx_alloc(J->A, sizeof(JqList) * (x.nargs + 1));
+        if (!Ls) { JQ_FAIL(J, "out of memory"); ok = false; break; }
+        bool none = false;
+        for (int p = x.nargs - 1; p >= 0 && ok && !none; p--) {
+            Ls[p].v = 0; Ls[p].n = Ls[p].cap = 0;
+            if (!jq_eval(J, P, x.args[p], in, env, &Ls[p])) { if (J->rt && Ls[p].n) { J->rt = false; J->why = "jq: error after a string part's outputs"; } ok = false; }
+            else if (!Ls[p].n) none = true;
+        }
+        if (!ok || none) break;
         JqList cur; cur.v = 0; cur.n = cur.cap = 0;
         ok = jl_push(J, &cur, jq_str(J, (const uint8_t *)"", 0));
         for (int p = 0; p < x.nargs && ok; p++) {
-            JqList V; V.v = 0; V.n = V.cap = 0;
-            if (!jq_eval(J, P, x.args[p], in, env, &V)) { ok = false; break; }
+            JqList V = Ls[p];
             JqList nx; nx.v = 0; nx.n = nx.cap = 0;
             for (int v = 0; v < V.n && ok; v++) for (int c = 0; c < cur.n && ok; c++) {
                 Jv *t = V.v[v]->k == JV_STR ? V.v[v] : jq_tojson(J, V.v[v]);
@@ -1093,7 +1297,7 @@ SBX_HD static SBX_NOINLINE bool jq_ev_neg(JqCtx *J, const JqProg *P, const JqNod
     switch (0) { default:
  {
         JqList L; L.v = 0; L.n = L.cap = 0;
-        if (!jq_eval(J, P, x.a, in, env, &L)) { ok = false; break; }
+        if (!jq_eval(J, P, x.a, in, env, &L)) { if (J->rt && L.n) { J->rt = false; J->why = "jq: error after an operand's outputs"; } ok = false; break; }
         for (int k = 0; k < L.n && ok; k++) {
             if (L.v[k]->k != JV_NUM) { JQ_FAIL(J, "jq: negating a non-number"); ok = false; break; }
             ok = jl_push(J, out, jq_num(J, -L.v[k]->d));
@@ -1109,8 +1313,13 @@ SBX_HD static SBX_NOINLINE bool jq_ev_bin(JqCtx *J, const JqProg *P, const JqNod
     switch (0) { default:
  {
         JqList A; A.v = 0; A.n = A.cap = 0; JqList B; B.v = 0; B.n = B.cap = 0;
-        if (!jq_eval(J, P, x.a, in, env, &A) || !jq_eval(J, P, x.b, in, env, &B)) { ok = false; break; }
-        // jq: for each output of the right side, for each of the left
+        // jq: for each output of the right side (evaluated first), for each of the left
+        if (!jq_eval(J, P, x.b, in, env, &B)) { if (J->rt && B.n) { J->rt = false; J->why = "jq: error after an operand's outputs"; } ok = false; break; }
+        if (!B.n) break;
+        if (!jq_eval(J, P, x.a, in, env, &A)) {
+            if (J->rt && A.n) { J->rt = false; J->why = "jq: error after an operand's outputs"; }
+            ok = false; break;
+        }
         for (int q = 0; q < B.n && ok; q++) for (int k = 0; k < A.n && ok; k++) {
             Jv *r = jq_arith(J, x.op, A.v[k], B.v[q]);
             ok = !J->why && jl_push(J, out, r);
@@ -1126,7 +1335,7 @@ SBX_HD static SBX_NOINLINE bool jq_ev_and(JqCtx *J, const JqProg *P, const JqNod
     switch (0) { default:
  {
         JqList A; A.v = 0; A.n = A.cap = 0;
-        if (!jq_eval(J, P, x.a, in, env, &A)) { ok = false; break; }
+        if (!jq_eval(J, P, x.a, in, env, &A)) { if (J->rt && A.n) { J->rt = false; J->why = "jq: error after an operand's outputs"; } ok = false; break; }
         for (int k = 0; k < A.n && ok; k++) {
             bool t = jq_truthy(A.v[k]);
             if (x.k == Q_AND && !t) { ok = jl_push(J, out, J->vfalse); continue; }
@@ -1148,7 +1357,7 @@ SBX_HD static SBX_NOINLINE bool jq_ev_alt(JqCtx *J, const JqProg *P, const JqNod
         JqList A; A.v = 0; A.n = A.cap = 0;
         const char *sv = J->why;
         bool good = jq_eval(J, P, x.a, in, env, &A);
-        if (!good) { if (sv == 0 && J->why) { ok = false; break; } }    // errors are not suppressed here: decline
+        if (!good) { if (sv == 0 && J->why) { ok = (J->rP = P, J->rx = &x, J->rin = in, J->renv = env, J->rout = out, jq_rt_partial(J, &A)); break; } }   // jq 1.6: `//` passes errors on
         int before = out->n;
         for (int k = 0; k < A.n && ok; k++) if (jq_truthy(A.v[k])) ok = jl_push(J, out, A.v[k]);
         if (ok && out->n == before) ok = jq_eval(J, P, x.b, in, env, out);
@@ -1163,7 +1372,7 @@ SBX_HD static SBX_NOINLINE bool jq_ev_if(JqCtx *J, const JqProg *P, const JqNode
     switch (0) { default:
  {
         JqList C; C.v = 0; C.n = C.cap = 0;
-        if (!jq_eval(J, P, x.a, in, env, &C)) { ok = false; break; }
+        if (!jq_eval(J, P, x.a, in, env, &C)) { ok = (J->rP = P, J->rx = &x, J->rin = in, J->renv = env, J->rout = out, jq_rt_partial(J, &C)); break; }
         for (int k = 0; k < C.n && ok; k++) {
             if (jq_truthy(C.v[k])) ok = jq_eval(J, P, x.b, in, env, out);
             else if (x.c >= 0) ok = jq_eval(J, P, x.c, in, env, out);
@@ -1180,7 +1389,7 @@ SBX_HD static SBX_NOINLINE bool jq_ev_as(JqCtx *J, const JqProg *P, const JqNode
     switch (0) { default:
  {
         JqList S; S.v = 0; S.n = S.cap = 0;
-        if (!jq_eval(J, P, x.a, in, env, &S)) { ok = false; break; }
+        if (!jq_eval(J, P, x.a, in, env, &S)) { ok = (J->rP = P, J->rx = &x, J->rin = in, J->renv = env, J->rout = out, jq_rt_partial(J, &S)); break; }
         for (int k = 0; k < S.n && ok; k++) {
             JqEnv e{x.name, x.nn, S.v[k], env};
             ok = jq_eval(J, P, x.b, in, &e, out);
@@ -1227,16 +1436,12 @@ SBX_HD static SBX_NOINLINE bool jq_ev_var(JqCtx *J, const JqProg *P, const JqNod
     return ok;
 }
 
-SBX_HD static SBX_NOINLINE bool jq_ev_try(JqCtx *J, const JqProg *P, const JqNode &x, Jv *in, const JqEnv *env, JqList *out) {
-    bool ok = true;
-    switch (0) { default:
- {
-        // `?`: errors are suppressed in jq; here they decline unless the expression cannot fail
-        ok = jq_eval(J, P, x.a, in, env, out);
-        break;
-    }
-    }
-    return ok;
+SBX_HD static SBX_NOINLINE bool jq_try_catch(JqCtx *J, const JqProg *P, const JqNode &x) {   // true: the error is caught
+    if (!J->rt) return false;
+    const JqNode &y = P->nd[x.a];
+    bool simple = x.op == 'g' || y.k == Q_ITER || y.k == Q_FIELD || (y.k == Q_INDEX && y.a >= 0 && P->nd[y.a].k == Q_LIT);
+    if (simple) { J->why = 0; J->rt = false; return true; }
+    J->rt = false; J->why = "jq: error in the index of a step's ?"; return false;
 }
 
 SBX_HD static SBX_NOINLINE bool jq_ev_format(JqCtx *J, const JqProg *P, const JqNode &x, Jv *in, const JqEnv *env, JqList *out) {
@@ -1276,15 +1481,49 @@ SBX_HD static SBX_NOINLINE bool jq_ev_format(JqCtx *J, const JqProg *P, const Jq
     return ok;
 }
 
+// map(f) / select(f): the common filters with a filter argument, in a small frame (they recurse into the evaluator)
 SBX_HD static SBX_NOINLINE bool jq_ev_call(JqCtx *J, const JqProg *P, const JqNode &x, Jv *in, const JqEnv *env, JqList *out) {
-    bool ok = true;
-    switch (0) { default:
- ok = jq_call(J, P, x, in, env, out); break;
-
+    return jq_call(J, P, x, in, env, out);
+}
+// map(f) / select(f) (op 'M'): the common filters with a filter argument, in a small frame (they recurse)
+SBX_HD static SBX_NOINLINE bool jq_ev_ms(JqCtx *J, const JqProg *P, const JqNode &x, Jv *in, const JqEnv *env, JqList *out) {
+    JqList L; L.v = 0; L.n = L.cap = 0;
+    if (x.name[0] == 'm') {
+        if (in->k != JV_ARR && in->k != JV_OBJ) return jq_call(J, P, x, in, env, out);
+        for (uint32_t k = 0; k < in->n; k++) if (!jq_eval(J, P, x.args[0], in->a[k], env, &L)) return false;
+        return jl_push(J, out, jq_arr(J, &L)) && !J->why;
     }
-    return ok;
+    if (!jq_eval(J, P, x.args[0], in, env, &L)) {
+        if (J->rt) {               // a jq error after some outputs of f: jq emitted . for the truthy ones first
+            const char *w = J->why; J->why = 0;
+            for (int k = 0; k < L.n; k++) if (jq_truthy(L.v[k]) && !jl_push(J, out, in)) return false;
+            J->why = w;
+        }
+        return false;
+    }
+    for (int k = 0; k < L.n; k++) if (jq_truthy(L.v[k]) && !jl_push(J, out, in)) return false;
+    return !J->why;
 }
 
+// Forms whose outputs before a jq error (and the error itself) are the ones jq's lazy evaluation gives: a runtime
+// error passing any other form declines (binary operators and string parts run right to left in jq, reduce, first(f)..)
+SBX_HD static SBX_NOINLINE bool jq_rt_lazy(const JqProg *P, const JqNode &x) {
+    switch (x.k) {
+    case Q_IDENT: case Q_LIT: case Q_FIELD: case Q_ITER: case Q_INDEX: case Q_SLICE: case Q_PIPE: case Q_COMMA: case Q_ARR:
+    case Q_OBJ: case Q_TRY: case Q_ALT: case Q_IF: case Q_AS: case Q_VAR: case Q_EMPTYARR: case Q_BIN: case Q_AND: case Q_OR:
+    case Q_NEG: case Q_STR: case Q_FORMAT: return true;
+    case Q_CALL:
+        return x.nargs == 0 || (x.nargs == 1 && (sbx_eqs(x.name, x.nn, "map") || sbx_eqs(x.name, x.nn, "select") ||
+               sbx_eqs(x.name, x.nn, "sort_by") || sbx_eqs(x.name, x.nn, "group_by") || sbx_eqs(x.name, x.nn, "unique_by") ||
+               sbx_eqs(x.name, x.nn, "min_by") || sbx_eqs(x.name, x.nn, "max_by") ||
+               sbx_eqs(x.name, x.nn, "first") || sbx_eqs(x.name, x.nn, "last"))) ||
+               (x.nargs == 2 && sbx_eqs(x.name, x.nn, "limit")) ||
+               (x.nargs == 1 && P->nd[x.args[0]].k == Q_LIT && (sbx_eqs(x.name, x.nn, "has") || sbx_eqs(x.name, x.nn, "split") ||
+                sbx_eqs(x.name, x.nn, "join") || sbx_eqs(x.name, x.nn, "test") || sbx_eqs(x.name, x.nn, "startswith") ||
+                sbx_eqs(x.name, x.nn, "endswith")));
+    default: return false;
+    }
+}
 // Each filter node -> its outputs. The cases are separate functions so that the recursion (one jq_eval + one case
 // frame per AST level) stays small on the GPU stack; J->depth bounds it.
 SBX_HD static SBX_NOINLINE bool jq_eval(JqCtx *J, const JqProg *P, int nd, Jv *in, const JqEnv *env, JqList *out) {
@@ -1300,7 +1539,7 @@ SBX_HD static SBX_NOINLINE bool jq_eval(JqCtx *J, const JqProg *P, int nd, Jv *i
     case Q_ITER: ok = jq_ev_iter(J, P, x, in, env, out); break;
     case Q_RECURSE: ok = jq_ev_recurse(J, P, x, in, env, out); break;
     case Q_INDEX: case Q_SLICE: ok = jq_ev_index(J, P, x, in, env, out); break;
-    case Q_PIPE: ok = jq_ev_pipe(J, P, x, in, env, out); break;
+    case Q_PIPE: ok = x.nargs == 2 ? jq_ev_pipe2(J, P, x, in, env, out) : jq_ev_pipe(J, P, x, in, env, out); break;
     case Q_COMMA: ok = jq_ev_comma(J, P, x, in, env, out); break;
     case Q_EMPTYARR: ok = jq_ev_emptyarr(J, P, x, in, env, out); break;
     case Q_ARR: ok = jq_ev_arr(J, P, x, in, env, out); break;
@@ -1314,12 +1553,15 @@ SBX_HD static SBX_NOINLINE bool jq_eval(JqCtx *J, const JqProg *P, int nd, Jv *i
     case Q_AS: ok = jq_ev_as(J, P, x, in, env, out); break;
     case Q_REDUCE: ok = jq_ev_reduce(J, P, x, in, env, out); break;
     case Q_VAR: ok = jq_ev_var(J, P, x, in, env, out); break;
-    case Q_TRY: ok = jq_ev_try(J, P, x, in, env, out); break;
+    // `?`: a jq error ends the outputs (those before it stay); a step's `?` (.a? .[]?) covers that step only, a
+    // term's `?` is jq 1.6's try (jq_try_catch; jq_run_all declines an error left with such a try). No frame of its own.
+    case Q_TRY: ok = jq_eval(J, P, x.a, in, env, out) || jq_try_catch(J, P, x); break;
     case Q_FORMAT: ok = jq_ev_format(J, P, x, in, env, out); break;
-    case Q_CALL: ok = jq_ev_call(J, P, x, in, env, out); break;
+    case Q_CALL: ok = x.op == 'M' ? jq_ev_ms(J, P, x, in, env, out) : jq_ev_call(J, P, x, in, env, out); break;
     default: JQ_FAIL(J, "jq: node"); ok = false;
     }
     J->depth--;
+    if (J->rt && !jq_rt_lazy(P, x)) { J->rt = false; J->why = "jq: error inside an eagerly evaluated form"; }
     return ok && !J->why;
 }
 
@@ -1366,7 +1608,7 @@ SBX_HD static SBX_NOINLINE int jq_call0(JqCtx *J, const JqProg *P, const JqNode 
             case JV_STR: return jl_push(J, out, jq_num(J, jq_cplen(in->s, in->n))) ? 1 : 0;
             case JV_ARR: case JV_OBJ: return jl_push(J, out, jq_num(J, in->n)) ? 1 : 0;
         }
-        return fail("jq: length of a boolean");
+        jq_rt_msg(J, 0, in, "has no length"); return 0;
     }
     if (is("utf8bytelength", 0)) { if (in->k != JV_STR) return fail("jq: utf8bytelength"); return jl_push(J, out, jq_num(J, in->n)) ? 1 : 0; }
     if (is("type", 0)) {
@@ -1379,7 +1621,7 @@ SBX_HD static SBX_NOINLINE int jq_call0(JqCtx *J, const JqProg *P, const JqNode 
             int *ix = x.name[4] == '_' ? 0 : jq_sorted_keys(J, in);
             for (uint32_t k = 0; k < in->n; k++) { uint32_t q = ix ? (uint32_t)ix[k] : k; if (!jl_push(J, &L, jq_str(J, in->key[q].p, in->key[q].n))) return 0; }
         } else if (in->k == JV_ARR) { for (uint32_t k = 0; k < in->n; k++) if (!jl_push(J, &L, jq_num(J, k))) return 0; }
-        else return fail("jq: keys of a scalar");
+        else { jq_rt_msg(J, 0, in, "has no keys"); return 0; }
         return jl_push(J, out, jq_arr(J, &L)) ? 1 : 0;
     }
     if (is("add", 0)) {
@@ -1434,7 +1676,7 @@ SBX_HD static SBX_NOINLINE int jq_call0(JqCtx *J, const JqProg *P, const JqNode 
         return jl_push(J, out, v) ? 1 : 0;
     }
     if (is("ascii_downcase", 0) || is("ascii_upcase", 0)) {
-        if (in->k != JV_STR) return fail("jq: ascii_downcase of a non-string");
+        if (in->k != JV_STR) { jq_rt_msg(J, "explode input must be a string", 0, 0); return 0; }
         uint8_t *b = (uint8_t *)sbx_alloc(J->A, in->n + 1);
         if (!b) return fail("out of memory");
         bool dn = x.name[6] == 'd';
@@ -1442,6 +1684,7 @@ SBX_HD static SBX_NOINLINE int jq_call0(JqCtx *J, const JqProg *P, const JqNode 
         return jl_push(J, out, jq_str(J, b, in->n)) ? 1 : 0;
     }
     if (is("sort", 0) || is("unique", 0) || is("min", 0) || is("max", 0) || is("reverse", 0)) {
+        if (in->k != JV_ARR && x.name[0] == 's') { jq_rt_msg(J, 0, in, "cannot be sorted, as it is not an array"); return 0; }
         if (in->k != JV_ARR) return fail("jq: sort of a non-array");
         int n = (int)in->n;
         if (x.name[0] == 'r') {
@@ -1465,6 +1708,7 @@ SBX_HD static SBX_NOINLINE int jq_call0(JqCtx *J, const JqProg *P, const JqNode 
         return jl_push(J, out, jq_arr(J, &L)) ? 1 : 0;
     }
     if (is("to_entries", 0)) {
+        if (in->k != JV_OBJ && in->k != JV_ARR) { jq_rt_msg(J, 0, in, "has no keys"); return 0; }   // keys_unsorted
         if (in->k != JV_OBJ) return fail("jq: to_entries of a non-object");
         JqList L; L.v = 0; L.n = L.cap = 0;
         for (uint32_t k = 0; k < in->n; k++) {
@@ -1520,7 +1764,7 @@ SBX_HD static SBX_NOINLINE int jq_call1(JqCtx *J, const JqProg *P, const JqNode 
     const int *A = x.args;
     // ---- arity 1 (filters evaluated per element)
     if (is("map", 1)) {
-        if (in->k != JV_ARR && in->k != JV_OBJ) return fail("jq: map of a scalar");
+        if (in->k != JV_ARR && in->k != JV_OBJ) { jq_rt_iter(J, in); return 0; }   // def map(f): [.[] | f];
         JqList L; L.v = 0; L.n = L.cap = 0;
         for (uint32_t k = 0; k < in->n; k++) if (!jq_eval(J, P, A[0], in->a[k], env, &L)) return 0;
         return jl_push(J, out, jq_arr(J, &L)) ? 1 : 0;
@@ -1538,7 +1782,7 @@ SBX_HD static SBX_NOINLINE int jq_call1(JqCtx *J, const JqProg *P, const JqNode 
     }
     if (is("select", 1)) {
         JqList L; L.v = 0; L.n = L.cap = 0;
-        if (!jq_eval(J, P, A[0], in, env, &L)) return 0;
+        if (!jq_eval(J, P, A[0], in, env, &L)) { (J->rP = P, J->rx = &x, J->rin = in, J->renv = env, J->rout = out, jq_rt_partial(J, &L)); return 0; }
         for (int k = 0; k < L.n; k++) if (jq_truthy(L.v[k]) && !jl_push(J, out, in)) return 0;
         return 1;
     }
@@ -1549,7 +1793,12 @@ SBX_HD static SBX_NOINLINE int jq_call1(JqCtx *J, const JqProg *P, const JqNode 
             Jv *key = L.v[k];
             if (in->k == JV_OBJ && key->k == JV_STR) { if (!jl_push(J, out, jq_bool(J, jq_get(in, key->s, key->n) != 0))) return 0; }
             else if (in->k == JV_ARR && key->k == JV_NUM) { if (!jl_push(J, out, jq_bool(J, key->d >= 0 && key->d < in->n))) return 0; }
-            else return fail("jq: has() types");
+            else {
+                // jv_has: "Cannot check whether TYPE has a KEYTYPE key"
+                SbxBuf *bf = jq_rt_begin(J, 80); if (!bf) return 0;
+                sb_s(bf, "Cannot check whether "); sb_s(bf, jq_kname(in->k)); sb_s(bf, " has a "); sb_s(bf, jq_kname(key->k)); sb_s(bf, " key");
+                jq_rt_end(J, bf); return 0;
+            }
         }
         return 1;
     }
@@ -1598,17 +1847,27 @@ SBX_HD static SBX_NOINLINE int jq_call1b(JqCtx *J, const JqProg *P, const JqNode
     }
     if (is("first", 1) || is("last", 1)) {
         JqList L; L.v = 0; L.n = L.cap = 0;
-        if (!jq_eval(J, P, A[0], in, env, &L)) return 0;
+        if (!jq_eval(J, P, A[0], in, env, &L)) {
+            if (!(J->rt && L.n && x.name[0] == 'f')) return 0;
+            J->rt = false; J->why = 0;                  // def first(f): label $out | f | ., break $out;  (never sees the error)
+        }
         if (!L.n) return 1;
         return jl_push(J, out, x.name[0] == 'f' ? L.v[0] : L.v[L.n - 1]) ? 1 : 0;
     }
     if (is("limit", 2)) {
         Jv *n = jq_one(J, P, A[0], in, env);
         if (!n || n->k != JV_NUM) return fail("jq: limit count");
+        // jq 1.6: label $out | foreach f as $item (0; .+1; $item, if . >= $n then break $out ..): limit(0; f) gives
+        // f's first output; a negative count gives all of f
+        double lim = n->d == 0 ? 1 : n->d;
         JqList L; L.v = 0; L.n = L.cap = 0;
-        if (!jq_eval(J, P, A[1], in, env, &L)) return 0;
-        for (int k = 0; k < L.n && k < n->d; k++) if (!jl_push(J, out, L.v[k])) return 0;
-        return 1;
+        bool good = jq_eval(J, P, A[1], in, env, &L);
+        if (!good && !J->rt) return 0;
+        if (!good && lim > 0 && L.n >= lim) { J->rt = false; J->why = 0; good = true; }   // stopped before the error
+        const char *w = J->why; J->why = 0;
+        for (int k = 0; k < L.n && (lim < 0 || k < lim); k++) if (!jl_push(J, out, L.v[k])) return 0;
+        J->why = w;
+        return good ? 1 : 0;
     }
     if (is("range", 1) || is("range", 2)) {
         Jv *a = jq_one(J, P, A[0], in, env), *b = x.nargs == 2 ? jq_one(J, P, A[1], in, env) : 0;
@@ -1651,7 +1910,7 @@ SBX_HD static SBX_NOINLINE int jq_callv(JqCtx *J, const JqProg *P, const JqNode 
             if (is("contains", 1)) { bool r = jq_contains(J, in, a); if (J->why || !jl_push(J, out, jq_bool(J, r))) return 0; continue; }
             if (is("inside", 1)) { bool r = jq_contains(J, a, in); if (J->why || !jl_push(J, out, jq_bool(J, r))) return 0; continue; }
             if (is("startswith", 1) || is("endswith", 1)) {
-                if (in->k != JV_STR || a->k != JV_STR) return fail("jq: startswith types");
+                if (in->k != JV_STR || a->k != JV_STR) { jq_rt_msg(J, x.name[0] == 's' ? "startswith() requires string inputs" : "endswith() requires string inputs", 0, 0); return 0; }
                 bool r = a->n <= in->n && (x.name[0] == 's' ? sbx_eq(in->s, a->n, a->s, a->n) : sbx_eq(in->s + in->n - a->n, a->n, a->s, a->n));
                 if (!jl_push(J, out, jq_bool(J, r))) return 0;
                 continue;
@@ -1666,7 +1925,7 @@ SBX_HD static SBX_NOINLINE int jq_callv(JqCtx *J, const JqProg *P, const JqNode 
                 continue;
             }
             if (is("split", 1)) {
-                if (in->k != JV_STR || a->k != JV_STR) return fail("jq: split types");
+                if (in->k != JV_STR || a->k != JV_STR) { jq_rt_msg(J, "split input and separator must be strings", 0, 0); return 0; }
                 if (a->n == 0) return fail("jq: split by \"\"");
                 JqList R; R.v = 0; R.n = R.cap = 0;
                 if (in->n) {
@@ -1678,20 +1937,23 @@ SBX_HD static SBX_NOINLINE int jq_callv(JqCtx *J, const JqProg *P, const JqNode 
                 continue;
             }
             if (is("join", 1)) {
+                if ((in->k == JV_NULL || in->k == JV_NUM || in->k == JV_STR || in->k == JV_TRUE || in->k == JV_FALSE) && a->k == JV_STR) { jq_rt_iter(J, in); return 0; }
                 if (in->k != JV_ARR || a->k != JV_STR) return fail("jq: join types");
                 if (!in->n) { if (!jl_push(J, out, jq_str(J, (const uint8_t *)"", 0))) return 0; continue; }
                 Jv *acc = jq_str(J, (const uint8_t *)"", 0);
                 for (uint32_t q = 0; q < in->n; q++) {
                     Jv *e = in->a[q];
                     Jv *t = e->k == JV_NULL ? jq_str(J, (const uint8_t *)"", 0) : e->k == JV_STR ? e : (e->k == JV_ARR || e->k == JV_OBJ) ? 0 : jq_tojson(J, e);
-                    if (!t) return fail("jq: join of a container");
                     if (q) acc = jq_concat(J, acc->s, acc->n, a->s, a->n);
+                    if (!t) { jq_rt_bin(J, acc, e, "cannot be added"); return 0; }   // jq 1.6's join: . + $x + $i
                     acc = jq_concat(J, acc->s, acc->n, t->s, t->n);
                 }
                 if (!jl_push(J, out, acc)) return 0;
                 continue;
             }
             if (is("test", 1) || is("test", 2) || is("sub", 2) || is("gsub", 2) || is("sub", 3) || is("gsub", 3)) {
+                const bool sub0 = x.name[0] != 't';
+                if (in->k != JV_STR && !sub0) { jq_rt_msg(J, 0, in, "cannot be matched, as it is not a string"); return 0; }
                 if (in->k != JV_STR) return fail("jq: regex on a non-string");
                 if (!jq_ascii(in)) return fail("jq: regex on non-ASCII text");
                 bool sub = x.name[0] != 't';
@@ -1904,14 +2166,14 @@ SBX_HD static SBX_NOINLINE bool jq_cat_files(SbxSh *S, SbxIO *io, const SbxArg *
 // $ENV: the exported variables (in the order the shell made them; jq reads environ), bound in front of env
 SBX_HD static SBX_NOINLINE JqEnv *jq_env_bind(JqCtx *J, SbxSh *S, JqEnv *env) {
     Jv *o = jq_new(J, JV_OBJ);
-    int ne = 0; for (int k = 0; k < S->nvar; k++) if ((S->var[k].flags & SHV_EXPORT) && !(S->var[k].flags & SHV_ARRAY)) ne++;
+    int ne = 0; for (int k = 0; k < S->nvar; k++) if ((S->var[k].flags & SHV_EXPORT) && !(S->var[k].flags & SHV_ANY_ARR)) ne++;
     SbxArg *ks = (SbxArg *)sbx_alloc(J->A, sizeof(SbxArg) * (ne + 1)); Jv **vs = (Jv **)sbx_alloc(J->A, sizeof(Jv *) * (ne + 1));
     JqEnv *e = (JqEnv *)sbx_alloc(J->A, sizeof(JqEnv));
     if (!ks || !vs || !e) return 0;
     int q = 0;
     for (int k = 0; k < S->nvar; k++) {
         const ShVar &v = S->var[k];
-        if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ARRAY)) continue;
+        if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ANY_ARR)) continue;
         if (!jq_utf8_ok(v.val, v.vlen)) { S->why = "jq: $ENV with invalid UTF-8"; return 0; }
         ks[q] = SbxArg{v.name, v.nlen}; vs[q] = jq_str(J, v.val, v.vlen); q++;
     }
@@ -1943,30 +2205,86 @@ SBX_HD static SBX_NOINLINE JqEnv *jq_file_var(JqCtx *J, SbxSh *S, SbxIO *io, con
     return e;
 }
 
+struct JqPrep {                 // jq_prepare's options for jq_compile / jq_inputs
+    JqCtx *J; const uint8_t *filt; uint32_t nfilt; bool nullin, rawin, slurp, stdin_prog;
+    SbxArg *files; int nf, fl, indent; JqEnv *env; JqProg *P; int root;
+};
+struct JqRunArgs { JqPrep *Q; JqCtx *J; const JqProg *P; int root; JqList ins; const JqEnv *env; int fl, indent, fstatus;
+                  // where jq 1.6 says an input value is, for its runtime errors: lmode 0 "<unknown>" (-n), 1 LABEL:LINE
+                  // (endp[k]: the offset of the byte that completed value k, dn: at EOF), 2 not modeled
+                  int lmode; const uint8_t *lab; uint32_t nlab; const uint8_t *d; uint32_t dn; uint32_t *endp; };
+// jq_util_input_next_input reads its input with fgets(buf, 4096): the line count is the number of chunks (at most
+// 4095 bytes, up to a newline) read so far that ended in a newline, the chunk holding the value's last byte included
+SBX_HD static SBX_NOINLINE uint32_t jq_rt_line(const uint8_t *d, uint32_t dn, uint32_t pos) {
+    uint32_t line = 0, st = 0;
+    while (st < dn) {
+        uint32_t e = st;
+        while (e < dn && e - st < 4095 && d[e] != '\n') e++;
+        bool nl = e < dn && d[e] == '\n' && e - st < 4095;
+        if (nl) { e++; line++; }
+        if (pos < e) return line;
+        st = e;
+    }
+    return line;
+}
+// Input k ended with a jq runtime error: its line "jq: error (at LABEL:LINE): MSG" (stderr, collected in *E)
+SBX_HD static SBX_NOINLINE bool jq_rt_report(JqRunArgs *R, int k, SbxBuf **Ep) {
+    JqCtx *J = R->J; SbxSh *S = J->S; const JqProg *P = R->P;
+    if (R->lmode == 2 || R->fstatus) { S->why = "jq: runtime error with this input form"; return false; }
+    for (int q = 0; q < P->n; q++) if (P->nd[q].k == Q_TRY && P->nd[q].op == 'g') { S->why = "jq: runtime error with a try in the filter"; return false; }
+    SbxBuf *E = *Ep;
+    if (!E) { E = (SbxBuf *)sbx_alloc(J->A, sizeof(SbxBuf)); uint8_t *m = (uint8_t *)sbx_alloc(J->A, 1 << 16);
+              if (!E || !m) return false; E->p = m; E->cap = 1 << 16; E->n = 0; E->trunc = 0; *Ep = E; }
+    sb_s(E, "jq: error (at ");
+    if (R->lmode == 0) sb_s(E, "<unknown>");
+    else { sb_put(E, R->lab, R->nlab); sb_c(E, ':'); sb_u(E, jq_rt_line(R->d, R->dn, R->endp[k])); }
+    sb_s(E, "): "); sb_put(E, J->em, J->emn); sb_c(E, '\n');
+    if (E->trunc) { S->why = "jq: too many errors"; return false; }
+    J->why = 0; J->rt = false;
+    return true;
+}
+// jq's stderr is unbuffered, its stdout block-buffered (4 KiB): the error lines come first unless the output passed a buffer
+SBX_HD static SBX_NOINLINE bool jq_rt_flush(JqRunArgs *R, SbxIO *io, SbxBuf *E, uint64_t o0) {
+    SbxBuf *o = io->out;
+    if (io->err != o) { sb_put(io->err, E->p, (uint32_t)E->n); return true; }
+    uint32_t on = (uint32_t)(o->n - o0);
+    if (on > 4096 || o->trunc) { R->J->S->why = "jq: error and output order"; return false; }
+    uint8_t *t = (uint8_t *)sbx_alloc(R->J->A, on + 1);
+    if (!t) return false;
+    memcpy(t, o->p + o0, on); o->n = o0;
+    sb_put(o, E->p, (uint32_t)E->n); sb_put(o, t, on);
+    return true;
+}
 // Run the program on every input and print the results (out of bi_jq: only this frame sits on the evaluator's chain)
-SBX_HD static SBX_NOINLINE int jq_run_all(JqCtx *J, const JqProg *P, int root, JqList *ins, const JqEnv *env, SbxIO *io, int fl, int indent, int fstatus) {
+SBX_HD static SBX_NOINLINE int jq_run_all(JqRunArgs *R, SbxIO *io) {
+    JqCtx *J = R->J; const JqProg *P = R->P; JqList *ins = &R->ins; const int fl = R->fl;
     SbxSh *S = J->S;
-    Jv *last = 0; bool any = false;
     SbxBuf *o = io->out;
     const uint64_t o0 = o->n;
+    SbxBuf *E = 0;                                  // the runtime errors (stderr: unbuffered, before the outputs)
+    int st = 14;                                    // jq 1.6 process(): 14 no output, 0/11 (-e) the last output, 5 an error
     for (int k = 0; k < ins->n; k++) {
         JqList outs; outs.v = 0; outs.n = outs.cap = 0;
-        if (!jq_eval(J, P, root, ins->v[k], env, &outs)) { S->why = J->why ? J->why : "jq"; return SBX_UNSUPPORTED; }
+        bool good = jq_eval(J, P, R->root, ins->v[k], R->env, &outs);
+        if (!good && !J->rt) { S->why = J->why ? J->why : "jq"; return SBX_UNSUPPORTED; }
+        st = 14;
         for (int q = 0; q < outs.n; q++) {
             Jv *v = outs.v[q];
             if ((fl & 1) && v->k == JV_STR) sb_put(o, v->s, v->n);
-            else if (!jq_dump(J, v, o, (fl & 4) ? -1 : indent == 0 ? -1 : indent, 0, (fl & 8) != 0, (fl & 16) != 0)) { S->why = J->why ? J->why : "jq output"; return SBX_UNSUPPORTED; }
+            else if (!jq_dump(J, v, o, (fl & 4) ? -1 : R->indent == 0 ? -1 : R->indent, 0, (fl & 8) != 0, (fl & 16) != 0)) { S->why = J->why ? J->why : "jq output"; return SBX_UNSUPPORTED; }
             if (!(fl & 2)) sb_c(o, '\n');
-            last = v; any = true;
+            st = (fl & 32) && (v->k == JV_NULL || v->k == JV_FALSE) ? 11 : 0;
         }
+        if (!good) { if (!jq_rt_report(R, k, &E)) return SBX_UNSUPPORTED; st = 5; }
     }
+    if (E && !jq_rt_flush(R, io, E, o0)) return SBX_UNSUPPORTED;
     // jq's stdout is block-buffered: its file errors come first unless the output passed a buffer (4 KiB)
-    if (fstatus && io->out == io->err && o->n - o0 > 4096) { S->why = "jq: error and output order"; return SBX_UNSUPPORTED; }
-    if (fl & 32) return !any ? 4 : (last->k == JV_NULL || last->k == JV_FALSE) ? 1 : 0;
-    return fstatus;
+    if (R->fstatus && io->out == io->err && o->n - o0 > 4096) { S->why = "jq: error and output order"; return SBX_UNSUPPORTED; }
+    if (fl & 32) return st >= 10 ? st - 10 : st;
+    if (R->fstatus) return R->fstatus;
+    return st >= 10 ? 0 : st;
 }
 
-struct JqRunArgs { JqCtx *J; const JqProg *P; int root; JqList ins; const JqEnv *env; int fl, indent, fstatus; };
 #define JQ_PREPARED (-9999)
 // Parse the options, the program and the inputs (JQ_PREPARED: R is ready for jq_run_all; else the exit status)
 SBX_HD static SBX_NOINLINE int jq_prepare(SbxSh *S, int argc, SbxArg *av, SbxIO *io, JqRunArgs *R) {
@@ -1983,7 +2301,8 @@ SBX_HD static SBX_NOINLINE int jq_prepare(SbxSh *S, int argc, SbxArg *av, SbxIO 
     bool rawin = false, ffile = false, stdin_prog = false;
     int indent = 2;
     const uint8_t *filt = 0; uint32_t nfilt = 0;
-    SbxArg files[16]; int nf = 0;
+    SbxArg *files = (SbxArg *)sbx_alloc(J->A, sizeof(SbxArg) * 16); int nf = 0;     // arena: small frame
+    if (!files) return SBX_UNSUPPORTED;
     auto readf = [&](const SbxArg &f, const uint8_t **d, uint32_t *n, int *st) -> bool { return jq_readf(S, io, f, d, n, st); };
     JqEnv *env = 0;
     bool opts = true;
@@ -2059,17 +2378,35 @@ SBX_HD static SBX_NOINLINE int jq_prepare(SbxSh *S, int argc, SbxArg *av, SbxIO 
         bool blank = true; for (uint32_t q = 0; q < nfilt; q++) if (!jq_ws(filt[q])) blank = false;
         if (blank) { filt = (const uint8_t *)"."; nfilt = 1; }
     }
-    // parse the filter
+    const int fl = (raw ? 1 : 0) | (join ? 2 : 0) | (compact ? 4 : 0) | (sortk ? 8 : 0) | (tab ? 16 : 0) | (estat ? 32 : 0);
+    JqPrep *Q = (JqPrep *)sbx_alloc(J->A, sizeof(JqPrep));
+    if (!Q) return SBX_UNSUPPORTED;
+    Q->J = J; Q->filt = filt; Q->nfilt = nfilt; Q->nullin = nullin; Q->rawin = rawin; Q->slurp = slurp; Q->stdin_prog = stdin_prog;
+    Q->files = files; Q->nf = nf; Q->fl = fl; Q->indent = indent; Q->env = env; Q->P = 0; Q->root = 0;
+    R->Q = Q;
+    return JQ_PREPARED;
+}
+// the filter's parse (out of jq_prepare: the parser recurses, the options' frame is gone)
+SBX_HD static SBX_NOINLINE int jq_compile(SbxSh *S, JqPrep *Q) {
+    JqCtx *J = Q->J; const uint8_t *filt = Q->filt; uint32_t nfilt = Q->nfilt;
     JqProg *P = (JqProg *)sbx_alloc(J->A, sizeof(JqProg));
     if (!P) return SBX_UNSUPPORTED;
-    P->cap = (int)(nfilt * 4 + 32); P->n = 0;
+    P->cap = (int)(nfilt * 6 + 32); P->n = 0;
     P->nd = (JqNode *)sbx_alloc(J->A, sizeof(JqNode) * P->cap);
     if (!P->nd) return SBX_UNSUPPORTED;
-    JqP p; p.J = J; p.P = P; p.s = filt; p.n = nfilt; p.i = 0; p.depth = 0; p.defs = 0;
+    JqP p; p.J = J; p.P = P; p.s = filt; p.n = nfilt; p.i = 0; p.depth = 0; p.defs = 0; p.nonterm1 = p.nonterm2 = -1;
     int root = jp_pipe(&p);
     jp_ws(&p);
     if (J->why || p.i != p.n) { S->why = J->why ? J->why : "jq filter syntax"; return SBX_UNSUPPORTED; }
-    // inputs (with -n jq does not open them: no input / inputs here)
+    if (!jq_chains(J, P)) { S->why = J->why; return SBX_UNSUPPORTED; }
+    Q->P = P; Q->root = root;
+    return JQ_PREPARED;
+}
+// the inputs (with -n jq does not open them: no input / inputs here); out of jq_prepare's frame (JSON values recurse)
+SBX_HD static SBX_NOINLINE int jq_inputs(SbxSh *S, SbxIO *io, JqPrep *Q, JqRunArgs *R) {
+    JqCtx *J = Q->J; const bool nullin = Q->nullin, rawin = Q->rawin, slurp = Q->slurp, stdin_prog = Q->stdin_prog;
+    const SbxArg *files = Q->files; const int nf = Q->nf;
+    auto readf = [&](const SbxArg &f, const uint8_t **d, uint32_t *n, int *st) -> bool { return jq_readf(S, io, f, d, n, st); };
     const uint8_t *d = (const uint8_t *)""; uint32_t dn = 0;
     int fstatus = 0;
     if (nullin) {}
@@ -2081,6 +2418,7 @@ SBX_HD static SBX_NOINLINE int jq_prepare(SbxSh *S, int argc, SbxArg *av, SbxIO 
         if (!jq_cat_files(S, io, files, nf, &d, &dn, &fstatus)) return SBX_UNSUPPORTED;
     }
     JqList ins; ins.v = 0; ins.n = ins.cap = 0;
+    uint32_t *endp = 0;
     if (!nullin && rawin) {
         if (!jq_utf8_ok(d, dn)) { S->why = "jq: invalid UTF-8"; return SBX_UNSUPPORTED; }
         if (slurp) { if (!jl_push(J, &ins, jq_str(J, d, dn))) return SBX_UNSUPPORTED; }
@@ -2094,12 +2432,19 @@ SBX_HD static SBX_NOINLINE int jq_prepare(SbxSh *S, int argc, SbxArg *av, SbxIO 
         JqPErr pe; jq_jvp_check(J->A, d, dn, &pe);
         if (pe.decline) { S->why = "jq: input outside the modeled JSON forms"; return SBX_UNSUPPORTED; }
         uint32_t i = 0;
+        endp = (uint32_t *)sbx_alloc(J->A, 4 * (pe.nvals + 1));
+        if (!endp) return SBX_UNSUPPORTED;
         for (;;) {
             if (pe.msg && ins.n >= pe.nvals) break;
             while (i < dn && jq_ws(d[i])) i++;
             if (i >= dn) break;
             Jv *v = jq_parse_value(J, d, dn, &i);
             if (!v) { S->why = J->why ? J->why : "jq input"; return SBX_UNSUPPORTED; }
+            if ((uint32_t)ins.n <= pe.nvals) {
+                // jq completes a string / array / object at its last byte, a number or literal at the byte after it
+                uint8_t c = d[i - 1];
+                endp[ins.n] = (v->k == JV_STR || v->k == JV_ARR || v->k == JV_OBJ) && (c == '"' || c == ']' || c == '}') ? i - 1 : i;
+            }
             if (!jl_push(J, &ins, v)) return SBX_UNSUPPORTED;
         }
         if (ins.n != pe.nvals) { S->why = "jq: input values differ from jq's tokenizer"; return SBX_UNSUPPORTED; }
@@ -2114,8 +2459,11 @@ SBX_HD static SBX_NOINLINE int jq_prepare(SbxSh *S, int argc, SbxArg *av, SbxIO 
     else if (slurp && !rawin) { Jv *all = jq_arr(J, &ins); ins.v = 0; ins.n = ins.cap = 0; if (!jl_push(J, &ins, all)) return SBX_UNSUPPORTED; }
     if (nullin && dn && !slurp) { /* inputs unread: jq would not complain */ }
     // flags: 1 raw, 2 join, 4 compact, 8 sortk, 16 tab, 32 estat
-    const int fl = (raw ? 1 : 0) | (join ? 2 : 0) | (compact ? 4 : 0) | (sortk ? 8 : 0) | (tab ? 16 : 0) | (estat ? 32 : 0);
-    R->J = J; R->P = P; R->root = root; R->ins = ins; R->env = env; R->fl = fl; R->indent = indent; R->fstatus = fstatus;
+    R->J = J; R->P = Q->P; R->root = Q->root; R->ins = ins; R->env = Q->env; R->fl = Q->fl; R->indent = Q->indent; R->fstatus = fstatus;
+    R->d = d; R->dn = dn; R->endp = endp; R->lab = (const uint8_t *)"<stdin>"; R->nlab = 7;
+    R->lmode = nullin ? 0 : (rawin || nf > 1 || stdin_prog || !endp) ? 2 : 1;
+    if (R->lmode == 1 && nf == 1) { if (sbx_eqs(files[0].p, files[0].n, "-")) R->lmode = 2; else { R->lab = files[0].p; R->nlab = files[0].n; } }
+    if (R->lmode == 1 && slurp) { endp[0] = dn; }
     return JQ_PREPARED;
 }
 // jq: the preparation's frame is gone before the evaluator runs (its recursion is guarded by the stack room)
@@ -2124,5 +2472,9 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
     if (!R) return SBX_UNSUPPORTED;
     int st = jq_prepare(S, argc, av, io, R);
     if (st != JQ_PREPARED) return st;
-    return jq_run_all(R->J, R->P, R->root, &R->ins, R->env, io, R->fl, R->indent, R->fstatus);
+    st = jq_compile(S, R->Q);
+    if (st != JQ_PREPARED) return st;
+    st = jq_inputs(S, io, R->Q, R);
+    if (st != JQ_PREPARED) return st;
+    return jq_run_all(R, io);
 }
