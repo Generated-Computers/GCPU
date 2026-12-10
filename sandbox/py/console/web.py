@@ -16,9 +16,9 @@ PAGE = r"""<!DOCTYPE html>
       white-space:pre;width:1280px;height:800px;overflow:hidden;font-variant-ligatures:none}
  #scr span{display:inline}
  #cmd{position:absolute;left:-9999px}
- .hint{font:12px monospace;color:#555;margin-top:6px}
+ .hint{font:12px monospace;color:#3c3f3d;margin-top:8px}
 </style></head><body><div id="wrap"><pre id="scr">booting console...</pre>
-<input id="cmd" autocomplete="off"><div class="hint">type to use the command line (Enter runs, F1 log, F2 chat, F3 tasks, PgUp/PgDn/Home/End scroll, Esc clears) &middot; agents: GET /console/screen.txt, POST /console/cmd</div></div>
+<input id="cmd" autocomplete="off"><div class="hint">type to command &middot; enter runs &middot; f1 log &middot; f2 chat &middot; f3 tasks &middot; pgup/pgdn scroll &middot; esc clears &middot; agents: GET /console/screen.txt, POST /console/cmd</div></div>
 <script>
 let buf = "", busy = false, pal = null;
 const B = location.pathname.endsWith("/console") ? location.pathname + "/" : location.pathname.replace(/[^/]*$/, "");

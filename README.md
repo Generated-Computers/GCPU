@@ -28,7 +28,7 @@
 
 ## The console
 
-![GCPU console: live agent log](docs/img/console_log.png)
+![GCPU console: live agent log (sample data)](docs/img/console_log.png)
 
 The console shows everything the system does, in a 1280x800 text screen: agent turns and tool calls, GPU, memory,
 inference and agent runtime. People use it in a terminal or a browser; agents use the same commands as text
@@ -36,19 +36,29 @@ inference and agent runtime. People use it in a terminal or a browser; agents us
 
 ## Why
 
-The goal is a bare-metal OS for GPUs: the GPU is the computer, and the host is a peripheral. After boot the host
-process is frozen (SIGSTOP); over whole agent runs it used about 0.03 s of CPU. Today a discrete GPU still needs its
-host for the driver, PCIe, power and boot. Everything else is moving onto the GPU, and in GPU-only mode a capability
-the GPU does not have yet is switched off rather than run on the CPU:
+For people who run coding agents, GCPU puts the model and the agents' computers on the same GPU:
 
-- **On the GPU now:** the model, the scheduler, KV memory, agents and subagents, their file systems, the shell and
-  its tools, `make`, `python3`, and (experimental) `git` and `cc`.
-- **Off in GPU-only mode:** the network (`git clone`, `pip install`, `curl`) and programs the GPU does not have yet.
-  Without GPU-only mode they run in a locked-down host jail.
-- **Isolation:** agent code runs only inside GPU interpreters and virtual machines (the shell, rvvm), never as
-  native GPU code. There is no MIG or confidential computing yet.
+- **No sandbox fleet.** Each agent's shell, file system, `git`, `make`, `python3` and `cc` run on the GPU next to the
+  model. One A100 ran 128 concurrent agents (128/128 tasks finished) with no containers or VMs on the host.
+- **Agents stay warm.** While a tool call runs, the agent's KV cache stays on the GPU and the next turn resumes from
+  it. Tool calls are dispatched inside the same CUDA graph as the model, with no round trip through a host agent loop.
+- **A smaller attack surface.** Agent code never runs on the host CPU, and the host process is frozen after boot.
+  Each agent gets its own VRAM file system, budgets and a capability policy, and tool calls are parsed from token
+  ids, so model text cannot forge one. 72 red-team attacks, 0 escapes.
+- **Same results, far less host.** On 100 coding tasks GCPU scored the same as vLLM with a host agent loop (66.0 against
+  66.3) with 3.6 s of host CPU per task instead of 12.2 s. With the host switched off entirely (GPU-only mode) it
+  passed 72 and 69.
+- **One thing to run.** One process, an OpenAI-compatible API, an agent API that returns a `git diff`, and a console
+  that people and agents share.
+
+The trade-offs: `python3` on the GPU takes seconds per call, the network is off in GPU-only mode, and only the A100 is
+tested so far (see [Limits](#limits)).
 
 ## What runs on the GPU
+
+After boot the host only watches. In GPU-only mode, a capability the GPU does not have yet is switched off rather
+than run on the CPU: the network (`git clone`, `pip install`, `curl`) and a few programs answer
+`not available on this GPU system`. Without GPU-only mode they run in a locked-down host jail.
 
 | OS concept | In GCPU | Where |
 |---|---|---|
@@ -84,8 +94,10 @@ Then:
 
 ## Measured (A100-SXM4-80GB, Qwen4-35B-A3B FP8, one GPU)
 
-- **GPU-only.** With the host jail off, GCPU passed 64/100 tasks (first run), with 95% of tool calls on the GPU and 0 on the CPU.
-- **Python on the GPU.** CPython 3.12 matches native CPython on 68/74 test commands from the benchmark repos; a 12 M-instruction `unittest` call takes 3.5 s on one A100 thread.
+- **GPU-only.** With the host jail off, GCPU passed 72/100 and 69/100 tasks in the two latest runs (66.0 on average
+  with the jail), with 96.5% and 97.8% of tool calls on the GPU. The rest were declined; none ran on the CPU.
+- **Python on the GPU.** CPython 3.12 matches native CPython on 68/74 test commands from the benchmark repos; a
+  `unittest` call (7.9 M guest instructions) takes 2.1 s on one A100 thread, 1.25 s with the JIT.
 - **Correctness.** On 100 test-verified coding tasks (`bench/agentic`), GCPU passed 66.0/100 on average against 66.3/100 for vLLM with a host agent loop, on the same model and agent code. The difference is not significant. GCPU used 3.6 s of host CPU per task against 12.2 s.
 - **Agents.** 64 concurrent agents finished 64/64 tasks in 915 s; 128 agents finished 128/128. 55-72% of tool calls ran entirely on the GPU.
 - **Prompt cache.** Time to first token on a 1.3k-token agent prompt went from 0.19 s to 0.055 s. With 64-token KV pages the same memory holds 4x the context.
@@ -107,7 +119,7 @@ Details and methods: [core/README.md](core/README.md), [sandbox/README.md](sandb
 - **Determinism.** Greedy decoding is not reproducible run to run on this model, as with vLLM itself.
 - **The HTTP front end has no authentication.** It binds 127.0.0.1. Put an authenticating proxy in front before exposing it.
 - **Confidential computing.** Not supported yet: the lanes are zero-copy host memory. See the deployment guide.
-- **Experimental.** `git` (129/131 against git 2.50; no network) and `cc` (TinyCC; not yet differentially tested on the GPU). `python3` is slow next to a CPU (seconds per call): one GPU thread runs 3-6 M guest instructions/s.
+- **Experimental.** `git` (401/403 against git 2.50; no network) and `cc` (TinyCC; 85/85 against gcc and make). `python3` is slow next to a CPU (seconds per call): one GPU thread runs 3-6 M guest instructions/s.
 - **Guest images.** `python3` needs a zygote snapshot and `cc` a toolchain image, built by `vm/guests/python/build.sh` and `vm/guests/cc/build.sh` (they download CPython, musl, SQLite, TinyCC and zig). Without them those commands answer `not available on this GPU system`.
 - **Not included.** Model weights, tokenizer tables (built by `make tokenizer`) and agent traces. The trace-based tests take a `--traces` file built with `sandbox/py/traces.py`.
 

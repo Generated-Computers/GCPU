@@ -40,7 +40,7 @@ up [n] | down [n] | top | end                   scroll ('end' = back to the live
 submit [--repo PATH|URL] [--profile P] <prompt>
 chat <message>                                  (in the chat pane, plain text is a message)
 approve <id> <call> | deny <id> <call>
-cancel <task> | theme unix|amber|green|bios | clear | quit
+cancel <task> | theme mono|unix|amber|green|bios | clear | quit
 json status | json tasks | json log [n]         machine-readable state for agents
 ```
 

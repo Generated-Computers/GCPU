@@ -22,7 +22,7 @@ def _load(size, bold=False):
     return _font[key]
 
 
-def png(grid, theme="unix", cw=8, ch=16):
+def png(grid, theme="mono", cw=8, ch=16):
     from PIL import Image, ImageDraw
     pal = THEMES[theme]
     img = Image.new("RGB", (grid.w * cw, grid.h * ch), pal["bg"])
@@ -45,6 +45,10 @@ def png(grid, theme="unix", cw=8, ch=16):
                         d.line([mx, my if c != "│" else y * ch, mx, y * ch + ch - 1], fill=col)
                     if c in "│└┘":
                         d.line([mx, y * ch, mx, my if c != "│" else y * ch + ch - 1], fill=col)
+                    continue
+                if c == "━":                # bars: a thick line
+                    my = y * ch + ch // 2
+                    d.rectangle([x * cw, my - 1, x * cw + cw - 1, my], fill=color.get(st, pal["fg"]))
                     continue
                 if c == "█":
                     d.rectangle([x * cw, y * ch + 1, x * cw + cw - 1, y * ch + ch - 2], fill=color.get(st, pal["fg"]))

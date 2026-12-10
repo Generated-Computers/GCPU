@@ -172,6 +172,32 @@ inside loops, scripts and `$(...)`, with redirections, `timeout N python3 ...`.
 
 **Also in the GPU shell:** `which` and `command -v` answer from the programs the GPU has; `timeout DUR CMD` runs CMD.
 
+**Per-call wall-clock deadline and worker mirror (2026-12-10).** Every tool call gets a deadline
+(`AGENTD_CALL_DEADLINE_S`, default 900 s), set in sbx_agent_step (`SBX_CALL_BEGIN`) and checked by the python3 and cc
+waits (`SBX_CALL_EXPIRED()`; cvm also ends its guest at `agd_call_deadline_ns()`). On expiry the call returns 137 (124
+inside `timeout`) with a message; the worker is freed and the pyvm/cvm slot is recycled once its guest stops.
+`timeout N python3 ...` gives python3 a budget of N s of GPU time (~6 M instructions/s) and exits 124 like GNU
+timeout. What each worker is doing (job kind, agent, pyvm/cvm slot, time since start / progress) and every cvm slot's
+state, phase, pc and icount are mirrored in the mapped control page: `agentd_host.Region(name).workers()` and
+`.cvm_slots()`. The GPU shell's guard room for its recursive parts is derived from `AGENTD_STACK` (stack limit minus
+agd_kernel's chain minus 576 B; agd_kernel is 5,120 B cumulative as of build 3, so the C toolchain's make and deep
+awk/jq programs want `AGENTD_STACK=16384`).
+
+**GPU-only benchmark (bench/agentic, 100 tasks, `run_gcpu.py --gpu-only`; jail runs g100_r1..r3: 66, 71, 61 = 66.0):**
+
+| run | lib | passed | GPU share of calls | non-GPU (declined) | INVALID | python3 s/call |
+|---|---|---:|---:|---:|---:|---:|
+| gpuonly_jit_r1 | python3 only (JIT 0.85) | 64 | 95.0% | 4.8% | 0.2% | 14.7 |
+| gpuonly_jit_r2 | same | 59 | 94.8% | 4.5% | 0.2% | 24.1 |
+| gpuonly_int_r1 | + cc/make, git, shell gaps, new zygote, JIT 0.9 | 65 | 92.8% | 6.8% | 0.2% | 6.0 |
+| gpuonly_int_r2 | + shell stack room from AGENTD_STACK | 68 | 95.9% | 3.9% | 0.1% | 9.5 |
+| gpuonly_int_r3 | same lib (py8), rerun | 65 | 94.8% | 4.9% | 0.3% | 14.7 |
+| gpuonly_build3_r1 | + python3 interpreter speedups, per-call deadline, cc watchdog (py11) | 72 | 96.5% | 3.2% | 0.3% | 19.9 |
+| gpuonly_build4_r1 | + shell round 2: GNU diff, sort -c, test -t, tr -c, tar -c, cmp (py12) | 69 | 97.8% | 2.1% | 0.1% | 15.6 |
+
+Per-program tables of the non-GPU calls: `results/<tag>_nongpu.txt` (`compare_gpuonly.nongpu_table`).
+
+
 ## The GPU shell language (2026-12-09)
 
 Escalated bash calls of the agentic benchmark were mostly shell control flow, `bash script.sh`, awk and jq. They now

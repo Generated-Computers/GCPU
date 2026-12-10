@@ -2,13 +2,15 @@
 code per cell. Styles: ' ' normal, 'b' bright, 'd' dim, 'a' accent, 'i' inverse. Themes map styles to colors; the
 text alone is the agent-readable form of the screen."""
 import os
+import re
 import time
 
 from .observe import short
 
 SPARK = " ▁▂▃▄▅▆▇█"
-FULL, LIGHT = "█", "·"
+FULL, LIGHT = "━", "─"
 THEMES = {   # web palette: bg, fg (normal), bright, dim, accent; curses: (fg, bg, accent) color numbers
+    "mono": dict(bg="#0b0c0c", fg="#a9adaa", b="#e4e6e4", d="#4b4f4d", a="#86b38a", curses=(7, 0, 2)),
     "unix": dict(bg="#000000", fg="#b8b8b8", b="#ffffff", d="#5c5c5c", a="#ffffff", curses=(7, 0, 7)),
     "amber": dict(bg="#0b0800", fg="#ffb000", b="#ffd36b", d="#7a5400", a="#fff0c0", curses=(3, 0, 3)),
     "green": dict(bg="#000a02", fg="#33ff66", b="#b4ffc8", d="#137a32", a="#eaffef", curses=(2, 0, 2)),
@@ -105,41 +107,79 @@ def model_name(info):
     return m.replace("-view", "").replace("qwen4-35b-a3b", "Qwen4-35B-A3B").replace("-fp8", " FP8")
 
 
+def _kv(g, x, y, items, w=None):
+    """items: (label, value[, style]) pairs on one line; labels dim, values normal (or the given style)."""
+    for it in items:
+        lab, val, sty = (it + (" ",))[:3]
+        if lab:
+            g.put(x, y, lab, "d")
+            x += len(lab) + 1
+        g.put(x, y, str(val), sty)
+        x += len(str(val)) + 3
+
+
+def _section(g, x, y, w, name, right=""):
+    g.put(x, y, name, "b")
+    n = w - len(name) - 1 - (len(right) + 2 if right else 0)
+    g.put(x + len(name) + 1, y, "─" * max(0, n), "d")
+    if right:
+        g.put(x + w - len(right), y, right, "d")
+
+
+_PLACE = re.compile(r" (JAIL|NET|DENY|DEVICE|HOSTFS|INVALID|ASK) ")
+
+
 def render(obs, ui, w=160, h=50):
     """obs: Observer (after sample()); ui: dict(view, theme, input, msg, task_filter, chat_scroll)."""
     s, info, front = obs.last, obs.info, obs.front
     g = Grid(w, h)
     e, a, gpu, gs, r, boot = s["engine"], s["agentd"], s["gpu"], s["gpu_static"], s["rates"], s["boot"]
     es, geom = e["stats"], obs.engine.geom
-    RW = 58
-    LX, LW, RX = 0, w - RW - 1, w - RW
-    # ---- header
-    g.fill(0, 0, w, 1, "i")
-    g.put(1, 0, " GCPU ", "i")
-    g.put(8, 0, "GPU-RESIDENT OS", "i")
-    spec = "MODEL: %s : %s : MTP %s" % (model_name(info), "40L 256-MoE GDN+QSA" if "qwen4" in str(info.get("model", "")).lower()
-                                       else info.get("adapter", ""), info.get("spec_k") or "off")
-    g.put(26, 0, spec[:w - 50], "i")
-    run = {1: "LOOP RUNNING", 2: "STOPPED"}.get(e["state"], "BOOTING")
-    g.put(w - 20, 0, "[ %-14s ]" % run, "i")
-    agd = info.get("agentd") or {}
-    sub = ("ZERO HOST CPU AFTER BOOT * ONE RESIDENT CUDA GRAPH * agentd 1+%s blocks * KV %d pages x %d tok * prompt cache %s"
-           % (a["workers"] if a else "-", geom["nblocks"], geom["block_size"], info.get("prompt_cache", "?")))
-    g.put(1, 1, sub[:w - 2], "d")
-    # ---- left pane
+    M, RW = 2, 54                       # margin; right column width
+    LX = M
+    LW = w - RW - 2 * M - 4             # left pane LX .. LX+LW-1; separator at SX; right column RX .. w-M-1
+    SX = LX + LW + 2
+    RX = w - M - RW
+    # ---- top line
+    g.put(M, 0, "gcpu", "b")
+    spec = "%s  ·  %s  ·  mtp %s" % (model_name(info).lower(), "40L 256-moe gdn+qsa" if "qwen4" in str(info.get("model", "")).lower()
+                                      else info.get("adapter", ""), info.get("spec_k") or "off")
+    g.put(M + 6, 0, spec[:w - 60], " ")
+    run = {1: "running", 2: "stopped"}.get(e["state"], "booting")
+    up = _dur(boot["age_s"]) if boot else "--:--:--"
+    right = "gpu %s  %s   %s  up %s" % (obs.gpu.index, gs["name"].replace("NVIDIA ", "").lower(), "  " + run, up)
+    rx = w - M - len(right)
+    g.put(rx, 0, right, "d")
+    dot = rx + right.index(run) - 2
+    g.put(dot, 0, "●" if run == "running" else "○", "a" if run == "running" else "d")
+    g.put(dot + 2, 0, run, "b" if run == "running" else "d")
+    g.put(M, 1, "─" * (w - 2 * M), "d")
+    # ---- left pane: tabs, body, prompt
     view = ui.get("view", "log")
-    titles = {"log": "AGENTS :: live log", "chat": "CHAT :: %s" % model_name(info), "tasks": "TASKS :: agent map"}
-    title = titles.get(view, view)
+    x = LX
+    for key, name in (("F1", "log"), ("F2", "chat"), ("F3", "tasks")):
+        on = view == name
+        g.put(x, 2, key.lower(), "d")
+        g.put(x + 3, 2, name, "b" if on else "d")
+        if on:
+            g.put(x + 3, 3, "━" * len(name), "a")
+        x += len(name) + 7
+    filt = []
     if view == "log" and ui.get("task_filter"):
-        title += " :: task %s" % short(ui["task_filter"])
+        filt.append("task %s" % short(ui["task_filter"]))
     if view == "log" and ui.get("grep"):
-        title += " :: grep '%s'" % ui["grep"][:20]
+        filt.append("grep '%s'" % ui["grep"][:20])
     if view == "tasks" and ui.get("tfilter", "all") != "all":
-        title += " :: %s only" % ui["tfilter"]
-    g.box(LX, 2, LW, h - 3, title)
-    inner_h, inner_w = h - 4 - 3, LW - 2
+        filt.append("%s only" % ui["tfilter"])
+    if filt:
+        g.put(x + 2, 2, " · ".join(filt), " ")
+    for xx in range(LX, LX + LW):
+        if g.st[3][xx] != "a":
+            g.put(xx, 3, "─", "d")
+    top, bottom = 4, h - 5             # body rows top .. bottom
+    inner_h, inner_w = bottom - top + 1, LW
     scroll = max(0, int(ui.get("scroll") or 0))
-    lines, head = [], []          # head: fixed lines above the scrolling part (tasks view)
+    lines, head = [], []
     if view == "log":
         flt, pat = ui.get("task_filter"), (ui.get("grep") or "").lower()
         for t, tid, text, kind in obs.log:
@@ -149,17 +189,17 @@ def render(obs, ui, w=160, h=50):
                 continue
             ts = time.strftime("%H:%M:%S", time.localtime(t))
             sty = {"ask": "a", "error": "b", "final": "b", "done": "d", "say": "d", "file": "d"}.get(kind, " ")
-            lines.append(("%s %s" % (ts, text), sty))
+            lines.append(("%s  %s" % (ts, text), sty))
         if not lines:
-            lines = [("(no agent activity yet: submit a task with 'submit <prompt>' or through the agent API)" if not (flt or pat)
-                      else "(nothing matches the filter: 'log' clears it)", "d")]
+            lines = [("no agent activity yet. submit a task with 'submit <prompt>' or through the agent api." if not (flt or pat)
+                      else "nothing matches the filter. 'log' clears it.", "d")]
     elif view == "chat":
         for who, text in obs.chat:
-            pre = "you> " if who == "you" else ("gcpu> " if who == "sys" else "%s> " % "qwen4")
-            for i, ln in enumerate(_wrap(pre + text, inner_w)):
-                lines.append((ln, "a" if who == "you" else ("d" if who == "sys" else " ")))
+            pre = "you> " if who == "you" else ("gcpu> " if who == "sys" else "model> ")
+            for ln in _wrap(pre + text, inner_w):
+                lines.append((ln, "b" if who == "you" else ("d" if who == "sys" else " ")))
         if not lines:
-            lines = [("type a message and press Enter: it goes to the model through the OpenAI API lane", "d")]
+            lines = [("type a message and press enter. it goes to the model through the openai api lane.", "d")]
     else:
         tasks = list(obs.tasks.values())
         cnt = dict(gen=0, host=0, sub=0, ask=0, done=0, error=0)
@@ -169,28 +209,26 @@ def render(obs, ui, w=160, h=50):
             cnt[st] += 1
             cells.append(MAP[st])
         running = cnt["gen"] + cnt["host"] + cnt["sub"]
-        head.append(("AGENTS %d   RUNNING %d (generating %d, host call %d, subagent %d)   ASK %d   DONE %d   ERROR %d" % (
+        head.append(("agents %d   running %d (generating %d, host call %d, subagent %d)   ask %d   done %d   error %d" % (
             len(tasks), running, cnt["gen"], cnt["host"], cnt["sub"], cnt["ask"], cnt["done"], cnt["error"]), "b"))
         rows = min(MAP_ROWS, max(1, -(-len(cells) // inner_w)))
         cells = cells[-rows * inner_w:]
         for r0 in range(rows):
             head.append(cells[r0 * inner_w:(r0 + 1) * inner_w])
-        head.append(("1 cell = 1 task, oldest first:  G generating  H host call  S subagent  ? approval  . done  X error",
-                     "d"))
-        head.append(("%-14s %-6s %5s %5s %4s %4s %4s %4s %5s %8s  %s" % ("TASK", "STATE", "TURNS", "CALLS", "GPU", "JAIL",
-                                                                      "NET", "DENY", "FILES", "WALL", "LAST CALL"), "b"))
+        head.append(("1 cell = 1 task, oldest first:  G generating  H host call  S subagent  ? approval  . done  X error", "d"))
+        head.append(("%-14s %-6s %5s %5s %4s %4s %4s %4s %5s %8s  %s" % ("task", "state", "turns", "calls", "gpu", "jail",
+                                                                      "net", "deny", "files", "wall", "last call"), "d"))
         want = ui.get("tfilter", "all")
         for t in reversed(tasks):
             st = task_state(t)
             if want != "all" and not (st == want or (want == "run" and st in ("gen", "host", "sub"))):
                 continue
             wall = (t.t1 or s["now"]) - t.t0
-            label = {"gen": "gen", "host": "host", "sub": "sub"}.get(st, st)
-            lines.append(("%-14s %-6s %5d %5d %4d %4d %4d %4d %5d %8s  %s" % (short(t.id), label, t.turns, t.calls, t.gpu, t.jail,
+            lines.append(("%-14s %-6s %5d %5d %4d %4d %4d %4d %5d %8s  %s" % (short(t.id), st, t.turns, t.calls, t.gpu, t.jail,
                                                                             t.net, t.denied, t.files, _dur(wall), t.last[:40]),
                           "a" if st == "ask" else ("d" if st == "done" else ("b" if st == "error" else " "))))
         if not lines:
-            lines = [("(no tasks%s)" % ("" if want == "all" else " in state " + want), "d")]
+            lines = [("no tasks%s" % ("" if want == "all" else " in state " + want), "d")]
     body_h = inner_h - len(head)
     n = len(lines)
     if view == "tasks":                                  # scrolls down from the top (newest first)
@@ -200,98 +238,111 @@ def render(obs, ui, w=160, h=50):
         scroll = min(scroll, max(0, n - body_h))
         vis, first = lines[max(0, n - body_h - scroll):n - scroll], max(0, n - body_h - scroll)
     ui["scroll"], ui["page"] = scroll, max(1, body_h - 1)
-    pos = "LIVE" if (scroll == 0 and view != "tasks") else "%d-%d/%d" % (first + 1 if n else 0, first + len(vis), n)
-    hint = " [%s]  PgUp/PgDn  F1 log  F2 chat  F3 tasks " % pos
-    g.put(LX + LW - 1 - len(hint), 2, hint, "d")
+    live = scroll == 0 and view != "tasks"
+    pos = "live" if live else "%d-%d of %d" % (first + 1 if n else 0, first + len(vis), n)
+    g.put(LX + LW - len(pos) - 13, 2, "pgup pgdn", "d")
+    g.put(LX + LW - len(pos), 2, pos, "a" if live else " ")
     for i, item in enumerate(head + vis):
+        yy = top + i
         if isinstance(item, list):                       # a map row: one (char, style) per cell
             for j, (c, sty) in enumerate(item):
-                g.put(LX + 1 + j, 3 + i, c, sty)
-        else:
-            g.put(LX + 1, 3 + i, item[0], item[1], inner_w)
-    g.put(LX + 1, h - 4, "─" * inner_w, "d")
-    prompt = "gcpu> " + ui.get("input", "")
-    g.put(LX + 1, h - 3, prompt[-inner_w:], "b", inner_w)
+                g.put(LX + j, yy, c, sty)
+            continue
+        g.put(LX, yy, item[0], item[1], inner_w)
+        if view == "log" and item[1] == " ":             # placements off the GPU stand out; GPU stays plain
+            m = _PLACE.search(item[0][:60])
+            if m:
+                g.put(LX + m.start(1), yy, m.group(1), "a")
+    g.put(LX, h - 4, "─" * LW, "d")
     if ui.get("msg"):
-        g.put(LX + 1, h - 4, " %s " % ui["msg"][:inner_w - 2], "a")
+        g.put(LX, h - 4, " %s " % ui["msg"][:inner_w - 2], " ")
+    g.put(LX, h - 3, "gcpu>", "a")
+    g.put(LX + 6, h - 3, (ui.get("input", "") + "█")[-(inner_w - 6):], "b", inner_w - 6)
+    for yy in range(2, h - 2):
+        g.put(SX, yy, "│", "d")
     # ---- right column
     y = 2
-    g.box(RX, y, RW, 7, "GPU %s :: %s" % (obs.gpu.index, gs["name"].replace("NVIDIA ", "")))
-    g.put(RX + 2, y + 1, "ARCH  : %s   PCI %s" % (gs["cc"], gs["pci"]), " ")
-    g.put(RX + 2, y + 2, "LINK  : PCIe %s   PSTATE P%d   SM %d MHz" % (gpu["pcie"], gpu["pstate"], gpu["sm_clock"]), " ")
-    g.put(RX + 2, y + 3, "TEMP  : %3d C " % gpu["temp"], " ")
-    g.bar(RX + 17, y + 3, RW - 20, gpu["temp"] / 95.0)
+    _section(g, RX, y, RW, "gpu", gs["cc"])
+    _kv(g, RX, y + 1, (("link", "pcie %s" % gpu["pcie"]), ("pstate", "p%d" % gpu["pstate"]), ("sm", "%d mhz" % gpu["sm_clock"])))
+    g.put(RX, y + 2, "temp", "d")
+    g.put(RX + 7, y + 2, "%3d c" % gpu["temp"], " ")
+    g.bar(RX + 16, y + 2, RW - 16, gpu["temp"] / 95.0)
     pl = gs["power_limit"] or 400
-    g.put(RX + 2, y + 4, "POWER : %3d W " % gpu["power"], " ")
-    g.bar(RX + 17, y + 4, RW - 20, gpu["power"] / pl)
-    g.put(RX + 2, y + 5, "LIMIT : %d W" % pl, "d")
-    y += 7
-    g.box(RX, y, RW, 8, "GPU UTIL (nvtop)")
-    g.put(RX + 2, y + 1, "MODEL STEPS %3.0f%%  NVML %3d%% (resident loop)  MEM %3d%%" % (
-        r.get("busy", 0.0), gpu["util"], gpu["mem_util"]), "b", RW - 4)
-    g.chart(RX + 2, y + 2, RW - 4, 5, obs.hist["busy"], 100)
-    y += 8
-    g.box(RX, y, RW, 8, "MEMORY (%s)" % _fmt_bytes(gpu["mem_total"]))
-    g.put(RX + 2, y + 1, "VRAM  : %s / %s" % (_fmt_bytes(gpu["mem_used"]), _fmt_bytes(gpu["mem_total"])), " ")
-    g.bar(RX + 2, y + 2, RW - 4, gpu["mem_used"] / max(1, gpu["mem_total"]))
+    g.put(RX, y + 3, "power", "d")
+    g.put(RX + 7, y + 3, "%3d w" % gpu["power"], " ")
+    g.bar(RX + 16, y + 3, RW - 16, gpu["power"] / pl)
+    y += 5
+    _section(g, RX, y, RW, "compute", "nvml %d%%, resident loop" % gpu["util"])
+    g.put(RX, y + 1, "model steps", "d")
+    g.put(RX + 12, y + 1, "%3.0f%%" % r.get("busy", 0.0), "b")
+    g.put(RX + 20, y + 1, "mem bw", "d")
+    g.put(RX + 27, y + 1, "%3d%%" % gpu["mem_util"], " ")
+    g.chart(RX, y + 2, RW, 3, obs.hist["busy"], 100, "d")
+    y += 6
+    _section(g, RX, y, RW, "memory", "%s / %s" % (_fmt_bytes(gpu["mem_used"]), _fmt_bytes(gpu["mem_total"])))
+    g.bar(RX, y + 1, RW, gpu["mem_used"] / max(1, gpu["mem_total"]))
     kv = float(info.get("kv_gib") or 0) * 2**30
     rsv = float(info.get("gpu_mem_gib") or 0) * 2**30
-    g.put(RX + 2, y + 3, "MODEL %s  KV POOL %s  AGENTS+CTX %s" % (_fmt_bytes(max(0, rsv - kv)), _fmt_bytes(kv),
-                                                              _fmt_bytes(max(0, gpu["mem_used"] - rsv))), "d", RW - 4)
+    _kv(g, RX, y + 2, (("model", _fmt_bytes(max(0, rsv - kv))), ("kv pool", _fmt_bytes(kv)),
+                       ("agents", _fmt_bytes(max(0, gpu["mem_used"] - rsv)))))
     nb, bs = geom["nblocks"], geom["block_size"]
     free, cached = es.get("kv_free_blocks", 0), es.get("kv_cached_blocks", 0)
-    g.put(RX + 2, y + 4, "KV    : %d pages x %d tok = %dk tok" % (nb, bs, nb * bs // 1000), " ")
-    g.put(RX + 2, y + 5, "FREE %d  CACHED %d  IN USE %d" % (free, cached, max(0, nb - free - cached)), " ")
+    _kv(g, RX, y + 3, (("kv", "%d x %d tok = %dk tok" % (nb, bs, nb * bs // 1000)),))
+    _kv(g, RX, y + 4, (("free", free), ("cached", cached), ("in use", max(0, nb - free - cached))))
     q, hit = es.get("prefix_query_tokens", 0), es.get("prefix_hit_tokens", 0)
-    g.put(RX + 2, y + 6, "PROMPT CACHE HITS %.1f%% of %dk prompt tok" % (100.0 * hit / q if q else 0, q // 1000), " ")
-    y += 8
-    g.box(RX, y, RW, 9, "INFERENCE")
+    _kv(g, RX, y + 5, (("prompt cache", "%.1f%% of %dk tok" % (100.0 * hit / q if q else 0, q // 1000)),))
+    y += 7
     tps = r.get("tok_s", 0.0)
-    g.put(RX + 2, y + 1, "%7.1f tok/s" % tps, "b")
-    g.put(RX + 32, y + 1, "PEAK %7.1f" % obs.peak_tps, "d")
-    g.chart(RX + 2, y + 2, RW - 4, 3, obs.hist["tok_s"], max(1.0, obs.peak_tps))
+    _section(g, RX, y, RW, "inference", "peak %.0f tok/s" % obs.peak_tps)
+    g.put(RX, y + 1, "%.1f" % tps, "b")
+    g.put(RX + len("%.1f" % tps) + 1, y + 1, "tok/s", "d")
+    g.chart(RX + 16, y + 1, RW - 16, 2, obs.hist["tok_s"], max(1.0, obs.peak_tps), "d")
     acc = r.get("accept")
-    g.put(RX + 2, y + 5, "STEPS/S %5.0f  ROWS/STEP %4.1f  MTP ACCEPT %s" % (r.get("steps_s", 0), r.get("rows_step", 0),
-                                                                           "--" if acc is None else "%3.0f%%" % (100 * acc)), " ")
-    g.put(RX + 2, y + 6, "PREFILL %6.0f tok/s   SLOTS %d   ACTIVE %d" % (r.get("prefill_s", 0), geom["nslots"],
-                                                                         es.get("active", 0)), " ")
-    g.put(RX + 2, y + 7, "ADMITTED %d  DONE %d  PREEMPT %d  REJECT %d" % (es.get("admitted", 0), es.get("finished", 0),
-                                                                          es.get("preemptions", 0), es.get("rejected", 0)), "d")
-    y += 9
-    g.box(RX, y, RW, 8, "AGENTD (GPU agent runtime)")
+    _kv(g, RX, y + 3, (("steps/s", "%.0f" % r.get("steps_s", 0)), ("rows/step", "%.1f" % r.get("rows_step", 0)),
+                       ("mtp accept", "--" if acc is None else "%.0f%%" % (100 * acc))))
+    _kv(g, RX, y + 4, (("prefill", "%.0f tok/s" % r.get("prefill_s", 0)), ("slots", geom["nslots"]),
+                       ("active", es.get("active", 0))))
+    _kv(g, RX, y + 5, (("admitted", es.get("admitted", 0)), ("done", es.get("finished", 0)),
+                       ("preempt", es.get("preemptions", 0)), ("reject", es.get("rejected", 0))))
+    y += 7
     if a:
         st = a["stats"]
+        _section(g, RX, y, RW, "agentd", "%s  heartbeat %d" % ({1: "run", 2: "exited"}.get(a["state"], "?"), a["heartbeat"]))
         running = sum(1 for t in obs.tasks.values() if t.status in ("run", "ask"))
         asks = sum(len(t.asks) for t in obs.tasks.values())
-        g.put(RX + 2, y + 1, "WORKERS 1+%d  AGENTS %d  RUNNING %d  QUEUED %d" % (a["workers"], a["max_agents"], running,
-                                                                                a["queued"]), " ")
-        g.put(RX + 2, y + 2, "TASKS DONE %d   TURNS %d   CALLS %d" % (st["tasks_done"], st["turns"], st["calls"]), " ")
+        _kv(g, RX, y + 1, (("workers", "1+%d" % a["workers"]), ("agents", a["max_agents"]), ("running", running),
+                           ("queued", a["queued"])))
+        _kv(g, RX, y + 2, (("tasks done", st["tasks_done"]), ("turns", st["turns"]), ("calls", st["calls"])))
         live = [sum(getattr(t, k) for t in obs.tasks.values()) for k in ("gpu", "jail", "net", "denied")]
-        cg, cj, cn, cd = live if sum(live) else (st["gpu"], st["jail"], st["net"], st["denied"])   # live, per call
+        cg, cj, cn, cd = live if sum(live) else (st["gpu"], st["jail"], st["net"], st["denied"])
         tot = max(1, cg + cj + cn + cd)
-        g.put(RX + 2, y + 3, "ON GPU %3.0f%% " % (100.0 * cg / tot), "b")
-        g.bar(RX + 16, y + 3, RW - 19, cg / tot)
-        g.put(RX + 2, y + 4, "GPU %d  JAIL %d  NET %d  DENIED %d   (calls seen)" % (cg, cj, cn, cd), " ")
-        g.put(RX + 2, y + 5, "JAIL QUEUE %d   ASKS %d   %s" % (a["jail_queue"], asks, "EVENTS LOST %d" % a["lost"] if a["lost"] else ""),
-              "a" if asks else " ")
-        g.put(RX + 2, y + 6, "STATE %s   HEARTBEAT %d" % ({1: "RUN", 2: "EXITED"}.get(a["state"], "?"), a["heartbeat"]), "d")
+        g.put(RX, y + 3, "on gpu", "d")
+        g.put(RX + 7, y + 3, "%5.1f%%" % (100.0 * cg / tot), "b")
+        g.bar(RX + 16, y + 3, RW - 16, cg / tot)
+        _kv(g, RX, y + 4, (("gpu", cg), ("jail", cj, "a" if cj else " "), ("net", cn, "a" if cn else " "),
+                           ("denied", cd, "a" if cd else " ")))
+        _kv(g, RX, y + 5, (("jail queue", a["jail_queue"]), ("asks", asks, "a" if asks else " ")) +
+            ((("events lost", a["lost"], "a"),) if a["lost"] else ()))
     else:
-        g.put(RX + 2, y + 1, "no agentd region (boot without --agentd)", "d")
-    y += 8
-    g.box(RX, y, RW, h - 1 - y, "RUNTIME")
+        _section(g, RX, y, RW, "agentd")
+        g.put(RX, y + 1, "no agentd region (boot without --agentd)", "d")
+    y += 7
+    _section(g, RX, y, RW, "host")
     if boot:
         since = boot["cpu_s"] - float(info.get("cpu_at_ready", boot["cpu_s"]))
-        g.put(RX + 2, y + 1, "HOST  : boot pid %s, state %s%s" % (info.get("pid"), boot["state"],
-                                                               " (frozen: GPU-only)" if boot["state"] == "T" else ""),
-              "b" if boot["state"] == "T" else " ", RW - 4)
-        g.put(RX + 2, y + 2, "        host CPU since READY %.2f s" % max(0.0, since), "d", RW - 4)
-        g.put(RX + 2, y + 3, "UPTIME: %s   LANES %d/%d" % (_dur(boot["age_s"]), e["lanes_used"], geom["nlanes"]), " ")
+        frozen = boot["state"] == "T"
+        _kv(g, RX, y + 1, (("boot pid", info.get("pid")), ("state", boot["state"] + (" frozen" if frozen else ""),
+                                                           "b" if frozen else " ")))
+        _kv(g, RX, y + 2, (("cpu since ready", "%.2f s" % max(0.0, since), "b"),))
+        _kv(g, RX, y + 3, (("lanes", "%d/%d" % (e["lanes_used"], geom["nlanes"])),))
     else:
-        g.put(RX + 2, y + 1, "HOST  : boot process not found", "d")
+        g.put(RX, y + 1, "boot process not found", "d")
     api = ui.get("api") or front.get("url") or "-"
-    g.put(RX + 2, y + 4, "API   : %s" % api[:RW - 12], " ")
-    # ---- footer
-    g.fill(0, h - 1, w, 1, "i")
-    g.put(1, h - 1, "GCPU | GPU-resident inference OS | theme %s | help  status  submit  chat  tasks  task N  grep  approve  deny  cancel  json  theme"
-          % ui.get("theme", "unix"), "i")
+    _kv(g, RX, y + 4, (("api", api[:RW - 6]),))
+    # ---- bottom line
+    g.put(M, h - 2, "─" * (w - 2 * M), "d")
+    cmds = "help  status  submit  chat  tasks  task N  grep  approve  deny  cancel  json  theme"
+    g.put(M, h - 1, cmds, "d")
+    tag = "generated computers · gcpu"
+    g.put(w - M - len(tag), h - 1, tag, "d")
     return g

@@ -36,7 +36,7 @@ def main(argv=None):
     ap.add_argument("--shm")
     ap.add_argument("--gpu")
     ap.add_argument("--api")
-    ap.add_argument("--theme", default=os.environ.get("GCPU_THEME", "unix"))
+    ap.add_argument("--theme", default=os.environ.get("GCPU_THEME", "mono"))
     ap.add_argument("--web", action="store_true")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8812)
