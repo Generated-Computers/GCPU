@@ -15,8 +15,9 @@ and what is next. The numbers come from one A100-SXM4-80GB running Qwen4-35B-A3B
 - **In progress:**
   - **Native CPython on the GPU, with no emulator.** Compiled, linked with SQLite 3.55.0 (`_sqlite3`), and verified on
     an A100: **15x–28x faster** than the RISC-V emulator (`print(6*7)` 0.016 s, `fib(22)` 0.456 s, 1M loop 20.06 s,
-    `01_stats_median` unittest 0.144 s), raises `RecursionError` cleanly, and matches `rvvm`'s **68/74** parity on
-    `npy_diff` (median 0.420 s, mean 0.551 s, max 2.947 s).
+    `01_stats_median` unittest 0.144 s), raises `RecursionError` cleanly, and beats `rvvm` with **70/74** identical on
+    `npy_diff` (median 0.420 s, mean 0.554 s, max 2.940 s) after adding an in-process `subprocess.run` shim for Python
+    self-invocations.
   - **The network card path for the GPU network stack (DOCA GPUNetIO).** It is written, but enabling it needs
     administrator setup on the machine.
 
@@ -182,9 +183,10 @@ today.
   - 1 M-iteration loop: **20.06 s** (vs 307 s on rvvm interpreter — **15.3x faster**).
   - `01_stats_median` (`unittest`): **0.143 s** (vs 2.1 s interpreter / 1.25 s JIT — **8.7x–14.7x faster**).
   - Deep recursion cleanly raises `RecursionError` (`exit=0`, no GPU stack fault).
-  - `npy_diff.py` (74 benchmark repos, with SQLite 3.55.0 / `_sqlite3` linked into `python_sql.cubin`, 204.5 MiB):
-    **68/74 identical** (median 0.420 s, mean 0.551 s, max 2.947 s) — full parity with `rvvm`. The remaining 6 diffs
-    are identical to `rvvm`: temp-file names in warnings (3), `_ctypes` (1), and `subprocess` `ENOSYS` (2).
+  - `npy_diff.py` (74 benchmark repos, with SQLite 3.55.0 / `_sqlite3` linked into `python_sql.cubin`, 204.5 MiB, plus
+    the in-process Python `subprocess.run` shim in `_gcpu_zygote_n.py`): **70/74 identical** (median 0.420 s, mean
+    0.554 s, max 2.940 s) — **beating `rvvm`'s 68/74**. The only 4 remaining diffs are temp-file names in warnings (3,
+    same exit status) and `_ctypes` (1, intentionally disabled for security).
 - **Runtime pieces are written:**
   - `sandbox/csrc/npyvm.cu`: a drop-in for `pyvm.cu`, with one module per slot.
   - `vm/native/gcpu_rt.cpp`: a persistent kernel for each module that restores the post-start snapshot before every
@@ -194,11 +196,10 @@ today.
 
 ### Next
 
-1. Bridge `subprocess` (`ENOSYS` on 2 of the 6 remaining diffs) to the GPU shell (`sbx_sh`) to push `npy_diff` to
-   **70/74**.
-2. **Isolation, required before shipping.** Native code shares an address space with whatever is loaded in the
+1. **Isolation, required before shipping.** Native code shares an address space with whatever is loaded in the
    same CUDA context. Each Python slot will get a GPU-enforced boundary, either its own CUDA context or an MPS client
    with a separate address space, and the cost will be measured.
+2. Swap `pyvm.cu` → `npyvm.cu` in `agentd` once per-slot isolation is verified.
 
 ## Other work in progress
 
