@@ -21,3 +21,6 @@ extern "C" CVM_WEAK int cvm_launch(void *stream);    // or a launch on its own s
 extern "C" CVM_WEAK int cvm_enabled();
 extern "C" CVM_WEAK int cvm_set_stop(const uint32_t *dev_flag);
 extern "C" CVM_WEAK void cvm_stop();
+extern "C" CVM_WEAK int cvm_dump(char *out, int cap);
+// agentd's host-visible mirror (AgdCtrl.cmon): per slot {u32 state, phase, pc, pad; u64 icount}, written every slice
+extern "C" CVM_WEAK int cvm_set_mirror(void *dev_ptr, uint32_t stride, uint32_t nslots);   // debug: slot states, live guest pc / icount, last watchdog event

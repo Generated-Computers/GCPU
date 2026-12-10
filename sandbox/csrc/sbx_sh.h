@@ -312,7 +312,8 @@ SBX_HD static inline bool sh_readfile(SbxSh *S, SbxIO *io, const char *cmd, cons
         int k = 63 - fd;
         if (k >= 0 && k < S->nfd) { *d = S->fdfile[k].p; *n = S->fdfile[k].n; return true; }
     }
-    int r = sh_path(S, a, rel);
+    // GPU-only: nothing exists outside the system's directories (a missing file, not a decline)
+    int r = S->gpu_only ? sbx_path_norm(S->cwd, S->ncwd, a.p, a.n, rel) : sh_path(S, a, rel);
     int idx = r < 0 ? -1 : sbx_vfs_lookup(S->C->V, rel, (uint32_t)r);
     if (idx < 0 || (S->C->V->ino[idx].flags & SBX_I_DIR)) {
         const char *why = idx < 0 ? "No such file or directory" : "Is a directory";

@@ -689,11 +689,8 @@ SBX_HD static SBX_NOINLINE int jp_comma(JqP *p) {
     }
     return l;
 }
-SBX_HD static SBX_NOINLINE int jp_pipe(JqP *p) {
-    if (++p->depth > 40) { JQ_FAIL(p->J, "jq: filter nested too deep"); return 0; }
-    // def NAME: BODY; REST -- parameterless definitions; a call of NAME is BODY's node (shared subtree)
-    jp_ws(p);
-    if (jp_is(p, "def")) {
+// def NAME: BODY; ... REST -- parameterless definitions; a call of NAME is BODY's node (shared subtree)
+SBX_HD static SBX_NOINLINE int jp_defs(JqP *p) {
         int nd0 = p->defs ? p->defs->n : 0;
         while (!p->J->why && jp_is(p, "def")) {
             p->i += 3;
@@ -710,9 +707,12 @@ SBX_HD static SBX_NOINLINE int jp_pipe(JqP *p) {
         }
         int r = jp_pipe(p);
         if (p->defs) p->defs->n = nd0;           // the definitions' scope ends with the expression after them
-        p->depth--;
         return r;
-    }
+}
+SBX_HD static SBX_NOINLINE int jp_pipe(JqP *p) {
+    if (++p->depth > 40) { JQ_FAIL(p->J, "jq: filter nested too deep"); return 0; }
+    // def NAME: BODY; REST (jp_defs, out of line: jp_pipe is on every nesting level of the parser)
+    if (jp_is(p, "def")) { int r = jp_defs(p); p->depth--; return r; }
     // term as $x | body
     uint32_t save = p->i;
     int src = jp_postfix(p);
@@ -1745,6 +1745,131 @@ SBX_HD static SBX_NOINLINE bool jq_call(JqCtx *J, const JqProg *P, const JqNode 
 }
 
 // ------------------------------------------------------------------ jq [-c -r -j -n -s -S -e --tab --indent n --arg k v --argjson k j] filter [files]
+// ------------------------------------------------------------------ jq 1.6's parse errors (jv_parse.c's scanner)
+// Replays jq's tokenizer over the input text: counts the top-level values it completes before the first error and
+// gives that error's message, line and column exactly as jq prints them. decline: a form not modeled here.
+struct JqPErr { const char *msg; bool eof, decline; uint32_t line, col, nvals; };
+SBX_HD static SBX_NOINLINE void jq_jvp_check(SbxArena *Ar, const uint8_t *d, uint32_t n, JqPErr *E) {
+    E->msg = 0; E->eof = false; E->decline = false; E->line = 1; E->col = 0; E->nvals = 0;
+    // stack kinds: 'A' array (+count), 'O' object (+count), 'K' a key (string) waiting for its value
+    const int MAXD = 512;
+    uint8_t *kind = (uint8_t *)sbx_alloc(Ar, MAXD); uint32_t *cnt = (uint32_t *)sbx_alloc(Ar, 4 * MAXD); int sp = 0;   // arena: GPU stack
+    if (!kind || !cnt) { E->decline = true; return; }
+    int next = 0;                      // p->next: 0 none, 1 a value, 2 a string value
+    bool instr = false, esc = false; uint32_t tok = 0, tok0 = 0; int ucount = 0;
+    auto lit = [&](uint32_t end) -> const char * {      // check_literal over d[tok0, end)
+        if (!tok) return 0;
+        const uint8_t *t = d + tok0; uint32_t L = tok; tok = 0;
+        const char *pat = 0;
+        if (t[0] == 't') pat = "true"; else if (t[0] == 'f') pat = "false";
+        else if (t[0] == 'n') pat = (L == 3) ? "nan" : "null";
+        (void)end;
+        if (pat) {
+            uint32_t pl = 0; while (pat[pl]) pl++;
+            if (L != pl) return "Invalid literal";
+            for (uint32_t k = 0; k < pl; k++) if (t[k] != (uint8_t)pat[k]) return "Invalid literal";
+            if (t[0] == 'n' && L == 3) { E->decline = true; return 0; }   // nan
+        } else {
+            // a number as strtod reads it: [+-] digits [. digits] [eE [+-] digits]; anything else (hex, inf) declines
+            uint32_t k = 0; bool dig = false;
+            if (k < L && (t[k] == '+' || t[k] == '-')) k++;
+            while (k < L && t[k] >= '0' && t[k] <= '9') { k++; dig = true; }
+            if (k < L && t[k] == '.') { k++; while (k < L && t[k] >= '0' && t[k] <= '9') { k++; dig = true; } }
+            if (dig && k < L && (t[k] == 'e' || t[k] == 'E')) {
+                uint32_t q = k + 1; if (q < L && (t[q] == '+' || t[q] == '-')) q++;
+                bool ed = false; while (q < L && t[q] >= '0' && t[q] <= '9') { q++; ed = true; }
+                if (ed) k = q;
+            }
+            for (uint32_t z = 0; z < L; z++) if (t[z] == 'x' || t[z] == 'X' || t[z] == 'i' || t[z] == 'I' || t[z] == 'n' || t[z] == 'N') { if (dig && k != L) { E->decline = true; return 0; } }
+            if (!dig || k != L) return "Invalid numeric literal";
+            if (t[0] == '+') { E->decline = true; return 0; }
+        }
+        if (next) return "Expected separator between values";
+        next = 1; return 0;
+    };
+    auto done = [&]() { if (sp == 0 && next) { E->nvals++; next = 0; } };
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t ch = d[i];
+        E->col++;
+        if (ch == '\n') { E->line++; E->col = 0; }
+        if (ch == 036) { E->decline = true; return; }
+        const char *m = 0;
+        if (instr) {
+            if (esc) {
+                esc = false;
+                if (ch == 'u') ucount = 4;
+                else if (!(ch == '"' || ch == '\\' || ch == '/' || ch == 'b' || ch == 'f' || ch == 'n' || ch == 'r' || ch == 't')) { E->decline = true; return; }
+            } else if (ucount) {
+                bool hx = (ch >= '0' && ch <= '9') || ((ch | 32) >= 'a' && (ch | 32) <= 'f');
+                if (!hx) { E->decline = true; return; }
+                ucount--;
+            } else if (ch == '\\') esc = true;
+            else if (ch == '"') {
+                instr = false;
+                if (next) m = "Expected separator between values"; else next = 2;
+            }
+            if (m) { E->msg = m; return; }
+            done();
+            continue;
+        }
+        const bool ws = ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+        const bool st = ch == '[' || ch == ',' || ch == ']' || ch == '{' || ch == ':' || ch == '}';
+        if (!ws && !st && ch != '"') { if (!tok) tok0 = i; tok++; continue; }
+        m = lit(i);
+        if (E->decline) return;
+        if (!m && st) {
+            switch (ch) {
+            case '[': case '{':
+                if (next) { m = "Expected separator between values"; break; }
+                if (sp >= MAXD) { E->decline = true; return; }
+                kind[sp] = ch == '[' ? 'A' : 'O'; cnt[sp] = 0; sp++;
+                break;
+            case ':':
+                if (!next) { m = "Expected string key before ':'"; break; }
+                if (sp == 0 || kind[sp - 1] != 'O') { m = "':' not as part of an object"; break; }
+                if (next != 2) { m = "Object keys must be strings"; break; }
+                if (sp >= MAXD) { E->decline = true; return; }
+                kind[sp] = 'K'; cnt[sp] = 0; sp++; next = 0;
+                break;
+            case ',':
+                if (!next) { m = "Expected value before ','"; break; }
+                if (sp == 0) { m = "',' not as part of an object or array"; break; }
+                if (kind[sp - 1] == 'A') { cnt[sp - 1]++; next = 0; }
+                else if (kind[sp - 1] == 'K') { sp--; cnt[sp - 1]++; next = 0; }
+                else m = "Objects must consist of key:value pairs";
+                break;
+            case ']':
+                if (sp == 0 || kind[sp - 1] != 'A') { m = "Unmatched ']'"; break; }
+                if (next) cnt[sp - 1]++;
+                else if (cnt[sp - 1] != 0) { m = "Expected another array element"; break; }
+                sp--; next = 1;
+                break;
+            case '}':
+                if (sp == 0) { m = "Unmatched '}'"; break; }
+                if (next) {
+                    if (kind[sp - 1] != 'K') { m = "Objects must consist of key:value pairs"; break; }
+                    sp--; cnt[sp - 1]++;
+                } else {
+                    if (kind[sp - 1] != 'O') { m = "Unmatched '}'"; break; }
+                    if (cnt[sp - 1] != 0) { m = "Expected another key-value pair"; break; }
+                }
+                sp--; next = 1;
+                break;
+            }
+        }
+        if (ch == '"' && !m) instr = true;
+        if (m) { E->msg = m; return; }
+        done();
+    }
+    // end of input
+    if (instr) { E->msg = "Unfinished string"; E->eof = true; return; }
+    const char *m = lit(n);
+    if (E->decline) return;
+    if (m) { E->msg = m; E->eof = true; return; }
+    if (sp != 0) { E->msg = "Unfinished JSON term"; E->eof = true; return; }
+    done();
+}
+
 // A file's text for jq (-f, --slurpfile, --rawfile, inputs); false: jq's error printed (*st = 2) or decline.
 SBX_HD static SBX_NOINLINE bool jq_readf(SbxSh *S, SbxIO *io, const SbxArg &f, const uint8_t **d, uint32_t *n, int *st) {
     if (sbx_eqs(f.p, f.n, "-") || sbx_eqs(f.p, f.n, "/dev/stdin")) { *d = io->in; *n = io->nin; io->took = 1; return true; }
@@ -1818,7 +1943,33 @@ SBX_HD static SBX_NOINLINE JqEnv *jq_file_var(JqCtx *J, SbxSh *S, SbxIO *io, con
     return e;
 }
 
-SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+// Run the program on every input and print the results (out of bi_jq: only this frame sits on the evaluator's chain)
+SBX_HD static SBX_NOINLINE int jq_run_all(JqCtx *J, const JqProg *P, int root, JqList *ins, const JqEnv *env, SbxIO *io, int fl, int indent, int fstatus) {
+    SbxSh *S = J->S;
+    Jv *last = 0; bool any = false;
+    SbxBuf *o = io->out;
+    const uint64_t o0 = o->n;
+    for (int k = 0; k < ins->n; k++) {
+        JqList outs; outs.v = 0; outs.n = outs.cap = 0;
+        if (!jq_eval(J, P, root, ins->v[k], env, &outs)) { S->why = J->why ? J->why : "jq"; return SBX_UNSUPPORTED; }
+        for (int q = 0; q < outs.n; q++) {
+            Jv *v = outs.v[q];
+            if ((fl & 1) && v->k == JV_STR) sb_put(o, v->s, v->n);
+            else if (!jq_dump(J, v, o, (fl & 4) ? -1 : indent == 0 ? -1 : indent, 0, (fl & 8) != 0, (fl & 16) != 0)) { S->why = J->why ? J->why : "jq output"; return SBX_UNSUPPORTED; }
+            if (!(fl & 2)) sb_c(o, '\n');
+            last = v; any = true;
+        }
+    }
+    // jq's stdout is block-buffered: its file errors come first unless the output passed a buffer (4 KiB)
+    if (fstatus && io->out == io->err && o->n - o0 > 4096) { S->why = "jq: error and output order"; return SBX_UNSUPPORTED; }
+    if (fl & 32) return !any ? 4 : (last->k == JV_NULL || last->k == JV_FALSE) ? 1 : 0;
+    return fstatus;
+}
+
+struct JqRunArgs { JqCtx *J; const JqProg *P; int root; JqList ins; const JqEnv *env; int fl, indent, fstatus; };
+#define JQ_PREPARED (-9999)
+// Parse the options, the program and the inputs (JQ_PREPARED: R is ready for jq_run_all; else the exit status)
+SBX_HD static SBX_NOINLINE int jq_prepare(SbxSh *S, int argc, SbxArg *av, SbxIO *io, JqRunArgs *R) {
     JqCtx *J = (JqCtx *)sbx_alloc(S->C->A, sizeof(JqCtx));
     if (!J) return SBX_UNSUPPORTED;
     memset(J, 0, sizeof(JqCtx));
@@ -1829,7 +1980,7 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
     J->vfalse = J->vnull + 1; J->vtrue = J->vnull + 2;
     memset(J->vnull, 0, 3 * sizeof(Jv)); J->vnull->k = JV_NULL; J->vfalse->k = JV_FALSE; J->vtrue->k = JV_TRUE;
     bool compact = false, raw = false, join = false, nullin = false, slurp = false, sortk = false, tab = false, estat = false;
-    bool rawin = false, ffile = false;
+    bool rawin = false, ffile = false, stdin_prog = false;
     int indent = 2;
     const uint8_t *filt = 0; uint32_t nfilt = 0;
     SbxArg files[16]; int nf = 0;
@@ -1874,7 +2025,12 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
                     case 'c': compact = true; tab = false; break; case 'r': raw = true; break; case 'j': raw = join = true; break;
                     case 'n': nullin = true; break; case 's': slurp = true; break; case 'S': sortk = true; break;
                     case 'e': estat = true; break; case 'M': break; case 'R': rawin = true; break; case 'f': ffile = true; break;
-                    default: S->why = "jq option"; return SBX_UNSUPPORTED;
+                    case 'V': sb_s(io->out, "jq-1.6\n"); return 0;
+                    case 'a': case 'C': case 'h': case 'L': S->why = "jq option"; return SBX_UNSUPPORTED;
+                    default:                 // jq 1.6: not an option at all
+                        sb_s(io->err, "jq: Unknown option "); sb_put(io->err, a.p, a.n);
+                        sb_s(io->err, "\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://stedolan.github.io/jq\n");
+                        return 2;
                 }
             }
             continue;
@@ -1888,6 +2044,15 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
     if (!env) return SBX_UNSUPPORTED;
     if (ffile) {                 // -f FILE: the filter's text is in FILE (the first argument), the rest are inputs
         const uint8_t *fd; uint32_t fdn; int fst = 0;
+        stdin_prog = sbx_eqs(filt, nfilt, "/dev/stdin");
+        {   // jq 1.6 opens the program file itself: "-" is a file name there
+            uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
+            int r = sbx_path_norm(S->cwd, S->ncwd, filt, nfilt, rel);
+            if (sbx_eqs(filt, nfilt, "-") || (r > 0 && sbx_vfs_lookup(S->C->V, rel, (uint32_t)r) == -1)) {
+                sb_s(io->err, "jq: Could not open "); sb_put(io->err, filt, nfilt); sb_s(io->err, ": No such file or directory\n");
+                return 2;
+            }
+        }
         if (!readf(SbxArg{filt, nfilt}, &fd, &fdn, &fst)) { if (fst) { S->why = "jq -f of a missing file"; } return SBX_UNSUPPORTED; }
         filt = fd; nfilt = fdn;
         // jq: an empty program is the identity; comments run to the end of the line
@@ -1908,6 +2073,7 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
     const uint8_t *d = (const uint8_t *)""; uint32_t dn = 0;
     int fstatus = 0;
     if (nullin) {}
+    else if (!nf && stdin_prog) { d = (const uint8_t *)""; dn = 0; }     // -f -: stdin held the program
     else if (!nf) { d = io->in; dn = io->nin; io->took = 1; }
     else if (nf == 1 && !sbx_eqs(files[0].p, files[0].n, "-")) {
         if (!readf(files[0], &d, &dn, &fstatus)) { if (fstatus) return fstatus; return SBX_UNSUPPORTED; }
@@ -1924,34 +2090,39 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
             i = e + 1;
         }
     } else if (!nullin) {
+        // jq 1.6's own tokenizer decides how many values there are and where a parse error is (jq_jvp_check)
+        JqPErr pe; jq_jvp_check(J->A, d, dn, &pe);
+        if (pe.decline) { S->why = "jq: input outside the modeled JSON forms"; return SBX_UNSUPPORTED; }
         uint32_t i = 0;
         for (;;) {
+            if (pe.msg && ins.n >= pe.nvals) break;
             while (i < dn && jq_ws(d[i])) i++;
             if (i >= dn) break;
             Jv *v = jq_parse_value(J, d, dn, &i);
             if (!v) { S->why = J->why ? J->why : "jq input"; return SBX_UNSUPPORTED; }
             if (!jl_push(J, &ins, v)) return SBX_UNSUPPORTED;
         }
+        if (ins.n != pe.nvals) { S->why = "jq: input values differ from jq's tokenizer"; return SBX_UNSUPPORTED; }
+        if (pe.msg) {
+            if (slurp) { S->why = "jq -s of invalid JSON"; return SBX_UNSUPPORTED; }
+            sb_s(io->err, "parse error: "); sb_s(io->err, pe.msg); if (pe.eof) sb_s(io->err, " at EOF");
+            sb_s(io->err, " at line "); sb_u(io->err, pe.line); sb_s(io->err, ", column "); sb_u(io->err, pe.col); sb_c(io->err, '\n');
+            fstatus = 2 + 2;                 // jq 1.6 main: a parse error ends the run with status 2 + 2
+        }
     }
     if (nullin) { ins.n = 0; if (!jl_push(J, &ins, J->vnull)) return SBX_UNSUPPORTED; }
     else if (slurp && !rawin) { Jv *all = jq_arr(J, &ins); ins.v = 0; ins.n = ins.cap = 0; if (!jl_push(J, &ins, all)) return SBX_UNSUPPORTED; }
     if (nullin && dn && !slurp) { /* inputs unread: jq would not complain */ }
-    Jv *last = 0; bool any = false;
-    SbxBuf *o = io->out;
-    const uint64_t o0 = o->n;
-    for (int k = 0; k < ins.n; k++) {
-        JqList outs; outs.v = 0; outs.n = outs.cap = 0;
-        if (!jq_eval(J, P, root, ins.v[k], env, &outs)) { S->why = J->why ? J->why : "jq"; return SBX_UNSUPPORTED; }
-        for (int q = 0; q < outs.n; q++) {
-            Jv *v = outs.v[q];
-            if (raw && v->k == JV_STR) sb_put(o, v->s, v->n);
-            else if (!jq_dump(J, v, o, compact ? -1 : indent == 0 ? -1 : indent, 0, sortk, tab)) { S->why = J->why ? J->why : "jq output"; return SBX_UNSUPPORTED; }
-            if (!join) sb_c(o, '\n');
-            last = v; any = true;
-        }
-    }
-    // jq's stdout is block-buffered: its file errors come first unless the output passed a buffer (4 KiB)
-    if (fstatus && io->out == io->err && o->n - o0 > 4096) { S->why = "jq: error and output order"; return SBX_UNSUPPORTED; }
-    if (estat) return !any ? 4 : (last->k == JV_NULL || last->k == JV_FALSE) ? 1 : 0;
-    return fstatus;
+    // flags: 1 raw, 2 join, 4 compact, 8 sortk, 16 tab, 32 estat
+    const int fl = (raw ? 1 : 0) | (join ? 2 : 0) | (compact ? 4 : 0) | (sortk ? 8 : 0) | (tab ? 16 : 0) | (estat ? 32 : 0);
+    R->J = J; R->P = P; R->root = root; R->ins = ins; R->env = env; R->fl = fl; R->indent = indent; R->fstatus = fstatus;
+    return JQ_PREPARED;
+}
+// jq: the preparation's frame is gone before the evaluator runs (its recursion is guarded by the stack room)
+SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+    JqRunArgs *R = (JqRunArgs *)sbx_alloc(S->C->A, sizeof(JqRunArgs));
+    if (!R) return SBX_UNSUPPORTED;
+    int st = jq_prepare(S, argc, av, io, R);
+    if (st != JQ_PREPARED) return st;
+    return jq_run_all(R->J, R->P, R->root, &R->ins, R->env, io, R->fl, R->indent, R->fstatus);
 }

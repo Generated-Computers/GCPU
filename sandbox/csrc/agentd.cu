@@ -32,14 +32,39 @@ struct SbxSh; struct SbxArg; struct SbxIO;
 __device__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io);
 #define SBX_PY_RUN(S, argc, av, io) agd_py_run(S, argc, av, io)
 #include "sbx_cc_hooks.h"   // cc / gcc / make's compiles / ./program: GCPU's C toolchain on the cvm kernel (sbx_cc.h, cvm.cu)
+// the GPU shell's guard room for its recursive parts: stack limit - agd_kernel's chain - 576 B (set at prepare)
+__device__ uint32_t g_sh_room;
+#define SBX_AGENT_STACK_ROOM g_sh_room
+// One wall-clock deadline per tool call (AGENTD_CALL_DEADLINE_S, default 900 s; 0 = none): set when a call starts
+// (sbx_agent_step, SBX_CALL_BEGIN), checked by anything that can run long (python3 and cc waits, the shell loop) through
+// SBX_CALL_EXPIRED(). Indexed by the worker block (one call at a time per worker).
+__device__ uint64_t g_call_deadline[65];          // [block]: block 0 is the dispatcher, 1..64 workers
+__device__ uint64_t g_call_limit_ns;
+__device__ __forceinline__ uint64_t agd_now_ns() { uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+__device__ __forceinline__ void agd_call_begin() {
+    g_call_deadline[blockIdx.x] = g_call_limit_ns ? agd_now_ns() + g_call_limit_ns : 0ull;
+}
+__device__ __forceinline__ uint64_t agd_call_deadline_ns() { return g_call_deadline[blockIdx.x]; }   // 0: none
+__device__ __forceinline__ bool agd_call_expired() {
+    const uint64_t d = g_call_deadline[blockIdx.x];
+    return d && agd_now_ns() > d;
+}
+#define SBX_CALL_BEGIN() agd_call_begin()
+#define SBX_CALL_EXPIRED(...) agd_call_expired()
 #include "sbx_agent.h"
 #include "pyvm.h"
+// the cvm waits in sbx_cc.h: the call's deadline bounds the job, and the worker mirror shows them (agd_wmon below)
+__device__ __forceinline__ void agd_wmon(uint32_t kind, uint32_t aux, bool start);
+#define SBX_CALL_DEADLINE() agd_call_deadline_ns()
+#define SBX_CC_WMON(slot) agd_wmon(3u /* AGW_CC */, (slot), false)
 #include "sbx_cc.h"
 #include "../../core/csrc/abi.h"
 
 #define AGD_MAGIC 0x44474741u   // 'AGGD'
 #define AGD_MAX_AGENTS 1024
 #define AGD_MAX_WORKERS 64
+enum { AGW_IDLE = 0, AGW_JOB = 1, AGW_PY = 2, AGW_CC = 3 };   // AgdCtrl.wmon[].kind
+#define AGD_CMON 32       // cvm slots mirrored in AgdCtrl.cmon
 #define AGD_STATS 16
 #define AGD_MASK_WORDS (AGD_MAX_AGENTS / 32)
 
@@ -57,6 +82,11 @@ struct AgdCtrl {
     uint64_t cancel_ids[32];
     uint64_t approve_tail, approve_head; // client / GPU: answers to EV_ASK
     struct { uint64_t task_id; uint32_t call, allow; } approve[32];
+    // host-visible mirror of what each worker is doing (agentd_host.Region.workers()): kind AGW_*, the agent slot,
+    // the pyvm/cvm job slot it waits on, when the job / tool call started, last progress (%globaltimer ns)
+    struct { uint32_t agent; uint16_t kind, aux; uint64_t t_start, t_progress; } wmon[AGD_MAX_WORKERS];   // 24 B each
+    // cvm job slots (written by the cvm kernel every slice, cvm_set_mirror): state, phase, pc, icount
+    struct { uint32_t state, phase, pc, pad; uint64_t icount; } cmon[AGD_CMON];                          // 24 B each
 };
 static_assert(sizeof(AgdCtrl) <= 4096, "AgdCtrl must fit one page");
 
@@ -229,6 +259,17 @@ static_assert(sizeof(rv::lx::WsVfs) == sizeof(SbxVfs) && offsetof(rv::lx::WsVfs,
 static_assert(rv::lx::WS_TMP_MARK == SBX_TMP_MARK && rv::lx::WS_DIR == SBX_I_DIR && rv::lx::WS_DEAD == SBX_I_DEAD, "workspace flags");
 
 __device__ PyCtl *g_py;            // set by agentd_prepare when python3 is installed (AGENTD_PYTHON)
+__device__ AgdCtrl *g_agd_ctl;     // device view of the host-mapped control page (the worker mirror)
+__device__ uint32_t g_py_abandon[256];   // pyvm slots whose caller gave up (wall-clock deadline): recycled once DONE
+__device__ __forceinline__ void agd_wmon(uint32_t kind, uint32_t aux, bool start) {
+    AgdCtrl *c = g_agd_ctl;
+    if (!c || blockIdx.x == 0 || blockIdx.x > AGD_MAX_WORKERS) return;
+    auto &w = c->wmon[blockIdx.x - 1];
+    const uint64_t t = agd_now_ns();
+    *(volatile uint16_t *)&w.kind = (uint16_t)kind; *(volatile uint16_t *)&w.aux = (uint16_t)aux;
+    if (start) *(volatile uint64_t *)&w.t_start = t;
+    *(volatile uint64_t *)&w.t_progress = t;
+}
 
 // Commit the guest's overlay (files it created, changed or deleted under /workspace and /tmp) into the agent's VFS.
 // Returns false if the workspace ran out of space.
@@ -274,6 +315,8 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     for (;;) {                                       // a free job slot
         for (uint32_t k = 0; k < c->nslots && !J; k++)
             if (VU32(c->jobs[k].state) == PJ_FREE && cas_acq(&c->jobs[k].state, PJ_FREE, PJ_SETUP) == PJ_FREE) J = &c->jobs[k];
+            else if (k < 256 && VU32(g_py_abandon[k]) && VU32(c->jobs[k].state) == PJ_DONE &&
+                     cas_acq(&c->jobs[k].state, PJ_DONE, PJ_SETUP) == PJ_DONE) { VU32(g_py_abandon[k]) = 0; J = &c->jobs[k]; }
         if (J) break;
         __nanosleep(200000);
     }
@@ -300,10 +343,27 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     J->io.ws = (const rv::lx::WsVfs *)C->V;
     J->io.seed = atomicAdd(&c->seq, 1u) + 1;
     J->budget = 0; J->end = 0;
+    if (S->tmo_ns) {   // `timeout DUR python3 ...`: DUR seconds of GPU time at ~6 M guest instructions/s (JIT)
+        const uint64_t b = S->tmo_ns / 1000ull * 6ull;   // ns -> instructions (6 per us)
+        if (b < c->budget) J->budget = b ? b : 1;
+    }
     J->t_post = agd_ns();
     __threadfence();
     st_rel(&J->state, PJ_RUN);
-    while (ld_acq(&J->state) != PJ_DONE) __nanosleep(50000);
+    const uint32_t slot = (uint32_t)(J - c->jobs);
+    agd_wmon(AGW_PY, slot, false);
+    for (uint32_t spin = 0; ld_acq(&J->state) != PJ_DONE; spin++) {
+        __nanosleep(50000);
+        if ((spin & 255) == 0) agd_wmon(AGW_PY, slot, false);
+        if (agd_call_expired()) {         // the tool call's wall-clock deadline: give up; the slot is recycled when the guest stops
+            if (slot < 256) VU32(g_py_abandon[slot]) = 1;
+            __threadfence();
+            sb_s(io->err, "python3: killed: the tool call exceeded its wall-clock limit on this GPU system\n");
+            agd_wmon(AGW_JOB, 0, false);
+            return S->tmo_ns ? 124 : 137;
+        }
+    }
+    agd_wmon(AGW_JOB, 0, false);
     // outputs (what one process would have written; beyond 1 MiB per stream it is cut)
     const uint32_t ocap = c->ocap;
     sb_put(io->out, J->obuf[0], J->io.on[0] < ocap ? J->io.on[0] : ocap);
@@ -313,6 +373,7 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     int st;
     const uint32_t end = J->end;
     if (end == PY_EXITED) st = (int)(J->exit_code & 255);
+    else if (end == PY_BUDGET && S->tmo_ns) st = 124;   // inside `timeout DUR ...`: GNU timeout's status, no message
     else if (end == PY_BUDGET) { sb_s(io->err, "python3: killed: the call used its whole GPU instruction budget\n"); st = 137; }
     else if (end == PY_STOPPED) { sb_s(io->err, "python3: stopped: the system is shutting down\n"); st = 143; }
     else { sb_s(io->err, "python3: crashed (rvvm cause "); sb_u(io->err, J->cause); sb_s(io->err, " at pc "); sb_u(io->err, J->pc); sb_s(io->err, ")\n"); st = 139; }
@@ -928,7 +989,9 @@ __device__ __noinline__ void agd_worker(Agd *D) {
     const int t = threadIdx.x;
     uint32_t scan = blockIdx.x;
     for (;;) {
-        if (t == 0) { stop_s = VU32(D->stop); k_s = stop_s ? -1 : agd_claim(D, &job_s, &scan); }
+        if (t == 0) { stop_s = VU32(D->stop); k_s = stop_s ? -1 : agd_claim(D, &job_s, &scan);
+                      if (k_s >= 0) { if (g_agd_ctl && blockIdx.x <= AGD_MAX_WORKERS) *(volatile uint32_t *)&g_agd_ctl->wmon[blockIdx.x - 1].agent = (uint32_t)k_s;
+                                      agd_wmon(AGW_JOB, (uint32_t)job_s, true); } }
         __syncthreads();
         if (stop_s) break;
         if (k_s < 0) { if (t == 0) __nanosleep(5000); __syncthreads(); continue; }
@@ -1006,6 +1069,7 @@ __device__ __noinline__ void agd_worker(Agd *D) {
         if (t == 0) {
             agd_stat(D, ST_JOBS, 1); agd_stat(D, ST_JOB_CYC, (unsigned long long)(clock64() - tj));
             agd_release(D, k, free_s);
+            agd_wmon(AGW_IDLE, 0, false);
         }
         __syncthreads();
     }
@@ -1134,6 +1198,13 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
     HCK(cudaMalloc(&H.slot, sizeof(AgdSlot) * max_agents));
     HCK(cudaMemcpy(H.slot, hs.data(), sizeof(AgdSlot) * max_agents, cudaMemcpyHostToDevice));
     Agd *dD; HCK(cudaMalloc(&dD, sizeof(Agd))); HCK(cudaMemcpy(dD, &H, sizeof(Agd), cudaMemcpyHostToDevice));
+    {   // the worker mirror lives in the mapped control page; the per-call wall-clock deadline
+        AgdCtrl *dctl = H.ctl;
+        HCK(cudaMemcpyToSymbol(g_agd_ctl, &dctl, sizeof(dctl)));
+        const char *dl = getenv("AGENTD_CALL_DEADLINE_S");
+        uint64_t lim = (dl ? (uint64_t)atoll(dl) : 900ull) * 1000000000ull;
+        HCK(cudaMemcpyToSymbol(g_call_limit_ns, &lim, sizeof(lim)));
+    }
     {   // python3 on the GPU: AGENTD_PYTHON = zygote snapshot (python.snap); AGENTD_PY_SLOTS calls at once (default:
         // the worker count); AGENTD_PY_BUDGET instructions per call
         const char *ps = getenv("AGENTD_PY_SLOTS"), *pb = getenv("AGENTD_PY_BUDGET");
@@ -1148,6 +1219,7 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
         void *cc = cvm_prepare ? cvm_prepare(cs ? (uint32_t)atoi(cs) : nworkers, cb ? (uint64_t)atoll(cb) : 1000000000ull) : nullptr;
         HCK(cudaMemcpyToSymbol(g_cvm, &cc, sizeof(cc)));
         if (cc) cvm_set_stop(&dD->stop);
+        if (cc && cvm_set_mirror) cvm_set_mirror((uint8_t *)H.ctl + offsetof(AgdCtrl, cmon), (uint32_t)sizeof(H.ctl->cmon[0]), AGD_CMON);   // host-visible slot states
     }
     // per-thread stack: the deepest static tool chain is ~4.8 KB (kernel -> agent step -> shell -> grep) plus the
     // shell language's guarded recursion (SBX_SH_STACK, sbx_tools.h: sized for 7168); 7 KB costs ~1.4 GB of
@@ -1159,13 +1231,18 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
     // CUDA 12 loads kernels lazily at their first launch, and that load can wait for an idle device: a first launch
     // behind the engine's resident loop never returns. Load the persistent kernel now, while the device is idle.
     { cudaFuncAttributes fa; HCK(cudaFuncGetAttributes(&fa, agd_kernel));
-      fprintf(stderr, "agentd: kernel loaded (%zu B local per thread, %d regs)\n", fa.localSizeBytes, fa.numRegs); }
+      fprintf(stderr, "agentd: kernel loaded (%zu B local per thread, %d regs)\n", fa.localSizeBytes, fa.numRegs);
+      const size_t lim = stk ? (size_t)atol(stk) : 7168;
+      uint32_t room = lim > fa.localSizeBytes + 576 + 1792 ? (uint32_t)(lim - fa.localSizeBytes - 576) : 0u;   // 0: SBX_SH_STACK
+      HCK(cudaMemcpyToSymbol(g_sh_room, &room, sizeof(room)));
+      fprintf(stderr, "agentd: shell stack room %u B\n", room ? room : (uint32_t)SBX_SH_STACK); }
     HCK(cudaDeviceSynchronize());
     { size_t got = 0; cudaDeviceGetLimit(&got, cudaLimitStackSize);
       fprintf(stderr, "agentd: stack limit %zu B per thread\n", got);
       // make's recipes nest GPU shells (sbx_make.h): with a raised AGENTD_STACK they may use it (else make declines them)
       uint32_t mk_room = got > 7168 ? (uint32_t)(got - 4800 - 576) : 0;
-      HCK(cudaMemcpyToSymbol(g_mk_stack_room, &mk_room, sizeof(mk_room))); }
+      HCK(cudaMemcpyToSymbol(g_mk_stack_room, &mk_room, sizeof(mk_room)));
+      HCK(cudaMemcpyToSymbol(g_sbx_sh_room, &mk_room, sizeof(mk_room))); }   // and the shell's own guard (sbx_tools.h)
     cudaStream_t s; HCK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     HCK(cudaDeviceSynchronize());
     AgdHost *h = new AgdHost{dD, ctl, bytes, s, dimg, 0, nworkers};

@@ -15,7 +15,17 @@
 #pragma once
 #include "cvm.h"
 
-__device__ rv::cvm::Ctl *g_cvm;      // set by the host (cvm_prepare's result); null: no C toolchain
+__device__ rv::cvm::Ctl *g_cvm;
+// agentd's per-call wall-clock deadline (defined before the shell by agentd.cu); also bounds the cvm waits here
+#ifndef SBX_CALL_EXPIRED
+#define SBX_CALL_EXPIRED(S) false
+#endif
+#ifndef SBX_CALL_DEADLINE
+#define SBX_CALL_DEADLINE() 0ull                // the call's absolute deadline (globaltimer ns), 0: none
+#endif
+#ifndef SBX_CC_WMON
+#define SBX_CC_WMON(slot) ((void)0)             // progress mark in agentd's worker mirror
+#endif      // set by the host (cvm_prepare's result); null: no C toolchain
 
 #define CCVU32(x) (*(volatile uint32_t *)&(x))
 __device__ __forceinline__ uint32_t cc_ld_acq(const uint32_t *p) {
@@ -26,6 +36,11 @@ __device__ __forceinline__ void cc_st_rel(uint32_t *p, uint32_t v) {
 }
 __device__ __forceinline__ uint32_t cc_cas_acq(uint32_t *p, uint32_t cmp, uint32_t v) {
     uint32_t old; asm volatile("atom.acquire.gpu.cas.b32 %0, [%1], %2, %3;" : "=r"(old) : "l"(p), "r"(cmp), "r"(v) : "memory"); return old;
+}
+__device__ __forceinline__ void sb_hex64(SbxBuf *b, uint64_t v) {
+    char t[16]; int n = 0;
+    do { const uint32_t d = (uint32_t)(v & 15); t[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v >>= 4; } while (v);
+    while (n) sb_c(b, t[--n]);
 }
 __device__ __forceinline__ uint64_t cc_ns() { uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
 
@@ -75,10 +90,18 @@ __device__ __noinline__ int cc_job(SbxSh *S, int sys, const uint8_t *elf, uint32
     mk_used(S);                                      // stack statistics (make's recipes nest shells)
     if (!sh_flush_all(S)) return SBX_UNSUPPORTED;    // earlier redirections reach the files first
     rv::cvm::Job *J = nullptr;
-    for (;;) {                                       // a free job slot
+    const uint64_t tmo = c->timeout_ns, t_enter = cc_ns();
+    for (;;) {                                       // a free job slot (bounded by the watchdog too)
         for (uint32_t k = 0; k < c->nslots && !J; k++)
             if (CCVU32(c->jobs[k].state) == rv::cvm::CJ_FREE && cc_cas_acq(&c->jobs[k].state, rv::cvm::CJ_FREE, rv::cvm::CJ_SETUP) == rv::cvm::CJ_FREE) J = &c->jobs[k];
         if (J) break;
+        SBX_CC_WMON(0xffffu);                    // waiting for a slot
+        if ((tmo && cc_ns() - t_enter > tmo) || SBX_CALL_EXPIRED(S)) {
+            c->wd.t = cc_ns(); c->wd.slot = 0xffffffffu; c->wd.where = 3; atomicAdd((unsigned long long *)&c->wd.count, 1ull);
+            sb_s(io->err, name); sb_s(io->err, ": timed out: no GPU C job slot became free within ");
+            sb_u(io->err, tmo / 1000000000ull); sb_s(io->err, " s (all slots busy)\n");
+            return 124;
+        }
         __nanosleep(200000);
     }
     uint8_t *q = J->args; uint32_t n = 0; const uint32_t cap = J->args_cap - 16;
@@ -115,22 +138,57 @@ __device__ __noinline__ int cc_job(SbxSh *S, int sys, const uint8_t *elf, uint32
     J->seq = (uint32_t)atomicAdd(&c->calls, 0ull) + 1;
     J->budget = budget; J->end = 0; J->icount = 0;
     J->t_post = cc_ns();
+    {   // the job's deadline: the C toolchain's timeout, or the tool call's deadline if that comes first
+        uint64_t d = tmo ? J->t_post + tmo : 0;
+        const uint64_t cd = SBX_CALL_DEADLINE();
+        if (cd && (!d || cd < d)) d = cd;
+        J->deadline = d;
+    } J->phase = rv::cvm::CP_IDLE; J->live_pc = 0; J->live_icount = 0; J->live_ns = 0;
     __threadfence();
     cc_st_rel(&J->state, rv::cvm::CJ_RUN);
-    while (cc_ld_acq(&J->state) != rv::cvm::CJ_DONE) __nanosleep(50000);
+    // wait for the job; past its deadline (+10 s for the kernel's own check) the worker gives the slot up: the call
+    // ends now, the kernel frees the slot when it notices (cvm.cu)
+    for (;;) {
+        const uint32_t st0 = cc_ld_acq(&J->state);
+        if (st0 == rv::cvm::CJ_DONE) break;
+        SBX_CC_WMON((uint32_t)(J - c->jobs));
+        if ((J->deadline && cc_ns() > J->deadline + 10000000000ull) || SBX_CALL_EXPIRED(S)) {
+            uint32_t from = rv::cvm::CJ_RUN;
+            bool gave_up = cc_cas_acq(&J->state, from, rv::cvm::CJ_ABANDONED) == from;
+            if (!gave_up) { from = rv::cvm::CJ_BUSY; gave_up = cc_cas_acq(&J->state, from, rv::cvm::CJ_ABANDONED) == from; }
+            if (gave_up) {
+                c->wd.t = cc_ns(); c->wd.slot = (uint32_t)(J - c->jobs); c->wd.state = from; c->wd.phase = CCVU32(J->phase);
+                c->wd.pc = J->live_pc; c->wd.icount = J->live_icount; c->wd.where = 2;
+                atomicAdd((unsigned long long *)&c->wd.count, 1ull);
+                sb_s(io->err, name); sb_s(io->err, ": timed out after "); sb_u(io->err, tmo / 1000000000ull);
+                sb_s(io->err, " s (GPU wall-clock limit; the job did not answer: slot "); sb_u(io->err, (uint64_t)(J - c->jobs));
+                sb_s(io->err, from == rv::cvm::CJ_RUN ? ", never started" : ", running"); sb_s(io->err, ", phase ");
+                sb_u(io->err, CCVU32(J->phase)); sb_s(io->err, ", guest pc 0x"); sb_hex64(io->err, J->live_pc);
+                sb_s(io->err, ", "); sb_u(io->err, J->live_icount); sb_s(io->err, " instructions)\n");
+                return 124;
+            }
+        }
+        __nanosleep(50000);
+    }
     const uint32_t ocap = c->ocap;
     sb_put(io->out, J->obuf[0], J->io.on[0] < ocap ? J->io.on[0] : ocap);
     if (!J->io.merged) sb_put(io->err, J->obuf[1], J->io.on[1] < ocap ? J->io.on[1] : ocap);
     if (J->io.on[0] > ocap || (!J->io.merged && J->io.on[1] > ocap)) sb_s(io->err, "\n[output beyond 1 MiB was cut]\n");
     if (nin) io->took = 1;
-    const bool ok = J->end == rv::cvm::CE_EXITED || J->end == rv::cvm::CE_FAULT || J->end == rv::cvm::CE_BREAK ? cc_commit(C->V, C->A, J) : true;
+    const bool ok = J->end == rv::cvm::CE_EXITED || J->end == rv::cvm::CE_FAULT || J->end == rv::cvm::CE_BREAK || J->end == rv::cvm::CE_TIMEOUT ||
+                    J->end == rv::cvm::CE_BUDGET ? cc_commit(C->V, C->A, J) : true;
     int st;
     const uint32_t end = J->end;
     if (end == rv::cvm::CE_EXITED) {
         st = (int)(J->exit_code & 255);
         if (sys < 0 && st == 134) { sh_errpfx2(S, io->err); sb_s(io->err, "Aborted (core dumped)\n"); }
     } else if (end == rv::cvm::CE_BUDGET) { sb_s(io->err, name); sb_s(io->err, ": killed: the program used its whole GPU instruction budget\n"); st = 137; }
-    else if (end == rv::cvm::CE_STOPPED) { sb_s(io->err, name); sb_s(io->err, ": stopped: the system is shutting down\n"); st = 143; }
+    else if (end == rv::cvm::CE_TIMEOUT) {
+        sb_s(io->err, name); sb_s(io->err, ": timed out after "); sb_u(io->err, tmo / 1000000000ull);
+        sb_s(io->err, " s (GPU wall-clock limit; guest pc 0x"); sb_hex64(io->err, J->pc); sb_s(io->err, ", ");
+        sb_u(io->err, J->icount); sb_s(io->err, " instructions)\n");
+        st = 124;
+    } else if (end == rv::cvm::CE_STOPPED) { sb_s(io->err, name); sb_s(io->err, ": stopped: the system is shutting down\n"); st = 143; }
     else if (end == rv::cvm::CE_NOEXEC) {
         sh_errpfx2(S, io->err); sb_s(io->err, name); sb_s(io->err, ": cannot execute binary file: Exec format error\n"); st = 126;
     } else if (end == rv::cvm::CE_TOOBIG) {

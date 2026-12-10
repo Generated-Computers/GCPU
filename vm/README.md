@@ -339,6 +339,9 @@ ahead of time (cached by source hash; the binary never changes, so this is a one
 | interpreter (exec.h) | - | 1.7 | 8.0 s |
 | JIT, 10 k hot instructions (70% of the profile) | 206 s | 1.5 | 8.9 s |
 | JIT, 21 k hot instructions (85%) | 1,150 s | 5.7 | 2.2 s |
+| JIT, 28 k hot instructions (90%) | 2,828 s | 6.0 | 1.25 s (7.9 M instr, current zygote) |
+| interpreter with gpu_rt.h's fast_exec + 4-uop fetch (coordinator, 12-10) | - | 3.8 | 3.5 s (13 M) |
+| JIT 90% with fast_exec in its fallback | 2,581 s | 2.4 | (reverted: 96 regs vs 72) |
 
 Below ~80% coverage the translated code loses to the interpreter (every exit to the fallback interpreter copies
 the 31 registers out and back); NVVM's compile time grows super-linearly with one giant function (99% = 55 k

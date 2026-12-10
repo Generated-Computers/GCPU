@@ -36,6 +36,14 @@ __device__ __forceinline__ r64::UOp cv_ldu(const r64::UOp *p) {
     return u;
 }
 
+// agentd's host-visible slot mirror (cvm_set_mirror): state, phase, pc, icount
+__device__ __forceinline__ void cv_mirror(Ctl *c, uint32_t k, uint32_t state, uint32_t phase, uint64_t pc, uint64_t icount) {
+    if (!c->mirror || k >= c->mirror_n) return;
+    uint32_t *m = (uint32_t *)(c->mirror + (size_t)k * c->mirror_stride);
+    *(volatile uint32_t *)&m[0] = state; *(volatile uint32_t *)&m[1] = phase; *(volatile uint32_t *)&m[2] = (uint32_t)pc;
+    *(volatile unsigned long long *)(m + 4) = icount;
+}
+
 // The hart of a slot: integer registers in shared memory (thread 0 of the block is the only user), the rest local.
 struct HartS {
     uint64_t *X;
@@ -194,6 +202,17 @@ __device__ __noinline__ uint32_t cv_run(Ctl *c, Job *J, uint32_t k, const r64::E
     for (;;) {
         if (h.icount >= lim) { end = CE_BUDGET; break; }
         if (cv_stopping(c)) { end = CE_STOPPED; break; }
+        {   // watchdog (every slice: at most 2^20 instructions): wall-clock deadline, or the worker gave up
+            const uint64_t now = cv_ns();
+            J->live_pc = h.pc; J->live_icount = h.icount; J->live_ns = now; CVU32(J->phase) = CP_RUN;
+            cv_mirror(c, k, CJ_BUSY, CP_RUN, h.pc, h.icount);
+            if ((J->deadline && now > J->deadline) || CVU32(J->state) == CJ_ABANDONED) {
+                end = CE_TIMEOUT;
+                c->wd.t = now; c->wd.pc = h.pc; c->wd.icount = h.icount; c->wd.slot = k; c->wd.state = CVU32(J->state);
+                c->wd.phase = CP_RUN; c->wd.where = 1; atomicAdd((unsigned long long *)&c->wd.count, 1ull);
+                break;
+            }
+        }
         const unsigned long long stop_at = lim - h.icount < (1u << 20) ? lim : h.icount + (1u << 20);
         r64::UOp u;
         if (!cv_fast(X, J->ram, c->ram_size, code, lo, nw, h.pc, h.icount, stop_at, u)) continue;   // a slice done
@@ -201,6 +220,7 @@ __device__ __noinline__ uint32_t cv_run(Ctl *c, Job *J, uint32_t k, const r64::E
             if ((h.pc & 3) || h.pc + 4 > h.ram_size) { h.cause = C_FETCH_FAULT; h.tval = (uint32_t)h.pc; end = CE_FAULT; break; }
             u = r64::decode(*(const uint32_t *)(J->ram + (uint32_t)h.pc), (uint32_t)h.pc);
         }
+        if (u.op == r64::ECALL) CVU32(J->phase) = CP_SYSCALL;
         end = cv_slow(h, u, nw);
         if (end) break;
     }
@@ -224,11 +244,14 @@ extern "C" __global__ void __launch_bounds__(128) cvm_kernel(Ctl *c) {
             for (;;) {
                 stop = cv_stopping(c);
                 st = cv_ld_acq(&J->state);
-                if (stop || st == CJ_RUN || c->oneshot) break;
+                if (st == CJ_ABANDONED) { cv_st_rel(&J->state, CJ_FREE); continue; }   // given up before it started
+                // RUN -> BUSY atomically: the worker may give up at the same moment (RUN -> ABANDONED)
+                if (st == CJ_RUN) { if (atomicCAS(&J->state, CJ_RUN, CJ_BUSY) == CJ_RUN) break; continue; }
+                if (stop || c->oneshot) break;
                 __nanosleep(20000);
             }
             go = st == CJ_RUN;
-            if (go) { CVU32(J->state) = CJ_BUSY; J->t_start = cv_ns(); }
+            if (go) { J->t_start = cv_ns(); CVU32(J->phase) = CP_LOAD; cv_mirror(c, k, CJ_BUSY, CP_LOAD, 0, 0); }
             else stop = 1;
         }
         __syncthreads();
@@ -272,7 +295,10 @@ extern "C" __global__ void __launch_bounds__(128) cvm_kernel(Ctl *c) {
             atomicAdd(&c->run_ns, (unsigned long long)(J->t_end - J->t_start));
             atomicAdd(&c->wait_ns, (unsigned long long)(J->t_start - J->t_post));
             __threadfence();
-            cv_st_rel(&J->state, CJ_DONE);
+            CVU32(J->phase) = CP_DONE;
+            cv_mirror(c, k, CJ_DONE, CP_DONE, J->pc, J->icount);
+            // BUSY -> DONE; if the worker gave up meanwhile (ABANDONED), nobody reads the results: free the slot
+            if (atomicCAS(&J->state, CJ_BUSY, CJ_DONE) != CJ_BUSY) cv_st_rel(&J->state, CJ_FREE);
         }
         __syncthreads();
         if (c->oneshot) {   // test mode: run every posted slot once, then exit
@@ -328,6 +354,11 @@ extern "C" void *cvm_prepare_ex(uint32_t nslots, uint64_t budget, int oneshot) {
     const char *rs = getenv("AGENTD_CC_RAM");
     H.magic = CVM_MAGIC; H.nslots = nslots; H.ram_size = rs ? (uint32_t)strtoul(rs, nullptr, 0) : 64u << 20;
     H.ocap = 1u << 20; H.budget = budget; H.oneshot = (uint32_t)oneshot;
+    {   // the watchdog: wall-clock seconds per job (cvm_abi.h)
+        const char *to = getenv("AGENTD_CC_TIMEOUT");
+        const double sec = to ? atof(to) : 300.0;
+        H.timeout_ns = sec > 0 ? (uint64_t)(sec * 1e9) : 0;
+    }
     uint8_t *p;
     CCK(cudaMalloc(&p, img.size())); CCK(cudaMemcpy(p, img.data(), img.size(), cudaMemcpyHostToDevice)); H.fs = p;
     // system programs: pre-decoded once
@@ -385,6 +416,14 @@ extern "C" void *cvm_prepare_ex(uint32_t nslots, uint64_t budget, int oneshot) {
 }
 extern "C" void *cvm_prepare(uint32_t nslots, uint64_t budget) { return cvm_prepare_ex(nslots, budget, 0); }
 
+extern "C" int cvm_set_mirror(void *dev_ptr, uint32_t stride, uint32_t nslots) {
+    if (!g_dctl) return 0;
+    uint8_t *p = (uint8_t *)dev_ptr; const uint32_t n = nslots < g_nslots ? nslots : g_nslots;
+    if (cudaMemcpy((uint8_t *)g_dctl + offsetof(Ctl, mirror), &p, sizeof p, cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+    if (cudaMemcpy((uint8_t *)g_dctl + offsetof(Ctl, mirror_stride), &stride, 4, cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+    return cudaMemcpy((uint8_t *)g_dctl + offsetof(Ctl, mirror_n), &n, 4, cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -1;
+}
+
 extern "C" int cvm_set_stop(const uint32_t *dev_flag) {
     if (!g_dctl) return 0;
     return cudaMemcpy((uint8_t *)g_dctl + offsetof(Ctl, stopp), &dev_flag, sizeof(dev_flag), cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -1;
@@ -406,8 +445,37 @@ extern "C" int cvm_launch(void *) {
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
+// Debug dump of the job slots and the last watchdog event (text into out). Reads device memory on cvm's own
+// non-blocking stream, so it works while the persistent kernel runs. Returns the length.
+extern "C" int cvm_dump(char *out, int cap) {
+    if (!g_dctl || cap <= 0) return 0;
+    // its own stream: ds holds the persistent kernel, a copy queued there would wait for it forever
+    static cudaStream_t ds = nullptr;
+    if (!ds && cudaStreamCreateWithFlags(&ds, cudaStreamNonBlocking) != cudaSuccess) return 0;
+    Ctl h; std::vector<Job> jobs(g_nslots);
+    if (cudaMemcpyAsync(&h, g_dctl, sizeof h, cudaMemcpyDeviceToHost, ds) != cudaSuccess) return 0;
+    if (cudaStreamSynchronize(ds) != cudaSuccess) return 0;
+    if (cudaMemcpyAsync(jobs.data(), h.jobs, sizeof(Job) * g_nslots, cudaMemcpyDeviceToHost, ds) != cudaSuccess) return 0;
+    if (cudaStreamSynchronize(ds) != cudaSuccess) return 0;
+    uint64_t now = 0;
+    int n = snprintf(out, cap, "cvm: %u slots, %llu jobs, timeout %.0f s; watchdog events %llu (last: where %u slot %d state %u phase %u pc 0x%llx icount %llu)\n",
+                     g_nslots, (unsigned long long)h.calls, h.timeout_ns / 1e9, (unsigned long long)h.wd.count, h.wd.where, (int)h.wd.slot,
+                     h.wd.state, h.wd.phase, (unsigned long long)h.wd.pc, (unsigned long long)h.wd.icount);
+    for (uint32_t k = 0; k < g_nslots && n < cap; k++) {
+        const Job &J = jobs[k];
+        if (J.live_ns > now) now = J.live_ns;
+        n += snprintf(out + n, cap - n, "  slot %u: state %u phase %u end %u pc 0x%llx icount %llu (live pc 0x%llx icount %llu at %llu ns) posted %llu deadline %llu\n",
+                      k, J.state, J.phase, J.end, (unsigned long long)J.pc, (unsigned long long)J.icount, (unsigned long long)J.live_pc,
+                      (unsigned long long)J.live_icount, (unsigned long long)J.live_ns, (unsigned long long)J.t_post, (unsigned long long)J.deadline);
+    }
+    return n < cap ? n : cap;
+}
+
 extern "C" void cvm_stop() {
     if (!g_dctl) return;
     uint32_t one = 1;
-    cudaMemcpyAsync((uint8_t *)g_dctl + offsetof(Ctl, stop), &one, 4, cudaMemcpyHostToDevice, g_stream);
+    static cudaStream_t ss = nullptr;     // not g_stream: that one holds the persistent kernel
+    if (!ss && cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking) != cudaSuccess) return;
+    cudaMemcpyAsync((uint8_t *)g_dctl + offsetof(Ctl, stop), &one, 4, cudaMemcpyHostToDevice, ss);
+    cudaStreamSynchronize(ss);
 }

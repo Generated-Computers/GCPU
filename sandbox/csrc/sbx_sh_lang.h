@@ -797,7 +797,12 @@ SBX_HD static SBX_NOINLINE bool sh_value(SbxSh *S, const uint8_t *nm, uint32_t n
     *set = false; v->p = (const uint8_t *)""; v->n = 0;
     if (n == 1 && nm[0] == '?') { uint32_t k; sh_utoa(S->status, tmp, &k); v->p = tmp; v->n = k; *set = true; return true; }
     if (n == 1 && nm[0] == '#') { uint32_t k; sh_utoa(S->npos, tmp, &k); v->p = tmp; v->n = k; *set = true; return true; }
+    if (n == 1 && nm[0] == '$' && S->gpu_only) { uint32_t k; sh_utoa(100, tmp, &k); v->p = tmp; v->n = k; *set = true; return true; }   // GPU-only: the shell's pid
     if (n == 1 && (nm[0] == '$' || nm[0] == '!' || nm[0] == '-')) { S->why = "$$ $! $-"; return false; }
+    if (S->gpu_only && sbx_eqs(nm, n, "RANDOM")) {      // GPU-only: bash's 0..32767 (no reference to match)
+        S->rng = S->rng * 6364136223846793005ull + 1442695040888963407ull;
+        uint32_t k; sh_utoa((int64_t)((S->rng >> 33) & 32767), tmp, &k); v->p = tmp; v->n = k; *set = true; return true;
+    }
     if (nm[0] >= '0' && nm[0] <= '9') {
         long i = 0; for (uint32_t k = 0; k < n; k++) i = i * 10 + (nm[k] - '0');
         if (i == 0) { *v = S->arg0; *set = true; return true; }
@@ -1265,7 +1270,8 @@ SBX_HD static SBX_NOINLINE int sh_glob(SbxSh *S, const uint8_t *w, const uint8_t
             base[0] = SBX_SYS_MARK; base[1] = 'u'; base[2] = 's'; base[3] = 'r'; nb = 4;
             if (bin) { base[4] = '/'; base[5] = 'b'; base[6] = 'i'; base[7] = 'n'; nb = 8; }
             pp = pat + 5; npp = np - 5; disp = bin ? "/bin/" : "/usr/";
-        } else { S->unsup = true; S->why = "glob outside the workspace"; return -1; }
+        } else if (S->gpu_only) return 0;          // GPU-only: nothing to match outside the system's directories
+        else { S->unsup = true; S->why = "glob outside the workspace"; return -1; }
     } else {
         if (S->ncwd && S->cwd[0] == SBX_ROOTDIR_MARK) { S->unsup = true; S->why = "glob relative to /"; return -1; }
         for (uint32_t k = 0; k < S->ncwd; k++) base[nb++] = S->cwd[k];
@@ -1725,6 +1731,9 @@ SBX_HD static SBX_NOINLINE bool cd_prim(ShCond *K) {
             if (!cd_word(K, K->i + 1, EX_STR, &a)) return false;
             if (c == 'z') r = a.n == 0;
             else if (c == 'n') r = a.n != 0;
+            else if (c == 't' && !K->noeval) { long fd; if (!sh_num(a, &fd)) { K->S->why = "[[ -t ]] of a non-number"; K->err = true; return false; } r = false; }
+            else if (c == 't') r = false;
+            else if (c == 'v' && a.n && sh_isname0(a.p[0])) { bool ok = true; for (uint32_t z = 0; z < a.n; z++) if (!sh_isname(a.p[z])) ok = false; if (!ok) { K->S->why = "[[ -v ]] form"; K->err = true; return false; } r = sh_getvar(K->S, a.p, a.n) != 0; }
             else if (c == 'v' || c == 'o' || c == 't' || c == 'R' || c == 'N' || c == 'O' || c == 'G' || c == 'u' || c == 'g' || c == 'k') { K->S->why = "[[ -v/-o/-t ]]"; K->err = true; return false; }
             else if (!K->noeval && !sh_file_test(K->S, c, a, &r)) { K->err = true; return false; }
             if (K->S->o.x && !K->noeval) sh_xt_cond(K->S, 0, w.p, w.n, &a);

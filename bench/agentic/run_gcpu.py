@@ -177,6 +177,7 @@ def main():
             running.add(tid)
         evs = cl.events()
         if not evs:
+            transcript.flush()                    # (the transcript is how a live run is watched)
             time.sleep(0.05)
             continue
         for e in evs:

@@ -50,6 +50,22 @@ SBX_HD static inline bool sh_duration(const SbxArg &a, uint64_t *ns) {
     return true;
 }
 
+// sh_wrapper's helpers (out of line: sh_wrapper is on the shell's call chain)
+SBX_HD static SBX_NOINLINE bool sh_wr_noprog(SbxSh *S, int argc, SbxArg *av, int skip) {
+    // the wrappers exec a program: a function or a shell builtin that is no program is "No such file"
+    if (skip >= argc) return false;
+    const SbxArg &t = av[skip];
+    for (int k = 0; k < S->nfn; k++) if (sbx_eq(S->fn[k].name, S->fn[k].nlen, t.p, t.n)) return true;
+    static const char *bi[] = {"cd", "export", "unset", "set", "source", ".", "exit", "return", "break", "continue", "shift",
+        "local", "declare", "typeset", "read", "eval", "exec", "let", "alias", "wait", "shopt", "trap", "readonly", "unalias"};
+    for (unsigned k = 0; k < sizeof(bi) / sizeof(bi[0]); k++) if (sbx_eqs(t.p, t.n, bi[k])) return true;
+    return false;
+}
+SBX_HD static SBX_NOINLINE int sh_wr_fail(SbxBuf *e, const char *pre, const char *q0, const char *q1, const char *post, const SbxArg &a) {
+    sb_s(e, pre); sb_s(e, q0); sb_put(e, a.p, a.n); sb_s(e, q1); sb_s(e, post);
+    return 127;
+}
+
 // Command wrappers that run their operand as a command of this shell (functions, scripts, builtins):
 //   timeout [-s SIG] [-k DUR] [--preserve-status] [--foreground] DURATION CMD...  (CMD's budget: S->tmo_ns)
 //   env [NAME=VALUE]... CMD...      nohup CMD...      nice [-n N] CMD...      command CMD...
@@ -59,20 +75,8 @@ SBX_HD static SBX_NOINLINE int sh_wrapper(SbxSh *S, ShFrame *F, ShSim *X) {
     if (argc < 2) return SBX_T2_NONE;
     const SbxArg &c = av[0];
     auto is = [&](const char *s) { return sbx_eqs(c.p, c.n, s); };
-    // the wrappers exec a program: a function or a shell builtin that is no program is "No such file"
-    auto noprog = [&](int skip) -> bool {
-        if (skip >= argc) return false;
-        const SbxArg &t = av[skip];
-        if (sh_findfn(S, t.p, t.n)) return true;
-        static const char *bi[] = {"cd", "export", "unset", "set", "source", ".", "exit", "return", "break", "continue", "shift",
-            "local", "declare", "typeset", "read", "eval", "exec", "let", "alias", "wait", "shopt", "trap", "readonly", "unalias"};
-        for (unsigned k = 0; k < sizeof(bi) / sizeof(bi[0]); k++) if (sbx_eqs(t.p, t.n, bi[k])) return true;
-        return false;
-    };
-    auto fail127 = [&](const char *pre, const char *q0, const char *q1, const char *post, int skip) -> int {
-        sb_s(F->io.err, pre); sb_s(F->io.err, q0); sb_put(F->io.err, av[skip].p, av[skip].n); sb_s(F->io.err, q1); sb_s(F->io.err, post);
-        return 127;
-    };
+    auto noprog = [&](int skip) -> bool { return sh_wr_noprog(S, argc, av, skip); };
+    auto fail127 = [&](const char *pre, const char *q0, const char *q1, const char *post, int skip) -> int { return sh_wr_fail(F->io.err, pre, q0, q1, post, av[skip]); };
     auto run = [&](int skip) -> int {
         X->av = av + skip; X->na = argc - skip;
         int r = sh_command(S, F, X);
@@ -103,6 +107,15 @@ SBX_HD static SBX_NOINLINE int sh_wrapper(SbxSh *S, ShFrame *F, ShSim *X) {
         if (ns && (!old || ns < old)) S->tmo_ns = ns;
         int r = run(i + 1);
         S->tmo_ns = old;
+        return r;
+    }
+    if (is("exec")) {                 // exec CMD: CMD replaces the shell (its status ends it)
+        if (av[1].n && av[1].p[0] == '-') return SBX_T2_NONE;
+        if (noprog(1)) return SBX_T2_NONE;
+        int r = run(1);
+        if (r == SH_PUSHED) { S->why = "exec of a script or function"; return SBX_UNSUPPORTED; }
+        if (r == SBX_UNSUPPORTED) return r;
+        S->ctl = CTL_EXIT; S->ctl_st = r & 255;
         return r;
     }
     if (is("nohup")) {
@@ -373,11 +386,30 @@ SBX_HD static SBX_NOINLINE int sh_env_print(SbxSh *S, int argc, SbxArg *av, SbxB
         }
         return st;
     }
-    if (argc > 1) { S->why = "env options / assignments without a command"; return SBX_UNSUPPORTED; }
+    // env NAME=VALUE...: the environment with these set (existing names keep their place, new ones follow)
+    for (int i = 1; i < argc; i++) {
+        uint32_t e = 0; while (e < av[i].n && av[i].p[e] != '=') e++;
+        if (e == 0 || e >= av[i].n || av[i].p[0] == '-') { S->why = "env options without a command"; return SBX_UNSUPPORTED; }
+    }
+    auto override = [&](const uint8_t *nm, uint32_t nn, const SbxArg **val) -> bool {
+        bool hit = false;
+        for (int i = 1; i < argc; i++) { uint32_t e = 0; while (av[i].p[e] != '=') e++; if (sbx_eq(av[i].p, e, nm, nn)) { *val = &av[i]; hit = true; } }
+        return hit;
+    };
     for (int k = 0; k < S->nvar; k++) {
         const ShVar &v = S->var[k];
         if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ARRAY)) continue;
+        const SbxArg *ov = 0;
+        if (override(v.name, v.nlen, &ov)) { sb_put(out, ov->p, ov->n); sb_c(out, '\n'); continue; }
         sb_put(out, v.name, v.nlen); sb_c(out, '='); sb_put(out, v.val, v.vlen); sb_c(out, '\n');
+    }
+    for (int i = 1; i < argc; i++) {
+        uint32_t e = 0; while (av[i].p[e] != '=') e++;
+        const ShVar *x = sh_getvar(S, av[i].p, e);
+        if (x && (x->flags & SHV_EXPORT) && !(x->flags & SHV_ARRAY)) continue;
+        bool later = false; for (int j = i + 1; j < argc; j++) { uint32_t f = 0; while (av[j].p[f] != '=') f++; if (sbx_eq(av[j].p, f, av[i].p, e)) later = true; }
+        if (later) continue;
+        sb_put(out, av[i].p, av[i].n); sb_c(out, '\n');
     }
     if (!pe) sb_s(out, "_=/usr/bin/env\n");
     else sb_s(out, "_=/usr/bin/printenv\n");
@@ -399,4 +431,85 @@ SBX_HD static SBX_NOINLINE bool sh_decl_arrays(SbxSh *S, ShFrame *F, ShSim *X) {
         if (!sh_assign_word(S, w, 0, false, F)) { if (!S->why) S->why = "array literal"; return false; }
     }
     return true;
+}
+
+// ------------------------------------------------------------------ date (GPU-only: UTC from the GPU's global timer)
+SBX_HD static SBX_NOINLINE uint64_t sbx_wall_s() {
+#ifdef __CUDA_ARCH__
+    uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t / 1000000000ull;   // ns since the Unix epoch
+#else
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return (uint64_t)ts.tv_sec;
+#endif
+}
+SBX_HD static SBX_NOINLINE void sh_date_fmt(SbxBuf *o, uint64_t t, const uint8_t *f, uint32_t n) {
+    static const char *wd[] = {"Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"};
+    static const char *mo[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    int64_t days = (int64_t)(t / 86400); uint64_t sod = t % 86400;
+    int64_t z = days + 719468, era = z / 146097; uint64_t doe = (uint64_t)(z - era * 146097);
+    uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; int64_t y = (int64_t)yoe + era * 400;
+    uint64_t doy0 = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy0 + 2) / 153, dd = doy0 - (153 * mp + 2) / 5 + 1, mm = mp < 10 ? mp + 3 : mp - 9;
+    if (mm <= 2) y++;
+    // day of the year (1-based)
+    static const int cum[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    uint64_t yday = cum[mm - 1] + dd + (leap && mm > 2 ? 1 : 0);
+    uint64_t H = sod / 3600, M = (sod / 60) % 60, Sx = sod % 60;
+    for (uint32_t k = 0; k < n; k++) {
+        if (f[k] != '%' || k + 1 >= n) { sb_c(o, (char)f[k]); continue; }
+        switch (f[++k]) {
+        case 'Y': sb_u(o, (uint64_t)y); break;
+        case 'y': sb_upad(o, (uint64_t)(y % 100), 2, '0'); break;
+        case 'm': sb_upad(o, mm, 2, '0'); break;
+        case 'd': sb_upad(o, dd, 2, '0'); break;
+        case 'e': sb_upad(o, dd, 2, ' '); break;
+        case 'H': sb_upad(o, H, 2, '0'); break;
+        case 'M': sb_upad(o, M, 2, '0'); break;
+        case 'S': sb_upad(o, Sx, 2, '0'); break;
+        case 's': sb_u(o, t); break;
+        case 'F': sb_u(o, (uint64_t)y); sb_c(o, '-'); sb_upad(o, mm, 2, '0'); sb_c(o, '-'); sb_upad(o, dd, 2, '0'); break;
+        case 'T': sb_upad(o, H, 2, '0'); sb_c(o, ':'); sb_upad(o, M, 2, '0'); sb_c(o, ':'); sb_upad(o, Sx, 2, '0'); break;
+        case 'D': sb_upad(o, mm, 2, '0'); sb_c(o, '/'); sb_upad(o, dd, 2, '0'); sb_c(o, '/'); sb_upad(o, (uint64_t)(y % 100), 2, '0'); break;
+        case 'R': sb_upad(o, H, 2, '0'); sb_c(o, ':'); sb_upad(o, M, 2, '0'); break;
+        case 'a': sb_s(o, wd[days % 7]); break;
+        case 'b': case 'h': sb_s(o, mo[mm - 1]); break;
+        case 'j': sb_upad(o, yday, 3, '0'); break;
+        case 'Z': sb_s(o, "UTC"); break;
+        case 'z': sb_s(o, "+0000"); break;
+        case 'N': sb_s(o, "000000000"); break;
+        case 'u': sb_u(o, (uint64_t)((days + 3) % 7 + 1)); break;
+        case 'n': sb_c(o, '\n'); break;
+        case 't': sb_c(o, '\t'); break;
+        case '%': sb_c(o, '%'); break;
+        default: sb_c(o, '%'); sb_c(o, (char)f[k]); break;
+        }
+    }
+}
+SBX_HD static SBX_NOINLINE int sh_date(SbxSh *S, int argc, SbxArg *av, SbxBuf *out) {
+    uint64_t t = sbx_wall_s();
+    const uint8_t *fmt = (const uint8_t *)"%a %b %e %H:%M:%S %Z %Y"; uint32_t nf = 23;
+    for (int i = 1; i < argc; i++) {
+        const SbxArg &a = av[i];
+        if (a.n && a.p[0] == '+') { fmt = a.p + 1; nf = a.n - 1; continue; }
+        if (sbx_eqs(a.p, a.n, "-u") || sbx_eqs(a.p, a.n, "--utc") || sbx_eqs(a.p, a.n, "-U")) continue;
+        if (sbx_eqs(a.p, a.n, "-I") || sbx_eqs(a.p, a.n, "--iso-8601") || sbx_eqs(a.p, a.n, "-Idate")) { fmt = (const uint8_t *)"%F"; nf = 2; continue; }
+        if (sbx_eqs(a.p, a.n, "-Iseconds") || sbx_eqs(a.p, a.n, "--iso-8601=seconds")) { fmt = (const uint8_t *)"%FT%T+00:00"; nf = 11; continue; }
+        if (sbx_eqs(a.p, a.n, "-R") || sbx_eqs(a.p, a.n, "--rfc-email")) { fmt = (const uint8_t *)"%a, %d %b %Y %T %z"; nf = 18; continue; }
+        if ((sbx_eqs(a.p, a.n, "-d") || sbx_eqs(a.p, a.n, "--date")) && i + 1 < argc) {
+            const SbxArg &v = av[++i];
+            // @EPOCH, YYYY-MM-DD, YYYY-MM-DD HH:MM[:SS] (UTC)
+            if (v.n > 1 && v.p[0] == '@') { long e; if (!sh_num(SbxArg{v.p + 1, v.n - 1}, &e) || e < 0) { S->why = "date -d form"; return SBX_UNSUPPORTED; } t = (uint64_t)e; continue; }
+            uint32_t k = 0; long Y = 0, Mo = 0, D = 0, h = 0, mi = 0, se = 0;
+            auto num = [&](uint32_t w, long *x) -> bool { if (k + w > v.n) return false; long r = 0; for (uint32_t z = 0; z < w; z++) { if (v.p[k + z] < '0' || v.p[k + z] > '9') return false; r = r * 10 + (v.p[k + z] - '0'); } *x = r; k += w; return true; };
+            bool ok = num(4, &Y) && k < v.n && v.p[k++] == '-' && num(2, &Mo) && k < v.n && v.p[k++] == '-' && num(2, &D);
+            if (ok && k < v.n) { ok = (v.p[k] == ' ' || v.p[k] == 'T') && (++k, num(2, &h)) && k < v.n && v.p[k++] == ':' && num(2, &mi); if (ok && k < v.n) ok = v.p[k++] == ':' && num(2, &se); }
+            if (!ok || k != v.n || Mo < 1 || Mo > 12 || D < 1 || D > 31 || h > 23 || mi > 59 || se > 60 || Y < 1970) { S->why = "date -d form"; return SBX_UNSUPPORTED; }
+            int64_t yy = Y - (Mo <= 2); int64_t era = yy / 400; int64_t yoe = yy - era * 400;
+            int64_t doy = (153 * (Mo + (Mo > 2 ? -3 : 9)) + 2) / 5 + D - 1; int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            t = (uint64_t)((era * 146097 + doe - 719468) * 86400 + h * 3600 + mi * 60 + se);
+            continue;
+        }
+        S->why = "date option"; return SBX_UNSUPPORTED;
+    }
+    sh_date_fmt(out, t, fmt, nf); sb_c(out, '\n');
+    return 0;
 }

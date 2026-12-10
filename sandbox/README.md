@@ -158,10 +158,13 @@ inside loops, scripts and `$(...)`, with redirections, `timeout N python3 ...`.
 - **Limits:** an instruction budget per call (`AGENTD_PY_BUDGET`, default 400 M; exceeded: exit 137 and a message).
   No threads (`RuntimeError: ... threads are not available on this GPU system`), no child processes
   (`subprocess`/`os.system`: `OSError ENOSYS ... not available on this GPU system`), no ctypes, zlib or ssl.
-- **Speed (A100):** interpreter 1.7 M guest instr/s per call; AOT JIT of the hot 21 k instructions
-  (`AGENTD_PY_CUBIN`, `rvvm jitc --pyvm`) 5.7 M/s. A typical `python3 -m unittest` of a benchmark repo is 13-30 M
-  instructions: 2-6 s with the JIT (8-18 s interpreted), against 0.04 s for native CPython. Calls of different
-  agents run in parallel, one slot each. Details: `vm/README.md`, "Linux mode and CPython".
+- **Speed (A100, one call):** interpreter 3.8 M guest instr/s (fast path for common ops, 4-uop fetch); AOT JIT of
+  the hot 28 k instructions (`AGENTD_PY_CUBIN`, `rvvm jitc --pyvm --jit-cover 0.9`, 43 min of NVRTC once per
+  binary) 6.0 M/s. The zygote pre-compiles unittest/argparse's regexes and caches unittest's argument parsers, so the
+  01_stats_median `python3 -m unittest` call is 7.9 M instructions: 1.25 s on the GPU with the JIT (native CPython:
+  0.04 s); the median of the 74 benchmark repos' test runs is 25 M (~4 s). Compute-heavy scripts are where the GPU
+  loses most (a native 0.2 s loop is ~1e9 guest instructions, the default budget). Calls of different agents run in
+  parallel, one slot each.
 - **Fidelity:** `vm/tests/py_diff.py`: 68 / 74 benchmark repos' visible test runs identical to native CPython 3.12
   (stdout, stderr, exit status); the rest are temp-file names in warnings (3), ctypes (1), subprocess (2).
   `tests/agentd_py.py` (fake engine, GPU-only, interpreter or JIT): 7 / 7 calls equal to bash + native CPython on

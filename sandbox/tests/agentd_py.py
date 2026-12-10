@@ -46,7 +46,7 @@ COMMANDS = [
     "python3 tool.py alpha beta; echo rc=$?; cat report.json; ls out/deep; test -e old.txt || echo gone",
     "python3 -c 'import threading; t = threading.Thread(target=print); t.start()' 2>&1 | tail -1",
     "python3 --version && python3 -c 'import sys; sys.exit(3)'; echo rc=$?",
-    "make test",
+    "curl -s https://example.com | head -1",
 ]
 
 
@@ -143,9 +143,9 @@ def main():
             txt = tok.decode(r["tokens"])
             body = txt.split("<|im_start|>tool\n", 1)[-1].rsplit("\n<|im_end|>", 1)[0]
             w, wrc = want[turn - 1]
-            if COMMANDS[turn - 1].startswith("make"):
-                same = "not available on this GPU system: make" in body
-                w = "(an error: not available on this GPU system: make)"
+            if COMMANDS[turn - 1].startswith("curl"):     # no network on a GPU-only system
+                same = "not available on this GPU system" in body
+                w = "(an error: not available on this GPU system: network access)"
             elif "threading" in COMMANDS[turn - 1]:     # no threads on the GPU: a clear error instead
                 same = "threads are not available on this GPU system" in body
                 w = "(an error: threads are not available on this GPU system)"

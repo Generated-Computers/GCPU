@@ -4,7 +4,7 @@
 set -e
 cd "${SBX_CSRC:-$(dirname "$0")/..}"
 NV=${NVCC:-/usr/local/cuda-12.8/bin/nvcc}
-FL="-O2 -std=c++17 -arch=sm_80 -Xcompiler -fPIC -diag-suppress 1650,20011,20014,177,550"
+FL="-O2 -std=c++17 -arch=sm_80 -Xcompiler -fPIC -diag-suppress 1650,20011,20014,177,550 ${NVFLAGS_EXTRA:-}"
 OUT=$1
 O=dev/obj_py
 mkdir -p $O

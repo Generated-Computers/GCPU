@@ -8,9 +8,16 @@
 namespace rv {
 namespace cvm {
 
-enum : uint32_t { CJ_FREE = 0, CJ_SETUP = 1, CJ_RUN = 2, CJ_BUSY = 3, CJ_DONE = 4 };
+enum : uint32_t { CJ_FREE = 0, CJ_SETUP = 1, CJ_RUN = 2, CJ_BUSY = 3, CJ_DONE = 4,
+                  CJ_ABANDONED = 5 };   // the worker gave up at its wall-clock deadline: the kernel frees the slot when it sees it
+// Watchdog: every job has a %globaltimer deadline (Job.deadline). The kernel checks it at every slice of the run
+// loop (and before starting); the worker checks it (plus a grace period) while it waits for a slot or for the job,
+// so a call ends with status 124 even if the hart never retires another instruction.
 // how a job ended
-enum : uint32_t { CE_EXITED = 1, CE_FAULT = 2, CE_BUDGET = 3, CE_STOPPED = 4, CE_BREAK = 5, CE_NOEXEC = 6, CE_TOOBIG = 7 };
+enum : uint32_t { CE_EXITED = 1, CE_FAULT = 2, CE_BUDGET = 3, CE_STOPPED = 4, CE_BREAK = 5, CE_NOEXEC = 6, CE_TOOBIG = 7,
+                  CE_TIMEOUT = 8 };
+// where a job is (debug: Job.phase), and the last watchdog event (Ctl.wd)
+enum : uint32_t { CP_IDLE = 0, CP_LOAD = 1, CP_RUN = 2, CP_SYSCALL = 3, CP_DONE = 4 };
 enum : uint32_t { CVM_MAGIC = 0x4d564343u /* 'CCVM' */, CVM_NSYS = 4, CVM_STACK = 8u << 20 };
 
 struct Sys {                       // a pre-decoded system program (from the /usr image)
@@ -32,7 +39,9 @@ struct Job {
     char cwd[256];                          // absolute guest path
     uint8_t *inbuf, *obuf[2]; uint32_t incap, seq;
     uint32_t setup_us;                      // zero + load + decode, microseconds
-    uint32_t pad2;
+    uint32_t phase;                         // CP_*: where the kernel is with this job (debug, volatile)
+    uint64_t deadline;                      // %globaltimer ns: the job ends with CE_TIMEOUT after this (0: none)
+    uint64_t live_pc, live_icount, live_ns; // refreshed by the kernel at every slice (debug: where a slow job is)
 };
 
 struct Ctl {
@@ -43,6 +52,12 @@ struct Ctl {
     const uint32_t *stopp;                  // agentd's stop flag
     Sys sys[CVM_NSYS];
     unsigned long long calls, instr, run_ns, wait_ns;
+    uint8_t *mirror; uint32_t mirror_stride, mirror_n;   // host-visible slot states (agentd's AgdCtrl.cmon), or null
+    uint64_t timeout_ns;                    // wall-clock limit per job (AGENTD_CC_TIMEOUT seconds; default 300 s)
+    struct Watchdog {                       // the last call that hit the watchdog (debug)
+        uint64_t count, t, pc, icount;
+        uint32_t slot, state, phase, where;  // where: 1 kernel deadline, 2 worker gave up on the job, 3 no free slot
+    } wd;
 };
 
 }  // namespace cvm

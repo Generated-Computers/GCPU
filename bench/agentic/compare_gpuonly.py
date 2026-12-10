@@ -40,3 +40,22 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def nongpu_table(tag):
+    """Every non-GPU call of a run (results/TAG_events.jsonl), by program / reason."""
+    import collections
+    import re
+    c = collections.Counter()
+    ex = {}
+    for line in open(os.path.join(R, tag + "_events.jsonl")):
+        e = json.loads(line)
+        if e.get("kind") != "RESULT" or e.get("place") == "GPU":
+            continue
+        p = e.get("payload", "")
+        m = re.search(r"not available on this GPU system: ([^.\n]*)", p)
+        key = "%s: %s" % (e.get("place"), m.group(1).strip()[:60] if m else p.split("\n")[0][:60])
+        c[key] += 1
+        ex.setdefault(key, (e.get("task"), e.get("turn")))
+    for k, n in c.most_common():
+        print("%5d  %-70s e.g. task %s turn %s" % ((n, k) + ex[k]))

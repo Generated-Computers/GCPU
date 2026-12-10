@@ -58,6 +58,7 @@ SBX_HD static int sh_trap_top(SbxSh *S, int st, const ShIO &io);
 SBX_HD static int sh_trap(SbxSh *S, int argc, SbxArg *av, const ShIO &io);
 SBX_HD static int sh_mapfile(SbxSh *S, int argc, SbxArg *av, ShIO *io);
 SBX_HD static int sh_hash(SbxSh *S, int argc, SbxArg *av, SbxBuf *err);
+SBX_HD static int sh_date(SbxSh *S, int argc, SbxArg *av, SbxBuf *out);
 SBX_HD static bool sh_decl_arrays(SbxSh *S, ShFrame *F, ShSim *X);
 SBX_HD static int sh_env_print(SbxSh *S, int argc, SbxArg *av, SbxBuf *out, SbxBuf *err);       // sbx_tools2b.h: timeout / env / nohup / nice / command
 
@@ -609,6 +610,88 @@ SBX_HD static SBX_NOINLINE bool sh_assign_word(SbxSh *S, const ShWord &w, ShCs *
     return sh_setvar_f(S, nm, nn, v.p, v.n, temp ? SHV_EXPORT : 0);
 }
 
+// sh_xj_step's pieces, out of line: sh_xj_step sits on every expansion chain, so its own frame stays small
+SBX_HD static bool sh_assign_word(SbxSh *S, const ShWord &w, ShCs *cs, bool temp, ShFrame *owner);
+SBX_HD static SBX_NOINLINE bool sh_is_asg(const ShWord &w);
+SBX_HD static SBX_NOINLINE bool sh_xj_word(SbxSh *S, ShXJ *J, const ShWord &w) {
+    SbxArena *A = S->C->A;
+        J->cs.i = 0;
+        if (J->mode == XJ_FIELDS && J->decl && J->k > 0 && sh_is_asg(w)) {
+            // local / declare / export NAME=value: expanded like an assignment (no splitting, no globbing)
+            // NAME=( ... ): declared here as NAME=, the literal is assigned after the command (sh_decl_arrays)
+            if ((w.f & W_ARR) && sh_has_subst(w.arr, w.narr)) { S->why = "declare with an array literal with substitutions"; return false; }
+            SbxArg *bw = (SbxArg *)sbx_tmp(A, 256 * sizeof(SbxArg)); int nbw = 0;
+            if (sh_brace(S, w.p, w.n, bw, 256, &nbw, 0) < 0) { S->why = "brace expansion"; return false; }
+            if (nbw > 1 && J->ncs) { S->why = "brace expansion with command substitution"; return false; }
+            for (int b = 0; b < nbw; b++) {
+                J->cs.i = 0;
+                if (sh_xword(S, bw[b].p, bw[b].n, EX_STR, &J->cs, J->out, J->ocap, &J->nout) < 0) return false;
+            }
+        } else if (J->mode == XJ_FIELDS) {
+            SbxArg *bw = (SbxArg *)sbx_tmp(A, 256 * sizeof(SbxArg)); int nbw = 0;
+            if (J->brace) { if (sh_brace(S, w.p, w.n, bw, 256, &nbw, 0) < 0) { S->why = "brace expansion"; return false; } }
+            else { bw[0] = SbxArg{w.p, w.n}; nbw = 1; }
+            if (nbw > 1 && J->ncs) { S->why = "brace expansion with command substitution"; return false; }
+            for (int b = 0; b < nbw; b++) {
+                J->cs.i = 0;
+                if (sh_xword(S, bw[b].p, bw[b].n, EX_FIELDS, &J->cs, J->out, J->ocap, &J->nout) < 0) return false;
+            }
+        } else if (J->mode == XJ_STR) {
+            if (sh_xword(S, w.p, w.n, EX_STR, &J->cs, J->out, J->ocap, &J->nout) < 0) return false;
+        } else if (J->mode == XJ_ASSIGN) {
+            if (!sh_assign_word(S, w, &J->cs, J->temp, J->owner)) { if (!S->why) S->why = "assignment"; return false; }
+        } else {
+            J->keep[J->k] = J->cs;
+        }
+    return true;
+}
+SBX_HD static SBX_NOINLINE bool sh_xj_psub(SbxSh *S, ShFrame *F, ShXJ *J, const ShWord &w) {
+    SbxArena *A = S->C->A;
+            J->ecap.p = (uint8_t *)sbx_alloc(A, 4096); J->ecap.n = 0; J->ecap.cap = 4096; J->ecap.trunc = 0;
+            uint8_t *cap = (uint8_t *)sbx_alloc(A, SBX_PIPE_CAP);
+            if (!cap || !J->ecap.p) { S->why = "out of memory"; return false; }
+            J->cap.p = cap; J->cap.n = 0; J->cap.cap = SBX_PIPE_CAP; J->cap.trunc = 0;
+            J->cap_off = (uint64_t)(cap - A->p);
+            ShIO cio{F->io.in, &J->cap, &J->ecap};
+            ShFrame *C = sh_push(S, F_CSUB, 0, -1, cio, 0);
+            if (!C) return false;
+            C->snap = sh_snap(S);
+            if (!C->snap) return false;
+            S->o.e = 0;
+            ShAst *T = (ShAst *)sbx_alloc(A, sizeof(ShAst));
+            if (!T || !sh_parse(S, w.p + 2, w.n - 3, S->lineno - (S->cmode ? 0 : 1), T)) { if (!S->why) S->why = "process substitution syntax"; return false; }
+            C->T = T; C->nd = T->root;
+    return true;
+}
+SBX_HD static SBX_NOINLINE bool sh_xj_csub(SbxSh *S, ShFrame *F, ShXJ *J, const ShWord &w) {
+    SbxArena *A = S->C->A;
+            int c = J->cs.n;
+            uint8_t *cap = (uint8_t *)sbx_alloc(A, SBX_PIPE_CAP);
+            if (!cap) { S->why = "out of memory"; return false; }
+            J->cap.p = cap; J->cap.n = 0; J->cap.cap = SBX_PIPE_CAP; J->cap.trunc = 0;
+            J->cap_off = (uint64_t)(cap - A->p);
+            ShIO cio{F->io.in, &J->cap, F->io.err};
+            int line = S->lineno - (S->cmode ? 0 : 1);
+            ShFrame *C = sh_push(S, F_CSUB, 0, -1, cio, 0);
+            if (!C) return false;
+            C->snap = sh_snap(S);
+            if (!C->snap) { S->why = "out of memory"; return false; }
+            S->o.e = 0;
+            const uint8_t *txt = ((w.f & W_ARR) ? w.arr : w.p) + J->cb[c]; uint32_t tn = J->ce[c] - J->cb[c];
+            if (J->cbt[c]) {        // `...`: \\ \` \$ lose the backslash
+                uint8_t *u = (uint8_t *)sbx_alloc(A, tn + 1); uint32_t o = 0;
+                if (!u) return false;
+                for (uint32_t k = 0; k < tn; k++) {
+                    if (txt[k] == '\\' && k + 1 < tn && (txt[k + 1] == '\\' || txt[k + 1] == '`' || txt[k + 1] == '$')) k++;
+                    u[o++] = txt[k];
+                }
+                txt = u; tn = o;
+            }
+            ShAst *T = (ShAst *)sbx_alloc(A, sizeof(ShAst));
+            if (!T || !sh_parse(S, txt, tn, line, T)) { if (!S->why) S->why = "command substitution syntax"; return false; }
+            C->T = T; C->nd = T->root;
+    return true;
+}
 SBX_HD static SBX_NOINLINE int sh_xj_step(SbxSh *S, ShFrame *F, ShXJ *J) {
     SbxArena *A = S->C->A;
     for (;;) {
@@ -634,7 +717,11 @@ SBX_HD static SBX_NOINLINE int sh_xj_step(SbxSh *S, ShFrame *F, ShXJ *J) {
             if (J->cap.trunc) { S->why = "command substitution larger than the GPU buffer"; return -1; }
             uint32_t L = J->cap.n;
             while (L && J->cap.p[L - 1] == '\n') L--;
-            for (uint32_t k = 0; k < L; k++) if (J->cap.p[k] == 0) { S->why = "NUL in a command substitution"; return -1; }
+            {   // bash drops NUL bytes (with a warning on the shell's stderr)
+                uint32_t o = 0; bool nul = false;
+                for (uint32_t k = 0; k < L; k++) { if (J->cap.p[k] == 0) { nul = true; continue; } J->cap.p[o++] = J->cap.p[k]; }
+                if (nul) { L = o; sh_errpfx2(S, F->io.err); sb_s(F->io.err, "warning: command substitution: ignored null byte in input\n"); }
+            }
             J->cs.r[J->cs.n++] = SbxArg{J->cap.p, L};
             S->csub_st = S->ret; S->csub_ran = true; S->status = S->ret;
             if (A->n == J->cap_off + SBX_PIPE_CAP) A->n = J->cap_off + L;     // keep only the result
@@ -643,20 +730,7 @@ SBX_HD static SBX_NOINLINE int sh_xj_step(SbxSh *S, ShFrame *F, ShXJ *J) {
         const ShWord &w = J->w[J->k];
         if (J->mode == XJ_FIELDS && w.n >= 3 && w.p[0] == '<' && w.p[1] == '(') {
             // <(command): run it with its stdout and stderr captured
-            J->ecap.p = (uint8_t *)sbx_alloc(A, 4096); J->ecap.n = 0; J->ecap.cap = 4096; J->ecap.trunc = 0;
-            uint8_t *cap = (uint8_t *)sbx_alloc(A, SBX_PIPE_CAP);
-            if (!cap || !J->ecap.p) { S->why = "out of memory"; return -1; }
-            J->cap.p = cap; J->cap.n = 0; J->cap.cap = SBX_PIPE_CAP; J->cap.trunc = 0;
-            J->cap_off = (uint64_t)(cap - A->p);
-            ShIO cio{F->io.in, &J->cap, &J->ecap};
-            ShFrame *C = sh_push(S, F_CSUB, 0, -1, cio, 0);
-            if (!C) return -1;
-            C->snap = sh_snap(S);
-            if (!C->snap) return -1;
-            S->o.e = 0;
-            ShAst *T = (ShAst *)sbx_alloc(A, sizeof(ShAst));
-            if (!T || !sh_parse(S, w.p + 2, w.n - 3, S->lineno - (S->cmode ? 0 : 1), T)) { if (!S->why) S->why = "process substitution syntax"; return -1; }
-            C->T = T; C->nd = T->root;
+            if (!sh_xj_psub(S, F, J, w)) return -1;
             J->pwait = true;
             return 1;
         }
@@ -666,62 +740,11 @@ SBX_HD static SBX_NOINLINE int sh_xj_step(SbxSh *S, ShFrame *F, ShXJ *J) {
             else if (!sh_find_subst(S, w.p, w.n, J, (w.f & W_HD) != 0)) return -1;
         }
         if (J->cs.n < J->ncs) {
-            int c = J->cs.n;
-            uint8_t *cap = (uint8_t *)sbx_alloc(A, SBX_PIPE_CAP);
-            if (!cap) { S->why = "out of memory"; return -1; }
-            J->cap.p = cap; J->cap.n = 0; J->cap.cap = SBX_PIPE_CAP; J->cap.trunc = 0;
-            J->cap_off = (uint64_t)(cap - A->p);
-            ShIO cio{F->io.in, &J->cap, F->io.err};
-            int line = S->lineno - (S->cmode ? 0 : 1);
-            ShFrame *C = sh_push(S, F_CSUB, 0, -1, cio, 0);
-            if (!C) return -1;
-            C->snap = sh_snap(S);
-            if (!C->snap) { S->why = "out of memory"; return -1; }
-            S->o.e = 0;
-            const uint8_t *txt = ((w.f & W_ARR) ? w.arr : w.p) + J->cb[c]; uint32_t tn = J->ce[c] - J->cb[c];
-            if (J->cbt[c]) {        // `...`: \\ \` \$ lose the backslash
-                uint8_t *u = (uint8_t *)sbx_alloc(A, tn + 1); uint32_t o = 0;
-                if (!u) return -1;
-                for (uint32_t k = 0; k < tn; k++) {
-                    if (txt[k] == '\\' && k + 1 < tn && (txt[k + 1] == '\\' || txt[k + 1] == '`' || txt[k + 1] == '$')) k++;
-                    u[o++] = txt[k];
-                }
-                txt = u; tn = o;
-            }
-            ShAst *T = (ShAst *)sbx_alloc(A, sizeof(ShAst));
-            if (!T || !sh_parse(S, txt, tn, line, T)) { if (!S->why) S->why = "command substitution syntax"; return -1; }
-            C->T = T; C->nd = T->root;
+            if (!sh_xj_csub(S, F, J, w)) return -1;
             J->waiting = true;
             return 1;
         }
-        J->cs.i = 0;
-        if (J->mode == XJ_FIELDS && J->decl && J->k > 0 && sh_is_asg(w)) {
-            // local / declare / export NAME=value: expanded like an assignment (no splitting, no globbing)
-            // NAME=( ... ): declared here as NAME=, the literal is assigned after the command (sh_decl_arrays)
-            if ((w.f & W_ARR) && sh_has_subst(w.arr, w.narr)) { S->why = "declare with an array literal with substitutions"; return -1; }
-            SbxArg *bw = (SbxArg *)sbx_tmp(A, 256 * sizeof(SbxArg)); int nbw = 0;
-            if (sh_brace(S, w.p, w.n, bw, 256, &nbw, 0) < 0) { S->why = "brace expansion"; return -1; }
-            if (nbw > 1 && J->ncs) { S->why = "brace expansion with command substitution"; return -1; }
-            for (int b = 0; b < nbw; b++) {
-                J->cs.i = 0;
-                if (sh_xword(S, bw[b].p, bw[b].n, EX_STR, &J->cs, J->out, J->ocap, &J->nout) < 0) return -1;
-            }
-        } else if (J->mode == XJ_FIELDS) {
-            SbxArg *bw = (SbxArg *)sbx_tmp(A, 256 * sizeof(SbxArg)); int nbw = 0;
-            if (J->brace) { if (sh_brace(S, w.p, w.n, bw, 256, &nbw, 0) < 0) { S->why = "brace expansion"; return -1; } }
-            else { bw[0] = SbxArg{w.p, w.n}; nbw = 1; }
-            if (nbw > 1 && J->ncs) { S->why = "brace expansion with command substitution"; return -1; }
-            for (int b = 0; b < nbw; b++) {
-                J->cs.i = 0;
-                if (sh_xword(S, bw[b].p, bw[b].n, EX_FIELDS, &J->cs, J->out, J->ocap, &J->nout) < 0) return -1;
-            }
-        } else if (J->mode == XJ_STR) {
-            if (sh_xword(S, w.p, w.n, EX_STR, &J->cs, J->out, J->ocap, &J->nout) < 0) return -1;
-        } else if (J->mode == XJ_ASSIGN) {
-            if (!sh_assign_word(S, w, &J->cs, J->temp, J->owner)) { if (!S->why) S->why = "assignment"; return -1; }
-        } else {
-            J->keep[J->k] = J->cs;
-        }
+        if (!sh_xj_word(S, J, w)) return -1;
         J->k++; J->started = false;
     }
 }
@@ -878,7 +901,10 @@ SBX_HD static SBX_NOINLINE int sh_exec_elf(SbxSh *S, int idx, int argc, SbxArg *
 
 // Run the command av[0..na) of the simple-command frame F. Returns a status, SH_PUSHED (a frame now runs it) or
 // SBX_UNSUPPORTED.
-SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
+#define SH_GO_LEAF (-7778)
+// sh_command's builtins and special forms; SH_GO_LEAF: a GPU program (sh_command_leaf). Kept apart from the leaf call so
+// that its stack frame (register saves) is not on the call chain of every program the shell runs (awk, jq, ...).
+SBX_HD static SBX_NOINLINE int sh_command_body(SbxSh *S, ShFrame *F, ShSim *X) {
     int argc = X->na; SbxArg *av = X->av;
     if (argc) sh_sys_rename(S, av);   // /usr/bin/make, /bin/bash -> the GPU program
     const SbxArg &c = av[0];
@@ -1032,7 +1058,7 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
     }
     if (is("bash")) return sh_bash(S, F, argc, av, io);
     // `sh script.sh args` (make recipes, test runners): the GPU shell runs POSIX sh scripts as bash would
-    if ((is("sh") || is("/bin/sh")) && argc >= 2 && av[1].n && av[1].p[0] != '-') return sh_bash(S, F, argc, av, io);
+    if ((is("sh") || is("/bin/sh")) && argc >= 2 && av[1].n && av[1].p[0] != '-' && S->gpu_only) return sh_bash(S, F, argc, av, io);   // (with a jail: dash there)
     // sh -c on a GPU-only system: its sh is the GPU bash (sbx_sysns.h lists sh)
     if ((is("sh") || is("/bin/sh")) && argc >= 3 && sbx_eqs(av[1].p, av[1].n, "-c") && S->gpu_only) return sh_bash(S, F, argc, av, io);
     if (is("cd")) {
@@ -1122,7 +1148,8 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
             "cmp", "jq", "xxd", "md5sum", "sha256sum", "find", "sort", "uniq", "cut", "tr", "sed", "mkdir", "touch", "rm", "rmdir",
             "cp", "mv", "basename", "dirname", "realpath", "readlink", "tee", "sleep", "chmod", "seq", "tree", "nl", "xargs",
             "env", "printenv", "whoami", "bash", "timeout", "python3", "python", "python3.12", "echo", "printf", "pwd", "true",
-            "false", "test", "[", "mktemp", "git", "make", "install", "cc", "gcc", "c99", "ar", "tcc"};
+            "false", "test", "[", "mktemp", "git", "make", "install", "cc", "gcc", "c99", "ar", "tcc", "stat", "file", "comm", "paste",
+            "rev", "tac", "base64", "fold", "bc", "id", "locale", "nproc", "gzip", "gunzip", "zcat", "tar", "type", "hash"};
         int st = 0;
         for (int i = cmdv ? 2 : 1; i < argc; i++) {
             const SbxArg &a = av[i];
@@ -1137,6 +1164,7 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
         return st;
     }
     if (is("trap")) return sh_trap(S, argc, av, io);                  // sbx_tools2b.h
+    if (is("date") && S->gpu_only) return sh_date(S, argc, av, io.out);   // sbx_tools2b.h (GPU-only: UTC from the GPU timer)
     if ((is("hash") || is("command")) && argc == 1) return 0;
     if (is("hash") && S->gpu_only) return sh_hash(S, argc, av, io.err);   // sbx_tools2b.h
     if ((is("env") || is("printenv")) && S->gpu_only) return sh_env_print(S, argc, av, io.out, io.err);   // sbx_tools2b.h
@@ -1161,7 +1189,8 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
         if (!(I.mode & 0111)) { sh_errpfx2(S, io.err); sb_put(io.err, c.p, c.n); sb_s(io.err, ": Permission denied\n"); return 126; }
         const uint8_t *d = sbx_vfs_data(S->C->V, idx);
         uint32_t e = 0; while (e < I.size && d[e] != '\n') e++;
-        if (sbx_eqs(d, e, "#!/bin/bash") || sbx_eqs(d, e, "#!/usr/bin/env bash") || sbx_eqs(d, e, "#!/usr/bin/bash")) {
+        if (sbx_eqs(d, e, "#!/bin/bash") || sbx_eqs(d, e, "#!/usr/bin/env bash") || sbx_eqs(d, e, "#!/usr/bin/bash") ||
+            (S->gpu_only && (sbx_eqs(d, e, "#!/bin/sh") || sbx_eqs(d, e, "#!/usr/bin/env sh")))) {   // (GPU-only: POSIX sh scripts run as bash would)
             SbxArg *a2 = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * (argc + 1));
             if (!a2) return SBX_UNSUPPORTED;
             a2[0] = SbxArg{(const uint8_t *)"bash", 4};
@@ -1173,6 +1202,14 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
         if (I.size >= 4 && d[0] == 0x7f && d[1] == 'E' && d[2] == 'L' && d[3] == 'F') return sh_exec_elf(S, idx, argc, av, &io);
         S->why = "running a program file"; return SBX_UNSUPPORTED;
     }
+    return SH_GO_LEAF;
+}
+
+// Run a GPU program (a leaf builtin of sh_run_argv) for the simple-command frame F.
+SBX_HD static SBX_NOINLINE int sh_command_leaf(SbxSh *S, ShFrame *F, ShSim *X) {
+    int argc = X->na; SbxArg *av = X->av;
+    const SbxArg &c = av[0];
+    ShIO &io = F->io;
     // GPU programs (leaf builtins)
     if (!sh_pure_builtin(c) && !sh_flush_all(S)) return SBX_UNSUPPORTED;
     if (!sh_locale_ok(S)) { S->why = "non-C locale"; return SBX_UNSUPPORTED; }
@@ -1198,19 +1235,26 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
     return st;
 }
 
-SBX_HD static SBX_NOINLINE int sh_step_simple(SbxSh *S, ShFrame *F) {
+// Run the command av[0..na) of the simple-command frame F. Returns a status, SH_PUSHED (a frame now runs it) or
+// SBX_UNSUPPORTED.
+SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
+    int r = sh_command_body(S, F, X);
+    if (r != SH_GO_LEAF) return r;
+    return sh_command_leaf(S, F, X);
+}
+
+// sh_step_simple's setup steps, out of line (sh_step_simple is on the expansion call chain: keep its frame small)
+SBX_HD static SBX_NOINLINE ShSim *sh_simple_init(SbxSh *S, ShFrame *F) {
     const ShNode &x = F->T->nd[F->nd];
-    ShSim *X = (ShSim *)F->x;
-    switch (F->state) {
-    case 0: {
+    ShSim *X;
         S->lineno = F->T->line0 + x.line + (S->cmode ? 0 : 1);
         X = (ShSim *)sbx_alloc(S->C->A, sizeof(ShSim));
-        if (!X) return -1;
+        if (!X) return 0;
         F->x = X;
         X->nasg = 0; X->prepped = S->prepped_next; S->prepped_next = false;
         while (X->nasg < x.nw && sh_is_asg(F->T->w[x.w0 + X->nasg])) X->nasg++;
         X->av = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * 4096);
-        if (!X->av) return -1;
+        if (!X->av) return 0;
         S->csub_ran = false;
         sh_xj_init(&X->J, F->T->w + x.w0 + X->nasg, x.nw - X->nasg, XJ_FIELDS, true, X->av, 4096);
         if (X->nasg < x.nw) {
@@ -1218,23 +1262,18 @@ SBX_HD static SBX_NOINLINE int sh_step_simple(SbxSh *S, ShFrame *F) {
             X->J.decl = sbx_eqs(c0.p, c0.n, "local") || sbx_eqs(c0.p, c0.n, "declare") || sbx_eqs(c0.p, c0.n, "typeset") ||
                         sbx_eqs(c0.p, c0.n, "export") || sbx_eqs(c0.p, c0.n, "readonly");
         }
-        F->state = 1;
-    }
-    // fallthrough
-    case 1: {
-        int r = sh_xj_step(S, F, &X->J);
-        if (r < 0) return -1;
-        if (r == 1) return 0;
-        X->na = X->J.nout;
-        X->rcs = 0;
-        if (x.nr && !X->prepped) {
+        return X;
+}
+SBX_HD static SBX_NOINLINE bool sh_simple_rprep(SbxSh *S, ShFrame *F, ShSim *X) {
+    const ShNode &x = F->T->nd[F->nd];
+        {
             // command substitutions in redirection targets / heredoc bodies run next, in order
             bool any = false;
             for (int r = x.r0; r < x.r0 + x.nr; r++) { const ShRedir &R = F->T->r[r]; if (R.op != 'd' && !(R.op == 'h' && R.quoted) && sh_has_subst(R.t.p, R.t.n)) any = true; }
             if (any) {
                 X->rw = (ShWord *)sbx_alloc(S->C->A, sizeof(ShWord) * x.nr);
                 X->rcs = (ShCs *)sbx_alloc(S->C->A, sizeof(ShCs) * x.nr);
-                if (!X->rw || !X->rcs) return -1;
+                if (!X->rw || !X->rcs) return false;
                 for (int r = 0; r < x.nr; r++) {
                     const ShRedir &R = F->T->r[x.r0 + r];
                     X->rw[r] = R.t; X->rw[r].f = R.op == 'h' ? W_HD : 0;
@@ -1245,6 +1284,26 @@ SBX_HD static SBX_NOINLINE int sh_step_simple(SbxSh *S, ShFrame *F) {
                 X->J.keep = X->rcs;
             }
         }
+        return true;
+}
+
+SBX_HD static SBX_NOINLINE int sh_step_simple(SbxSh *S, ShFrame *F) {
+    const ShNode &x = F->T->nd[F->nd];
+    ShSim *X = (ShSim *)F->x;
+    switch (F->state) {
+    case 0: {
+        X = sh_simple_init(S, F);
+        if (!X) return -1;
+        F->state = 1;
+    }
+    // fallthrough
+    case 1: {
+        int r = sh_xj_step(S, F, &X->J);
+        if (r < 0) return -1;
+        if (r == 1) return 0;
+        X->na = X->J.nout;
+        X->rcs = 0;
+        if (x.nr && !X->prepped && !sh_simple_rprep(S, F, X)) return -1;
         F->state = 4;
     }
     // fallthrough
@@ -1277,12 +1336,7 @@ SBX_HD static SBX_NOINLINE int sh_step_simple(SbxSh *S, ShFrame *F) {
         if (S->o.x && !sh_xt_simple(S, F, X)) return -1;          // set -x (sbx_tools2b.h)
         if (X->na == 0) { sh_pop(S, S->csub_ran ? S->csub_st : 0); return 0; }
         S->lineno = F->T->line0 + x.line + (S->cmode ? 0 : 1);
-        F->state = 3;
-        int st = sh_command(S, F, X);
-        if (st == 0 && X->J.decl && !sh_decl_arrays(S, F, X)) return -1;   // declare NAME=( ... ) (sbx_tools2b.h)
-        if (st == SBX_UNSUPPORTED) { if (!S->why) S->why = "unsupported"; return -1; }
-        if (st == SH_PUSHED) return 0;
-        sh_pop(S, st);
+        F->state = 5;               // the command runs from sh_loop (sh_simple_run): this frame is not on its call chain
         return 0;
     }
     case 3:
@@ -1290,6 +1344,18 @@ SBX_HD static SBX_NOINLINE int sh_step_simple(SbxSh *S, ShFrame *F) {
         return 0;
     }
     return -1;
+}
+
+// A simple command whose words, assignments and redirections are done (state 5): run it.
+SBX_HD static SBX_NOINLINE int sh_simple_run(SbxSh *S, ShFrame *F) {
+    ShSim *X = (ShSim *)F->x;
+    F->state = 3;
+    int st = sh_command(S, F, X);
+    if (st == 0 && X->J.decl && !sh_decl_arrays(S, F, X)) return -1;   // declare NAME=( ... ) (sbx_tools2b.h)
+    if (st == SBX_UNSUPPORTED) { if (!S->why) S->why = "unsupported"; return -1; }
+    if (st == SH_PUSHED) return 0;
+    sh_pop(S, st);
+    return 0;
 }
 
 // ------------------------------------------------------------------ compound commands
@@ -1643,7 +1709,7 @@ SBX_HD static SBX_NOINLINE int sh_loop(SbxSh *S, int base) {
         ShFrame *F = &S->fr[S->nfr - 1];
         int r;
         switch (F->kind) {
-            case F_SIMPLE: r = sh_step_simple(S, F); break;
+            case F_SIMPLE: r = F->state == 5 ? sh_simple_run(S, F) : sh_step_simple(S, F); break;
             case F_LIST: r = sh_step_list(S, F); break;
             case F_PIPE: r = sh_step_pipe(S, F); break;
             case F_FOR: case F_FORA: case F_CASE: case F_COND: r = sh_step_loop(S, F); break;
@@ -1707,7 +1773,7 @@ SBX_HD static SBX_NOINLINE int sbx_sh_run(SbxSh *S, const uint8_t *cmd, uint32_t
     if (st == SBX_UNSUPPORTED) return st;
     if (!sh_flush_all(S)) return SBX_UNSUPPORTED;
     // a mktemp name in the output or in a file written now would differ from the jail's random one
-    for (int t = 0; t < S->ntmp; t++) {
+    for (int t = 0; t < (S->gpu_only ? 0 : S->ntmp); t++) {   // GPU-only: no jail to compare with, the name is just random
         const uint8_t *nm = S->tmpnames[t]; uint32_t nn = sbx_strlen((const char *)nm);
         auto has = [&](const uint8_t *d, uint64_t n) { for (uint64_t k = 0; k + nn <= n; k++) if (sbx_eq(d + k, nn, nm, nn)) return true; return false; };
         if (has(C->out->p + S->out0, C->out->n - S->out0)) { S->why = "mktemp name in the output"; return SBX_UNSUPPORTED; }

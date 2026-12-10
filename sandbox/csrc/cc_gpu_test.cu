@@ -87,6 +87,7 @@ int main(int argc, char **argv) {
     {   // make's stack room (sbx_make.h): CC_TEST_ROOM, default from the stack limit like agentd
         uint32_t room = getenv("CC_TEST_ROOM") ? (uint32_t)atol(getenv("CC_TEST_ROOM")) : (stack > 7168 ? (uint32_t)(stack - 4800 - 576) : 0);
         CK(cudaMemcpyToSymbol(g_mk_stack_room, &room, sizeof(room)));
+        CK(cudaMemcpyToSymbol(g_sbx_sh_room, &room, sizeof(room)));
     }
     // host VFS image
     SbxVfs H; memset(&H, 0, sizeof H);
@@ -119,12 +120,13 @@ int main(int argc, char **argv) {
     CK(cudaMemset(dwhy, 0, 256 * nc));
     CK(cudaMalloc(&douts, OUT * nc));
     { cudaFuncAttributes fa; CK(cudaFuncGetAttributes(&fa, k_run)); }   // load now: lazy loading would wait behind the resident cvm kernel
-    if (ctl) CK(cvm_launch(nullptr) == 0 ? cudaSuccess : cudaErrorLaunchFailure);
+    // CC_TEST_NOKERNEL=1: jobs are posted but never picked up (tests the worker-side watchdog)
+    if (ctl && !getenv("CC_TEST_NOKERNEL")) CK(cvm_launch(nullptr) == 0 ? cudaSuccess : cudaErrorLaunchFailure);
     cudaStream_t s; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     k_run<<<1, 32, 0, s>>>(dd, dc, doff, dlen, nc, dst, doutn, douts, dns, dwhy);
     CK(cudaGetLastError());
     CK(cudaStreamSynchronize(s));
-    if (ctl) cvm_stop();
+    if (ctl) { static char dump[8192]; if (cvm_dump(dump, sizeof dump) > 0) fputs(dump, stderr); cvm_stop(); }
     std::vector<int> st(nc); std::vector<uint32_t> on(nc); std::vector<uint64_t> ns(nc); std::vector<char> why(256 * nc);
     CK(cudaMemcpy(st.data(), dst, 4 * nc, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(on.data(), doutn, 4 * nc, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(ns.data(), dns, 8 * nc, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(why.data(), dwhy, 256 * nc, cudaMemcpyDeviceToHost));

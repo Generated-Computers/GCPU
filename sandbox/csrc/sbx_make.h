@@ -2010,7 +2010,17 @@ out:
     return status;
 unsup:
     if (!S->why) S->why = M->why ? M->why : "make";
-    if (!S->why_arg.n) S->why_arg = SbxArg{(const uint8_t *)"make (this makefile feature)", 28};
+    if (!S->why_arg.n) {   // name what make (or one of its recipes) could not do
+        const char *w = S->why ? S->why : "a makefile feature";
+        const uint32_t wn = sbx_strlen(w);
+        uint8_t *t = (uint8_t *)sbx_alloc(S->C->A, wn + 16);
+        if (t) {
+            const char *pre = "make: "; uint32_t k = 0;
+            if (!(wn >= 5 && sbx_eq((const uint8_t *)w, 5, (const uint8_t *)"make:", 5))) for (; pre[k]; k++) t[k] = (uint8_t)pre[k];
+            for (uint32_t i = 0; i < wn; i++) t[k + i] = (uint8_t)w[i];
+            S->why_arg = SbxArg{t, k + wn};
+        } else S->why_arg = SbxArg{(const uint8_t *)"make (this makefile feature)", 28};
+    }
     return SBX_UNSUPPORTED;
 }
 

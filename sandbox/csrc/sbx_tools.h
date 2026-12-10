@@ -36,11 +36,15 @@ SBX_HD static inline uint8_t *sbx_tmp(SbxArena *A, uint32_t bytes) {
 // 64 B margin, clean from 320 B). So a caller with stack limit L and kernel chain K sets SbxSh.stack_room to
 // L - K - 576. 0 means SBX_SH_STACK, sized for agentd: limit 7168, agd_kernel chain 4800 -> 7168 - 4800 - 576.
 #define SBX_SH_STACK 1792
+// The default room when the host raised the stack limit (agentd: AGENTD_STACK > 7168 sets L - 4800 - 576); 0: SBX_SH_STACK.
+#ifdef __CUDACC__
+static __device__ uint32_t g_sbx_sh_room;
+#endif
 SBX_HD static SBX_NOINLINE uintptr_t sbx_sp() { volatile uint8_t c = 0; return (uintptr_t)&c + c; }
 SBX_HD static inline bool sbx_stack_low(uintptr_t sp0, uint32_t room) {
 #ifdef __CUDA_ARCH__
     uintptr_t sp = sbx_sp();
-    return sp0 > sp && sp0 - sp > (room ? room : SBX_SH_STACK);
+    return sp0 > sp && sp0 - sp > (room ? room : (g_sbx_sh_room ? g_sbx_sh_room : (uint32_t)SBX_SH_STACK));
 #else
     (void)sp0; (void)room; return false;
 #endif

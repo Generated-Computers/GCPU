@@ -199,3 +199,20 @@ echo '2+3*4' | bc; echo '7/2' | bc; printf 'x=5\nx*2\n' | bc
 tar --version | head -1; gzip --version | head -1; file --version
 bash -c 'set -x; echo on; set +x; echo off'
 bash -x -c 'f(){ echo "$@"; }; f "a b" c; v=$(f z); echo ~ "*" a=b "#x" x#y'
+printf 'a\nb\nc\n' > x; printf 'a\nB\nc\nd\n' > y; diff x y; echo $?; diff -u --label L1 --label L2 x y; diff -c --label L1 --label L2 x y
+diff notes.txt words.txt; echo $?
+sort notes.txt | diff - notes.txt
+diff -u --label a --label b notes.txt <(sort notes.txt)
+diff -i <(echo ABC) <(echo abc); echo $?; diff -w <(echo 'a  b') <(echo 'ab'); echo $?
+printf 'abc\ndef\n' > a; printf 'abc\ndxf\n' > b; cmp a b; echo $?; cat a | cmp - b; echo $?; cmp a nope; echo $?
+printf '3\n1\n2\n' | sort -c -n; echo $?; sort -c notes.txt; echo $?; printf '1\n2\n' | sort -C && echo ok
+printf 'not json' | jq empty; echo rc=$?
+printf '{"a":1}}' | jq -c .; echo rc=$?
+printf '[1,\n\n]' | jq .; echo rc=$?
+awk '{print}' nope.txt; echo $?
+awk 'BEGIN { f(); g() }'; echo $?
+[ -t 0 ]; echo $?; x=1; [ -v x ] && echo set
+x=$(printf 'a\000b'); echo $x
+tr -c 'A-Za-z' '\n' <<< 'ab, cd!'
+paste -d'\n' README.md docs/api.md
+du -sh docs; du -c README.md notes.txt

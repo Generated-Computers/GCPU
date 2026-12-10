@@ -276,16 +276,16 @@ SBX_HD static inline uint64_t tar_oct(const uint8_t *p, int n) {
 }
 
 // tar -tv's line: mode owner/group size (padded to 19 together) date name
-SBX_HD static SBX_NOINLINE void tar_vline(SbxBuf *o, const uint8_t *h, const uint8_t *nm, uint32_t nn, uint64_t size, bool isdir) {
+SBX_HD static SBX_NOINLINE void tar_vline(SbxBuf *o, const uint8_t *h, const uint8_t *nm, uint32_t nn, uint64_t size, bool isdir, bool numeric) {
     uint32_t mode = (uint32_t)tar_oct(h + 100, 8);
     sb_c(o, isdir ? 'd' : '-');
     const char *rwx = "rwxrwxrwx";
     for (int k = 0; k < 9; k++) sb_c(o, (mode >> (8 - k)) & 1 ? rwx[k] : '-');
     sb_c(o, ' ');
     uint8_t ug[96]; SbxBuf u{ug, 0, sizeof(ug), 0};
-    if (h[265]) { for (int k = 0; k < 32 && h[265 + k]; k++) sb_c(&u, (char)h[265 + k]); } else sb_u(&u, tar_oct(h + 108, 8));
+    if (h[265] && !numeric) { for (int k = 0; k < 32 && h[265 + k]; k++) sb_c(&u, (char)h[265 + k]); } else sb_u(&u, tar_oct(h + 108, 8));
     sb_c(&u, '/');
-    if (h[297]) { for (int k = 0; k < 32 && h[297 + k]; k++) sb_c(&u, (char)h[297 + k]); } else sb_u(&u, tar_oct(h + 116, 8));
+    if (h[297] && !numeric) { for (int k = 0; k < 32 && h[297 + k]; k++) sb_c(&u, (char)h[297 + k]); } else sb_u(&u, tar_oct(h + 116, 8));
     uint8_t sz[24]; SbxBuf z{sz, 0, sizeof(sz), 0}; sb_u(&z, size);
     sb_put(o, u.p, (uint32_t)u.n);
     for (int k = (int)(u.n + z.n); k < 19; k++) sb_c(o, ' ');
@@ -302,8 +302,149 @@ SBX_HD static SBX_NOINLINE void tar_vline(SbxBuf *o, const uint8_t *h, const uin
     sb_put(o, nm, nn); sb_c(o, '\n');
 }
 
+// ------------------------------------------------------------------ tar -c (GPU-only: GNU tar 1.30's gnu format)
+// Members in name order (GNU's --sort=name; without it the order is the host's readdir order, which a GPU-only
+// system defines as name order). Owner agent (1000), modes and times from the VFS (times: stat's logical clock).
+SBX_HD static SBX_NOINLINE void tar_oct_put(uint8_t *h, int w, uint64_t v) {     // w-1 octal digits, then NUL
+    for (int k = w - 2; k >= 0; k--) { h[k] = (uint8_t)('0' + (v & 7)); v >>= 3; }
+    h[w - 1] = 0;
+}
+SBX_HD static SBX_NOINLINE int tar_create(SbxSh *S, SbxIO *io, SbxArg file, SbxArg cdir, bool gz, bool verbose, const SbxArg *co, int nco,
+                                          const SbxArg *mem, int nm) {
+    if (!S->gpu_only) { S->why = "tar -c (file times and owners of the host)"; return SBX_UNSUPPORTED; }
+    if (!nm) { sb_s(io->err, "tar: Cowardly refusing to create an empty archive\nTry 'tar --help' or 'tar --usage' for more information.\n"); return 2; }
+    long uid = 1000, gid = 1000; bool numeric = false, norec = false, mtime_set = false; uint64_t mtime = 0;
+    const char *uname = "agent", *gname = "agent";
+    for (int k = 0; k < nco; k++) {
+        const SbxArg &a = co[k];
+        uint32_t e = 0; while (e < a.n && a.p[e] != '=') e++;
+        SbxArg v{a.p + e + 1, e < a.n ? a.n - e - 1 : 0};
+        if (sbx_eq(a.p, e, (const uint8_t *)"--owner", 7) || sbx_eq(a.p, e, (const uint8_t *)"--group", 7)) {
+            bool own = a.p[2] == 'o'; long x;
+            if (sh_num(v, &x) && x >= 0) { if (own) { uid = x; uname = x == 0 ? "root" : x == 1000 ? "agent" : ""; } else { gid = x; gname = x == 0 ? "root" : x == 1000 ? "agent" : ""; } }
+            else if (sbx_eqs(v.p, v.n, "root")) { if (own) { uid = 0; uname = "root"; } else { gid = 0; gname = "root"; } }
+            else if (sbx_eqs(v.p, v.n, "agent")) { if (own) { uid = 1000; uname = "agent"; } else { gid = 1000; gname = "agent"; } }
+            else { S->why = "tar --owner / --group name"; return SBX_UNSUPPORTED; }
+        } else if (sbx_eqs(a.p, a.n, "--numeric-owner")) numeric = true;
+        else if (sbx_eqs(a.p, a.n, "--no-recursion")) norec = true;
+        else if (sbx_eq(a.p, e, (const uint8_t *)"--sort", 6)) { if (!sbx_eqs(v.p, v.n, "name") && !sbx_eqs(v.p, v.n, "none")) { S->why = "tar --sort"; return SBX_UNSUPPORTED; } }
+        else if (sbx_eq(a.p, e, (const uint8_t *)"--format", 8)) { if (!sbx_eqs(v.p, v.n, "gnu")) { S->why = "tar --format other than gnu"; return SBX_UNSUPPORTED; } }
+        else if (sbx_eq(a.p, e, (const uint8_t *)"--mtime", 7)) {
+            // 'YYYY-MM-DD[ HH:MM[:SS]][ UTC]' or '@EPOCH'
+            uint32_t q = 0; long Y = 0, Mo = 0, D = 0, h = 0, mi = 0, se = 0;
+            auto num = [&](uint32_t w, long *x) -> bool { if (q + w > v.n) return false; long r = 0; for (uint32_t z = 0; z < w; z++) { if (v.p[q + z] < '0' || v.p[q + z] > '9') return false; r = r * 10 + (v.p[q + z] - '0'); } *x = r; q += w; return true; };
+            if (v.n > 1 && v.p[0] == '@') { S->why = "tar --mtime=@N (its notice)"; return SBX_UNSUPPORTED; }
+            bool ok = num(4, &Y) && q < v.n && v.p[q++] == '-' && num(2, &Mo) && q < v.n && v.p[q++] == '-' && num(2, &D);
+            if (ok && q < v.n && v.p[q] == ' ' && q + 3 <= v.n && v.p[q + 3] == ':') { q++; ok = num(2, &h) && v.p[q++] == ':' && num(2, &mi); if (ok && q < v.n && v.p[q] == ':') { q++; ok = num(2, &se); } }
+            if (ok && q < v.n) ok = sbx_eqs(v.p + q, v.n - q, " UTC") || sbx_eqs(v.p + q, v.n - q, " +0000") || sbx_eqs(v.p + q, v.n - q, "Z");
+            if (!ok || Mo < 1 || Mo > 12 || D < 1 || D > 31 || Y < 1970) { S->why = "tar --mtime form"; return SBX_UNSUPPORTED; }
+            int64_t yy = Y - (Mo <= 2), era = yy / 400, yoe = yy - era * 400;
+            int64_t doy = (153 * (Mo + (Mo > 2 ? -3 : 9)) + 2) / 5 + D - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            mtime = (uint64_t)((era * 146097 + doe - 719468) * 86400 + h * 3600 + mi * 60 + se); mtime_set = true;
+        }
+    }
+    SbxVfs *V = S->C->V;
+    uint8_t *base = sbx_tmp(S->C->A, SBX_PATH_MAX); int nb;
+    if (cdir.p) {
+        nb = sbx_path_norm(S->cwd, S->ncwd, cdir.p, cdir.n, base);
+        if (nb < 0) { S->why = "tar -C outside"; return SBX_UNSUPPORTED; }
+    } else { for (uint32_t k = 0; k < S->ncwd; k++) base[k] = S->cwd[k]; nb = (int)S->ncwd; }
+    SbxBuf ar; ar.cap = 1u << 20; ar.p = (uint8_t *)sbx_alloc(S->C->A, ar.cap); ar.n = 0; ar.trunc = 0;
+    int *ix = (int *)sbx_alloc(S->C->A, 4ull * (V->n_ino + 1));
+    uint8_t *h = (uint8_t *)sbx_alloc(S->C->A, 512);
+    if (!ar.p || !ix || !h) return SBX_UNSUPPORTED;
+    auto grow = [&](uint64_t need) -> bool {
+        if (ar.n + need <= ar.cap) return true;
+        uint64_t c = ar.cap; while (c < ar.n + need) c *= 2;
+        if (c > (48u << 20)) return false;
+        uint8_t *p = (uint8_t *)sbx_alloc(S->C->A, c); if (!p) return false;
+        for (uint64_t k = 0; k < ar.n; k++) p[k] = ar.p[k];
+        ar.p = p; ar.cap = (uint32_t)c; return true;
+    };
+    int st = 0;
+    SbxBuf *vo = (!file.p || sbx_eqs(file.p, file.n, "-")) ? io->err : io->out;
+    auto member = [&](int idx, const uint8_t *nm, uint32_t nn) -> bool {
+        const SbxInode &I = V->ino[idx];
+        bool dir = I.flags & SBX_I_DIR;
+        if (nn + (dir ? 1 : 0) > 100) { S->why = "tar: long member names"; return false; }
+        for (int k = 0; k < 512; k++) h[k] = 0;
+        for (uint32_t k = 0; k < nn; k++) h[k] = nm[k];
+        if (dir) h[nn] = '/';
+        tar_oct_put(h + 100, 8, I.mode & 07777);
+        tar_oct_put(h + 108, 8, (uint64_t)uid); tar_oct_put(h + 116, 8, (uint64_t)gid);
+        tar_oct_put(h + 124, 12, dir ? 0 : I.size);
+        tar_oct_put(h + 136, 12, mtime_set ? mtime : 1767225600ull + I.mtime / 1000000000u);
+        h[156] = dir ? '5' : '0';
+        const char *mg = "ustar  "; for (int k = 0; k < 7; k++) h[257 + k] = (uint8_t)mg[k]; h[264] = 0;
+        if (!numeric) { for (int k = 0; uname[k] && k < 31; k++) h[265 + k] = (uint8_t)uname[k]; for (int k = 0; gname[k] && k < 31; k++) h[297 + k] = (uint8_t)gname[k]; }
+        uint64_t sum = 0; for (int k = 0; k < 512; k++) sum += (k >= 148 && k < 156) ? ' ' : h[k];
+        tar_oct_put(h + 148, 7, sum); h[155] = ' ';
+        if (!grow(512 + (uint64_t)(I.size + 511) / 512 * 512)) { S->why = "tar: archive too large"; return false; }
+        sb_put(&ar, h, 512);
+        if (!dir && I.size) {
+            sb_put(&ar, V->data + I.data_off, I.size);
+            for (uint32_t k = I.size; k % 512; k++) sb_c(&ar, 0);
+        }
+        if (verbose) { sb_put(vo, nm, nn); if (dir) sb_c(vo, '/'); sb_c(vo, '\n'); }
+        return true;
+    };
+    for (int q = 0; q < nm; q++) {
+        SbxArg a = mem[q];
+        while (a.n > 1 && a.p[a.n - 1] == '/') a.n--;
+        if (a.n && a.p[0] == '/') { S->why = "tar of an absolute path"; return SBX_UNSUPPORTED; }
+        uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX); uint32_t nr = 0;
+        if ((uint32_t)nb + a.n + 2 >= SBX_PATH_MAX) return SBX_UNSUPPORTED;
+        int r = sbx_path_norm(base, (uint32_t)nb, a.p, a.n, rel);
+        if (r < 0) { S->why = "tar member outside"; return SBX_UNSUPPORTED; }
+        nr = (uint32_t)r;
+        int idx = nr == 0 ? -2 : sbx_vfs_lookup(V, rel, nr);
+        if (idx == -1) {
+            sb_s(io->err, "tar: "); sb_put(io->err, a.p, a.n); sb_s(io->err, ": Cannot stat: No such file or directory\n"); st = 2; continue;
+        }
+        if (idx == -2 || sbx_eqs(a.p, a.n, ".")) { S->why = "tar of the current directory"; return SBX_UNSUPPORTED; }
+        // the operand as written (minus a trailing slash), then everything below it in name order
+        if (!member(idx, a.p, a.n)) return SBX_UNSUPPORTED;
+        if (!(V->ino[idx].flags & SBX_I_DIR) || norec) continue;
+        int m = 0;
+        for (uint32_t k = 0; k < V->n_ino; k++) if (sbx_vfs_under(V, (int)k, rel, nr, false)) ix[m++] = (int)k;
+        sbx_sort(ix, m, [&](int x, int y) {          // component-wise name order: '/' sorts first
+            const SbxInode &X = V->ino[x], &Y = V->ino[y];
+            const uint8_t *px = V->paths + X.path_off, *py = V->paths + Y.path_off;
+            uint32_t k = 0;
+            while (k < X.path_len && k < Y.path_len && px[k] == py[k]) k++;
+            int cx = k < X.path_len ? (px[k] == '/' ? 0 : px[k] + 1) : -1, cy = k < Y.path_len ? (py[k] == '/' ? 0 : py[k] + 1) : -1;
+            return cx < cy;
+        });
+        for (int z = 0; z < m; z++) {
+            const SbxInode &I = V->ino[ix[z]];
+            uint8_t *nmb = sbx_tmp(S->C->A, SBX_PATH_MAX + 64); uint32_t nn = 0;
+            for (uint32_t w = 0; w < a.n; w++) nmb[nn++] = a.p[w];
+            for (uint32_t w = nr; w < I.path_len && nn < SBX_PATH_MAX + 60; w++) nmb[nn++] = V->paths[I.path_off + w];
+            if (!member(ix[z], nmb, nn)) return SBX_UNSUPPORTED;
+        }
+    }
+    if (!grow(10240 * 2)) return SBX_UNSUPPORTED;
+    for (int k = 0; k < 1024; k++) sb_c(&ar, 0);
+    while (ar.n % 10240) sb_c(&ar, 0);
+    const uint8_t *outp = ar.p; uint32_t outn = (uint32_t)ar.n;
+    SbxBuf zb;
+    if (gz) {
+        zb.cap = outn + outn / 8 + 4096; zb.p = (uint8_t *)sbx_alloc(S->C->A, zb.cap); zb.n = 0; zb.trunc = 0;
+        if (!zb.p || !gzc_compress(S, outp, outn, 0, 0, 0, 0, &zb)) { S->why = "tar -z: output too large"; return SBX_UNSUPPORTED; }
+        outp = zb.p; outn = (uint32_t)zb.n;
+    }
+    if (!file.p || sbx_eqs(file.p, file.n, "-")) { sb_put(io->out, outp, outn); return st ? 2 : 0; }
+    uint8_t *fr = sbx_tmp(S->C->A, SBX_PATH_MAX);
+    int fr_n = sbx_path_norm(S->cwd, S->ncwd, file.p, file.n, fr);
+    if (fr_n <= 0) { S->why = "tar -f outside"; return SBX_UNSUPPORTED; }
+    if (sbx_vfs_write(V, fr, (uint32_t)fr_n, outp, outn) < 0) { S->why = "workspace full"; return SBX_UNSUPPORTED; }
+    if (st) sb_s(io->err, "tar: Exiting with failure status due to previous errors\n");
+    return st;
+}
+
 SBX_HD static SBX_NOINLINE int bi_tar(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
     char op = 0; bool verbose = false, gz = false, toout = false, wild = false; SbxArg file{0, 0}; SbxArg cdir{0, 0};
+    SbxArg copts[8]; int nco = 0;       // creation options (tar_create)
     int mem[64], nm = 0;
     bool first = true;
     for (int i = 1; i < argc; i++) {
@@ -336,6 +477,11 @@ SBX_HD static SBX_NOINLINE int bi_tar(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
             else if (sbx_eqs(a.p, a.n, "--to-stdout")) toout = true;
             else if (sbx_eqs(a.p, a.n, "--wildcards")) wild = true;
             else if (sbx_eqs(a.p, a.n, "--no-wildcards")) wild = false;
+            else if (sbx_eqs(a.p, a.n, "--create")) op = 'c';
+            else if (a.n > 8 && (sbx_eq(a.p, 8, (const uint8_t *)"--owner=", 8) || sbx_eq(a.p, 8, (const uint8_t *)"--group=", 8) ||
+                                 sbx_eq(a.p, 8, (const uint8_t *)"--mtime=", 8) || sbx_eq(a.p, 7, (const uint8_t *)"--sort=", 7) ||
+                                 sbx_eq(a.p, 9, (const uint8_t *)"--format=", 9))) { if (nco < 8) copts[nco++] = a; }
+            else if (sbx_eqs(a.p, a.n, "--numeric-owner") || sbx_eqs(a.p, a.n, "--no-recursion")) { if (nco < 8) copts[nco++] = a; }
             else if (a.n > 7 && sbx_eq(a.p, 7, (const uint8_t *)"--file=", 7)) file = SbxArg{a.p + 7, a.n - 7};
             else if (a.n > 12 && sbx_eq(a.p, 12, (const uint8_t *)"--directory=", 12)) cdir = SbxArg{a.p + 12, a.n - 12};
             else { S->why = "tar option"; return SBX_UNSUPPORTED; }
@@ -344,7 +490,15 @@ SBX_HD static SBX_NOINLINE int bi_tar(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
         if (nm >= 64) return SBX_UNSUPPORTED;
         mem[nm++] = i;
     }
-    if (op != 't' && op != 'x') { S->why = op ? "tar: creating / updating archives" : "tar without a mode"; return SBX_UNSUPPORTED; }
+    bool numeric_list = false;
+    for (int k = 0; k < nco; k++) if (sbx_eqs(copts[k].p, copts[k].n, "--numeric-owner")) numeric_list = true;
+    if (op == 'c') {
+        SbxArg *mv = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * (nm + 1));
+        if (!mv) return SBX_UNSUPPORTED;
+        for (int k = 0; k < nm; k++) mv[k] = av[mem[k]];
+        return tar_create(S, io, file, cdir, gz, verbose, copts, nco, mv, nm);
+    }
+    if (op != 't' && op != 'x') { S->why = op ? "tar: updating archives" : "tar without a mode"; return SBX_UNSUPPORTED; }
     if (op == 'x' && verbose && toout) { S->why = "tar -xvO"; return SBX_UNSUPPORTED; }
     const uint8_t *d; uint32_t n;
     if (!file.p || sbx_eqs(file.p, file.n, "-")) { d = io->in; n = io->nin; io->took = 1; }
@@ -419,7 +573,7 @@ SBX_HD static SBX_NOINLINE int bi_tar(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
             if (unsure) { S->why = "tar --wildcards on multibyte names"; return SBX_UNSUPPORTED; }
         }
         if (want) {
-            if (op == 't' && verbose) tar_vline(lo, h, nmb, nn, isdir ? 0 : size, isdir);
+            if (op == 't' && verbose) tar_vline(lo, h, nmb, nn, isdir ? 0 : size, isdir, numeric_list);
             else if (op == 't' || verbose) { sb_put(lo, nmb, nn); sb_c(lo, '\n'); }
             if (op == 'x' && toout) { if (!isdir) sb_put(io->out, d + dp, (uint32_t)size); }
             else if (op == 'x') {

@@ -131,6 +131,27 @@ class Region:
     def stop(self):
         struct.pack_into("<I", self.mm, C32["stop"], 1)
 
+    WMON_OFF = 1064            # AgdCtrl.wmon[64]: {u32 agent, u16 kind, u16 aux, u64 t_start, u64 t_progress} (24 B)
+    CMON_OFF = 1064 + 64 * 24  # AgdCtrl.cmon[32]: {u32 state, phase, pc, pad, u64 icount} (cvm slots)
+    WKIND = {0: "idle", 1: "job", 2: "python3", 3: "cc"}
+
+    def workers(self):
+        """What each agentd worker is doing now (the mapped mirror): agent slot, kind, job or pyvm/cvm slot, and
+        how long since the job started / since its last progress (s, by the GPU's %globaltimer)."""
+        out = []
+        n = self.g32("nworkers")
+        rows = [struct.unpack_from("<IHHQQ", self.mm, self.WMON_OFF + 24 * i) for i in range(n)]
+        now = max([r[4] for r in rows] + [0])
+        for i, (agent, kind, aux, t0, tp) in enumerate(rows):
+            out.append(dict(worker=i + 1, kind=self.WKIND.get(kind, kind), agent=agent, aux=aux,
+                            busy_s=round((now - t0) / 1e9, 1) if kind and t0 else 0.0,
+                            since_progress_s=round((now - tp) / 1e9, 1) if kind and tp else 0.0))
+        return out
+
+    def cvm_slots(self, n=32):
+        return [dict(zip(("state", "phase", "pc", "pad", "icount"), struct.unpack_from("<IIIIQ", self.mm, self.CMON_OFF + 24 * i)))
+                for i in range(n)]
+
 
 def ws_image(files):
     b = [struct.pack("<I", len(files))]

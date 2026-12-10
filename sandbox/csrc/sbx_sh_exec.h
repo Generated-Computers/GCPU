@@ -31,6 +31,7 @@ SBX_HD static inline void sbx_vfs_rollback(SbxVfs *V, const SbxMark *M) {
 SBX_HD static SBX_NOINLINE int bi_grep(SbxSh *S, int argc, SbxArg *av, SbxIO *io, bool rg) {
     bool num = rg ? false : false, icase = false, inv = false, cnt = false, list = false, listn = false, only = false;
     bool word = false, xline = false, rec = rg, noname = false, withname = false, ext = rg, fixed = false, quiet = false;
+    bool perl = false;
     int after = 0, before = 0; long maxc = -1;
     const uint8_t *pat = 0; uint32_t npat = 0; int npats = 0;
     const uint8_t *inc[8]; uint32_t ninc[8]; int ni = 0;
@@ -86,7 +87,7 @@ SBX_HD static SBX_NOINLINE int bi_grep(SbxSh *S, int argc, SbxArg *av, SbxIO *io
                 case 'c': cnt = true; break; case 'l': list = true; break; case 'L': listn = true; break;
                 case 'o': only = true; break; case 'w': word = true; break; case 'x': xline = true; break;
                 case 'r': case 'R': rec = true; break; case 'h': noname = true; break; case 'H': withname = true; break;
-                case 'E': ext = true; break; case 'F': fixed = true; break; case 'G': ext = false; break; case 'P': ext = true; break;
+                case 'E': ext = true; break; case 'F': fixed = true; break; case 'G': ext = false; break; case 'P': ext = true; perl = true; break;
                 case 'q': quiet = true; break; case 's': case 'I': case 'a': break;
                 case 'N': num = false; break;
                 case 'e': {
@@ -125,7 +126,7 @@ SBX_HD static SBX_NOINLINE int bi_grep(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         for (const char *q = post; *q; q++) wp[o++] = (uint8_t)*q;
         pat = wp; wn = o;
     }
-    if (!sbx_re_compile(S->C->re, pat, (int)wn, ext, icase, fixed, !rg)) {
+    if (!sbx_re_compile(S->C->re, pat, (int)wn, ext, icase, fixed, !rg && !perl)) {   // -P: Perl escapes inside []
         // a syntax error or a pattern beyond the engine's size: the real grep in the jail answers exactly
         S->why = "regex not compiled on the GPU"; return SBX_UNSUPPORTED;
     }
@@ -758,7 +759,7 @@ SBX_HD static SBX_NOINLINE int bi_sort(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     uint32_t *sn = (uint32_t *)sbx_alloc(S->C->A, sizeof(uint32_t) * 65);
     if (!key || !files || !src || !sn) return SBX_UNSUPPORTED;
     int nk = 0; uint32_t gf = 0; int tab = -1; bool uniq = false, stable = false, zero = false;
-    int nf = 0;
+    int nf = 0; int check = 0;          // -c 1, -C / --check=quiet 2
     auto parse_count = [](const uint8_t *p, uint32_t n, uint32_t *i, uint32_t *v) -> bool {
         uint64_t x = 0; bool any = false;
         while (*i < n && p[*i] >= '0' && p[*i] <= '9') { x = x * 10 + (p[*i] - '0'); if (x > 0xFFFFFFF0ull) x = 0xFFFFFFF0ull; (*i)++; any = true; }
@@ -791,12 +792,15 @@ SBX_HD static SBX_NOINLINE int bi_sort(SbxSh *S, int argc, SbxArg *av, SbxIO *io
                 if (c == 'u') uniq = true; else if (c == 's') stable = true; else if (c == 'z') zero = true;
                 else { uint32_t q = 0, ff = 0; uint8_t cc = (uint8_t)c; set_ord(&cc, 1, &q, &ff, true); gf |= ff; }
             }
+            if (sbx_eqs(a.p, a.n, "--check") || sbx_eqs(a.p, a.n, "--check=diagnose-first")) { check = 1; ok = true; }
+            if (sbx_eqs(a.p, a.n, "--check=quiet") || sbx_eqs(a.p, a.n, "--check=silent")) { check = 2; ok = true; }
             if (!ok) { S->why = "sort long option"; return SBX_UNSUPPORTED; }
             continue;
         }
         for (uint32_t k = 1; k < a.n; k++) {
             uint8_t c = a.p[k];
             if (c == 'u') uniq = true; else if (c == 's') stable = true; else if (c == 'z') zero = true;
+            else if (c == 'c') { if (check != 2) check = 1; } else if (c == 'C') check = 2;
             else if (c == 'b' || c == 'n' || c == 'g' || c == 'r' || c == 'f' || c == 'd' || c == 'i' || c == 'V') {
                 uint32_t q = 0, ff = 0; set_ord(&c, 1, &q, &ff, true); gf |= ff; if (c == 'b') gf |= SK_EB;
             } else if (c == 't' || c == 'k' || c == 'S' || c == 'T') {
@@ -847,7 +851,7 @@ SBX_HD static SBX_NOINLINE int bi_sort(SbxSh *S, int argc, SbxArg *av, SbxIO *io
             SbxIO eio{0, 0, io->out, &eb};
             if (!sh_readfile(S, &eio, "sort", av[files[f]], &d, &n)) {
                 if (S->unsup) return SBX_UNSUPPORTED;
-                sb_s(io->err, "sort: cannot read: "); sb_put(io->err, av[files[f]].p, av[files[f]].n); sb_s(io->err, ": No such file or directory\n");
+                sb_s(io->err, check ? "sort: open failed: " : "sort: cannot read: "); sb_put(io->err, av[files[f]].p, av[files[f]].n); sb_s(io->err, ": No such file or directory\n");
                 return 2;
             }
         }
@@ -913,6 +917,22 @@ SBX_HD static SBX_NOINLINE int bi_sort(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         d = sbx_cmp(ln[a].p, ln[a].n, ln[b].p, ln[b].n);
         return grev ? -d : d;
     };
+    if (check) {                         // -c / -C: report the first line out of order (GNU: "FILE:LINE: disorder: TEXT")
+        if (nf > 1) { S->why = "sort -c of several files"; return SBX_UNSUPPORTED; }
+        for (uint32_t k = 1; k < m; k++) {
+            int d = cmp((int)k - 1, (int)k);
+            if (bad) { S->why = "sort key form"; return SBX_UNSUPPORTED; }
+            if (d > 0 || (uniq && d == 0)) {
+                if (check == 1) {
+                    sb_s(io->err, "sort: ");
+                    if (nf) sb_put(io->err, av[files[0]].p, av[files[0]].n); else sb_c(io->err, '-');
+                    sb_c(io->err, ':'); sb_u(io->err, k + 1); sb_s(io->err, ": disorder: "); sb_put(io->err, ln[k].p, ln[k].n); sb_c(io->err, '\n');
+                }
+                return 1;
+            }
+        }
+        return 0;
+    }
     // stable bottom-up merge sort
     for (uint32_t w = 1; w < m && !bad; w *= 2) {
         for (uint32_t lo = 0; lo < m; lo += 2 * w) {
@@ -1053,7 +1073,7 @@ SBX_HD static SBX_NOINLINE int bi_tr(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
     if (i < argc) n2 = sh_trset(av[i++], s2);
     if (n1 < 0 || n2 < 0 || i != argc) return SBX_UNSUPPORTED;
     if (comp) {
-        if (!del && n2 && !sq) { S->why = "tr -c with a translation"; return SBX_UNSUPPORTED; }
+        if (!del && n2 > 1 && !sq) { S->why = "tr -c with a translation"; return SBX_UNSUPPORTED; }   // (one target character: every byte outside SET1 becomes it)
         bool in[256]; for (int c = 0; c < 256; c++) in[c] = false;
         for (int k = 0; k < n1; k++) in[s1[k]] = true;
         n1 = 0; for (int c = 0; c < 256; c++) if (!in[c]) s1[n1++] = (uint8_t)c;
@@ -1279,6 +1299,8 @@ SBX_HD static SBX_NOINLINE int bi_test(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         uint8_t c = op.p[1];
         if (c == 'z') { *r = x.n == 0; return 0; }
         if (c == 'n') { *r = x.n != 0; return 0; }
+        if (c == 't') { long fd; if (!sh_num(x, &fd)) { S->why = "test -t of a non-number"; return SBX_UNSUPPORTED; } *r = false; return 0; }   // no terminal anywhere
+        if (c == 'v') { if (!x.n || !sh_isname0(x.p[0])) { S->why = "test -v form"; return SBX_UNSUPPORTED; } for (uint32_t z = 0; z < x.n; z++) if (!sh_isname(x.p[z])) { S->why = "test -v form"; return SBX_UNSUPPORTED; } *r = sh_getvar(S, x.p, x.n) != 0; return 0; }
         if (c == 'v' || c == 't' || c == 'o' || c == 'R' || c == 'N' || c == 'O' || c == 'G' || c == 'u' || c == 'g' || c == 'k') { S->why = "test operator"; return SBX_UNSUPPORTED; }
         if (!sh_file_test(S, c, x, r)) { S->unsup = true; return SBX_UNSUPPORTED; }
         return 0;
@@ -1605,6 +1627,45 @@ SBX_HD static SBX_NOINLINE int sbx_make_main(SbxSh *S, int argc, SbxArg *av, Sbx
 SBX_HD static SBX_NOINLINE int bi_install(SbxSh *S, int argc, SbxArg *av, SbxIO *io);
 SBX_HD static inline bool sbx_cc_name(const SbxArg &c);
 
+// diff / cmp: only the answers that do not depend on a diff algorithm (kept out of sh_run_argv's frame)
+SBX_HD static SBX_NOINLINE int bi_diffcmp(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+    const SbxArg &c = av[0];
+    auto is = [&](const char *s) { return sbx_eqs(c.p, c.n, s); };
+        // only the answers that do not depend on a diff algorithm: identical inputs, or -q / cmp -s
+        bool brief = false, silent = false; int ops[2], no = 0;
+        for (int i = 1; i < argc; i++) {
+            if (sbx_eqs(av[i].p, av[i].n, "-q") || sbx_eqs(av[i].p, av[i].n, "--brief")) brief = true;
+            else if (is("cmp") && (sbx_eqs(av[i].p, av[i].n, "-s") || sbx_eqs(av[i].p, av[i].n, "--quiet") || sbx_eqs(av[i].p, av[i].n, "--silent"))) silent = true;
+            else if (av[i].n > 1 && av[i].p[0] == '-' && !(sbx_eqs(av[i].p, av[i].n, "-u") && is("diff"))) { S->why = "diff option"; return SBX_UNSUPPORTED; }
+            else if (av[i].n > 1 && av[i].p[0] == '-') {}
+            else { if (no >= 2) return SBX_UNSUPPORTED; ops[no++] = i; }
+        }
+        if (no != 2) return SBX_UNSUPPORTED;
+        const uint8_t *d[2]; uint32_t n[2];
+        for (int k = 0; k < 2; k++) {
+            uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
+            const SbxArg &a = av[ops[k]];
+            if (!(a.n == 10 && sbx_eq(a.p, 8, (const uint8_t *)"/dev/fd/", 8)) && !(a.n == 1 && a.p[0] == '-')) {
+                int r = sh_path(S, a, rel);
+                if (r < 0) return SBX_UNSUPPORTED;
+                int idx = r == 0 ? -2 : sbx_vfs_lookup(S->C->V, rel, (uint32_t)r);
+                if (idx < 0) { S->why = "diff of a missing file or a directory"; return SBX_UNSUPPORTED; }
+                if (S->C->V->ino[idx].flags & SBX_I_DIR) { S->why = "diff of a directory"; return SBX_UNSUPPORTED; }
+            }
+            SbxIO eio = *io;
+            if (!sh_readfile(S, &eio, "diff", a, &d[k], &n[k])) return SBX_UNSUPPORTED;
+        }
+        if (sbx_eq(d[0], n[0], d[1], n[1])) return 0;
+        if (is("cmp") && silent) return 1;
+        if (is("diff") && brief) {
+            sb_s(io->out, "Files "); sb_put(io->out, av[ops[0]].p, av[ops[0]].n); sb_s(io->out, " and ");
+            sb_put(io->out, av[ops[1]].p, av[ops[1]].n); sb_s(io->out, " differ\n");
+            return 1;
+        }
+        S->why = "diff of different inputs";
+        return SBX_UNSUPPORTED;
+}
+
 SBX_HD static SBX_NOINLINE int sh_run_argv(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
     if (argc == 0) return 0;
     const SbxArg &c = av[0];
@@ -1649,41 +1710,7 @@ SBX_HD static SBX_NOINLINE int sh_run_argv(SbxSh *S, int argc, SbxArg *av, SbxIO
     if (is("rg")) return bi_grep(S, argc, av, io, true);
     if (is("awk") || is("mawk")) return bi_awk(S, argc, av, io);
     if (is("od")) return bi_od(S, argc, av, io);
-    if (is("diff") || is("cmp")) {
-        // only the answers that do not depend on a diff algorithm: identical inputs, or -q / cmp -s
-        bool brief = false, silent = false; int ops[2], no = 0;
-        for (int i = 1; i < argc; i++) {
-            if (sbx_eqs(av[i].p, av[i].n, "-q") || sbx_eqs(av[i].p, av[i].n, "--brief")) brief = true;
-            else if (is("cmp") && (sbx_eqs(av[i].p, av[i].n, "-s") || sbx_eqs(av[i].p, av[i].n, "--quiet") || sbx_eqs(av[i].p, av[i].n, "--silent"))) silent = true;
-            else if (av[i].n > 1 && av[i].p[0] == '-' && !(sbx_eqs(av[i].p, av[i].n, "-u") && is("diff"))) { S->why = "diff option"; return SBX_UNSUPPORTED; }
-            else if (av[i].n > 1 && av[i].p[0] == '-') {}
-            else { if (no >= 2) return SBX_UNSUPPORTED; ops[no++] = i; }
-        }
-        if (no != 2) return SBX_UNSUPPORTED;
-        const uint8_t *d[2]; uint32_t n[2];
-        for (int k = 0; k < 2; k++) {
-            uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
-            const SbxArg &a = av[ops[k]];
-            if (!(a.n == 10 && sbx_eq(a.p, 8, (const uint8_t *)"/dev/fd/", 8)) && !(a.n == 1 && a.p[0] == '-')) {
-                int r = sh_path(S, a, rel);
-                if (r < 0) return SBX_UNSUPPORTED;
-                int idx = r == 0 ? -2 : sbx_vfs_lookup(S->C->V, rel, (uint32_t)r);
-                if (idx < 0) { S->why = "diff of a missing file or a directory"; return SBX_UNSUPPORTED; }
-                if (S->C->V->ino[idx].flags & SBX_I_DIR) { S->why = "diff of a directory"; return SBX_UNSUPPORTED; }
-            }
-            SbxIO eio = *io;
-            if (!sh_readfile(S, &eio, "diff", a, &d[k], &n[k])) return SBX_UNSUPPORTED;
-        }
-        if (sbx_eq(d[0], n[0], d[1], n[1])) return 0;
-        if (is("cmp") && silent) return 1;
-        if (is("diff") && brief) {
-            sb_s(io->out, "Files "); sb_put(io->out, av[ops[0]].p, av[ops[0]].n); sb_s(io->out, " and ");
-            sb_put(io->out, av[ops[1]].p, av[ops[1]].n); sb_s(io->out, " differ\n");
-            return 1;
-        }
-        S->why = "diff of different inputs";
-        return SBX_UNSUPPORTED;
-    }
+    if (is("diff") || is("cmp")) return bi_diffcmp(S, argc, av, io);
     if (is("jq")) return bi_jq(S, argc, av, io);
     if (is("xxd")) return bi_xxd(S, argc, av, io);
     if (is("md5sum")) return bi_digest(S, argc, av, io, false);

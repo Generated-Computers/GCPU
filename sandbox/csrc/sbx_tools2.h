@@ -236,7 +236,20 @@ SBX_HD static SBX_NOINLINE int t2_file_kind(SbxSh *S, const uint8_t *d, uint32_t
         if (st("/bin/bash") || st("/usr/bin/bash") || st("/usr/bin/env bash")) kind = "Bourne-Again shell script";
         else if (st("/bin/sh") || st("/usr/bin/env sh")) kind = "POSIX shell script";
         else if (st("/usr/bin/env python3") || st("/usr/bin/python3") || st("/usr/bin/env python") || st("/usr/bin/python")) kind = "Python script";
-        else { S->why = "file: script interpreter"; return -1; }
+        else {
+            // libmagic's generic answer for an interpreter it has no rule for: "a INTERPRETER script"
+            static const char *known[] = {"perl", "node", "ruby", "php", "awk", "make", "tcl", "wish", "lua", "zsh", "csh", "ksh",
+                                          "fish", "pwsh", "Rscript", "gawk", "nawk", "python2", "dash", "tclsh", "expect", "osascript"};
+            for (unsigned k = 0; k < sizeof(known) / sizeof(known[0]); k++) {
+                uint32_t m = sbx_strlen(known[k]);
+                for (uint32_t z = 0; z + m <= ln; z++) if (sbx_eq(l + z, m, (const uint8_t *)known[k], m)) { S->why = "file: script interpreter"; return -1; }
+            }
+            if (mime || !ascii) { S->why = "file: script interpreter"; return -1; }
+            for (uint32_t z = 0, run = 0; z < n; z++) { if (d[z] == '\r') { S->why = "file: script with CR"; return -1; } run = d[z] == '\n' ? 0 : run + 1; if (run > 300) { S->why = "file: long lines"; return -1; } }
+            uint32_t le = ln; while (le && (l[le - 1] == '\r' || l[le - 1] == ' ')) le--;
+            sb_s(o, "a "); sb_put(o, l, le); sb_s(o, " script, ASCII text executable");
+            return 0;
+        }
         exec = true;
     } else {
         // anything that may match a magic rule: decline (the jail's libmagic answers)
@@ -334,7 +347,6 @@ SBX_HD static SBX_NOINLINE int bi_file(SbxSh *S, int argc, SbxArg *av, SbxIO *io
             sb_s(o, "cannot open `"); sb_put(o, a.p, a.n); sb_s(o, "' (No such file or directory)\n"); continue;
         }
         if (idx == -2 || (S->C->V->ino[idx].flags & SBX_I_DIR)) { sb_s(o, mime ? (mtype ? "inode/directory" : "inode/directory; charset=binary") : "directory"); sb_c(o, '\n'); continue; }
-        if (S->C->V->ino[idx].path_len && S->C->V->paths[S->C->V->ino[idx].path_off] == SBX_SYS_MARK) { S->why = "file of a system program"; return SBX_UNSUPPORTED; }
         if (t2_file_kind(S, sbx_vfs_data(S->C->V, idx), S->C->V->ino[idx].size, o, mime, mtype) < 0) return SBX_UNSUPPORTED;
         sb_c(o, '\n');
     }
@@ -400,7 +412,20 @@ SBX_HD static SBX_NOINLINE int bi_paste(SbxSh *S, int argc, SbxArg *av, SbxIO *i
         if (nf >= 16) return SBX_UNSUPPORTED;
         f[nf++] = a;
     }
-    for (uint32_t k = 0; k < ndl; k++) if (dl[k] == '\\') { S->why = "paste -d escapes"; return SBX_UNSUPPORTED; }
+    {   // -d LIST escapes: \n \t \\ and \0 (an empty delimiter)
+        uint8_t *u = (uint8_t *)sbx_alloc(S->C->A, ndl + 1); uint32_t m = 0; bool empty0 = false;
+        if (!u) return SBX_UNSUPPORTED;
+        for (uint32_t k = 0; k < ndl; k++) {
+            if (dl[k] != '\\') { u[m++] = dl[k]; continue; }
+            if (k + 1 >= ndl) { S->why = "paste -d ending in a backslash"; return SBX_UNSUPPORTED; }
+            uint8_t e = dl[++k];
+            if (e == 'n') u[m++] = '\n'; else if (e == 't') u[m++] = '\t'; else if (e == '\\') u[m++] = '\\';
+            else if (e == '0') empty0 = true;
+            else { S->why = "paste -d escape"; return SBX_UNSUPPORTED; }
+        }
+        if (empty0) { S->why = "paste -d \\0"; return SBX_UNSUPPORTED; }
+        dl = u; ndl = m;
+    }
     if (!ndl) { S->why = "paste -d ''"; return SBX_UNSUPPORTED; }
     if (!nf) f[nf++] = SbxArg{(const uint8_t *)"-", 1};
     const uint8_t **d = (const uint8_t **)sbx_alloc(S->C->A, sizeof(uint8_t *) * 16); uint32_t *n = (uint32_t *)sbx_alloc(S->C->A, 4 * 32), *pos = n ? n + 16 : 0;
@@ -700,7 +725,12 @@ SBX_HD static SBX_NOINLINE int t2_find_root(SbxSh *S, int argc, SbxArg *av, SbxI
         for (int q = k; q <= argc; q++) {
             if (q == argc || sbx_eqs(av[q].p, av[q].n, "-o") || sbx_eqs(av[q].p, av[q].n, "-or")) { if (!alt_ok) safe = false; alt_ok = false; continue; }
             const SbxArg &e = av[q];
-            if (sbx_eqs(e.p, e.n, "!") || sbx_eqs(e.p, e.n, "-not") || sbx_eqs(e.p, e.n, "(") || sbx_eqs(e.p, e.n, ")")) { safe = false; break; }
+            if (sbx_eqs(e.p, e.n, "(") || sbx_eqs(e.p, e.n, ")")) { safe = false; break; }
+            if (sbx_eqs(e.p, e.n, "!") || sbx_eqs(e.p, e.n, "-not")) {     // a negated test cannot exclude the root: skip it
+                if (q + 1 < argc && av[q + 1].n && av[q + 1].p[0] == '-' && q + 2 < argc && !(av[q + 2].n && av[q + 2].p[0] == '-')) q += 2;
+                else q += 1;
+                continue;
+            }
             if ((sbx_eqs(e.p, e.n, "-name") || sbx_eqs(e.p, e.n, "-iname") || sbx_eqs(e.p, e.n, "-path") || sbx_eqs(e.p, e.n, "-wholename")) && q + 1 < argc) {
                 bool slash = false; for (uint32_t z = 0; z < av[q + 1].n; z++) if (av[q + 1].p[z] == '/' || av[q + 1].p[z] == '*') slash = slash || av[q + 1].p[z] == '/';
                 bool star_only = true; for (uint32_t z = 0; z < av[q + 1].n; z++) if (av[q + 1].p[z] != '*') star_only = false;
@@ -866,6 +896,156 @@ SBX_HD static SBX_NOINLINE int bi_id(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
     return 0;
 }
 
+// ------------------------------------------------------------------ du (tmpfs accounting: 4 KiB blocks, directories 0)
+SBX_HD static void t2_du_human(SbxBuf *o, uint64_t kib) {
+    if (kib == 0) { sb_c(o, '0'); return; }
+    const char *u = "KMGT"; int ui = 0; uint64_t num = kib, den = 1;      // value = num / den in unit u[ui]
+    while (num >= 1024 * den && ui < 3) { den *= 1024; ui++; }
+    if (num < 10 * den) {                                                // one decimal, rounded up
+        uint64_t t = (num * 10 + den - 1) / den;
+        if (t >= 100) { sb_u(o, (t + 9) / 10); }
+        else { sb_u(o, t / 10); sb_c(o, '.'); sb_u(o, t % 10); }
+    } else sb_u(o, (num + den - 1) / den);
+    sb_c(o, u[ui]);
+}
+SBX_HD static SBX_NOINLINE int bi_du(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+    bool sum = false, human = false, all = false, total = false; long maxd = -1;
+    SbxArg *ops = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * 64); int no = 0;
+    if (!ops) return SBX_UNSUPPORTED;
+    for (int i = 1; i < argc; i++) {
+        const SbxArg &a = av[i];
+        if (a.n > 1 && a.p[0] == '-') {
+            if (a.n > 12 && sbx_eq(a.p, 12, (const uint8_t *)"--max-depth=", 12)) { if (!sh_num(SbxArg{a.p + 12, a.n - 12}, &maxd) || maxd < 0) return SBX_UNSUPPORTED; continue; }
+            if (sbx_eqs(a.p, a.n, "--summarize")) { sum = true; continue; }
+            if (sbx_eqs(a.p, a.n, "--human-readable")) { human = true; continue; }
+            if (sbx_eqs(a.p, a.n, "--total")) { total = true; continue; }
+            if (a.p[1] == '-') { S->why = "du option"; return SBX_UNSUPPORTED; }
+            for (uint32_t k = 1; k < a.n; k++) {
+                uint8_t c = a.p[k];
+                if (c == 's') sum = true; else if (c == 'h') human = true; else if (c == 'a') all = true; else if (c == 'c') total = true;
+                else if (c == 'k') human = false;
+                else if (c == 'd') { SbxArg v = k + 1 < a.n ? SbxArg{a.p + k + 1, a.n - k - 1} : (i + 1 < argc ? av[++i] : SbxArg{0, 0}); if (!sh_num(v, &maxd) || maxd < 0) return SBX_UNSUPPORTED; k = a.n; }
+                else { S->why = "du option"; return SBX_UNSUPPORTED; }
+            }
+            continue;
+        }
+        if (no >= 64) return SBX_UNSUPPORTED;
+        ops[no++] = a;
+    }
+    if (sum) maxd = 0;
+    if (!no) ops[no++] = SbxArg{(const uint8_t *)".", 1};
+    SbxVfs *V = S->C->V;
+    int st = 0; uint64_t grand = 0;
+    auto line = [&](uint64_t kib, const uint8_t *p, uint32_t n) {
+        if (human) t2_du_human(io->out, kib); else sb_u(io->out, kib);
+        sb_c(io->out, '\t'); sb_put(io->out, p, n); sb_c(io->out, '\n');
+    };
+    auto fkib = [&](int idx) -> uint64_t { const SbxInode &I = V->ino[idx]; return (I.flags & SBX_I_DIR) ? 0 : ((uint64_t)I.size + 4095) / 4096 * 4; };
+    for (int q = 0; q < no; q++) {
+        const SbxArg &a = ops[q];
+        uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
+        int r = sbx_path_norm(S->cwd, S->ncwd, a.p, a.n, rel);
+        if (r < 0 && !S->gpu_only) { S->why = "du outside the workspace"; return SBX_UNSUPPORTED; }
+        int idx = r < 0 ? -1 : r == 0 ? -2 : sbx_vfs_lookup(V, rel, (uint32_t)r);
+        if (idx == -1) { sb_s(io->err, "du: cannot access "); sb_quote_any(io->err, a.p, a.n, true); sb_s(io->err, ": No such file or directory\n"); st = 1; continue; }
+        if (idx >= 0 && !(V->ino[idx].flags & SBX_I_DIR)) { uint64_t k = fkib(idx); line(k, a.p, a.n); grand += k; continue; }
+        // a directory: post-order over subdirectories (and files with -a) up to maxd below it
+        uint64_t tot = 0; int listed = 0;
+        for (uint32_t k = 0; k < V->n_ino; k++) if (sbx_vfs_under(V, (int)k, rel, (uint32_t)r, false)) tot += fkib((int)k);
+        for (uint32_t k = 0; k < V->n_ino && maxd != 0; k++) {
+            if (!sbx_vfs_under(V, (int)k, rel, (uint32_t)r, false)) continue;
+            const SbxInode &I = V->ino[k];
+            if (!(I.flags & SBX_I_DIR) && !all) continue;
+            uint32_t depth = 1; for (uint32_t z = r ? r + 1 : 0; z < I.path_len; z++) if (V->paths[I.path_off + z] == '/') depth++;
+            if (maxd >= 0 && (long)depth > maxd) continue;
+            listed++;
+        }
+        if (listed > 0 && !S->gpu_only) { S->why = "du listing (directory order of the host)"; return SBX_UNSUPPORTED; }
+        if (listed > 0) {
+            // GPU-only: children in path order, each directory after its contents
+            int *ix = (int *)sbx_alloc(S->C->A, 4ull * (V->n_ino + 1)); int m = 0;
+            if (!ix) return SBX_UNSUPPORTED;
+            for (uint32_t k = 0; k < V->n_ino; k++) {
+                if (!sbx_vfs_under(V, (int)k, rel, (uint32_t)r, false)) continue;
+                const SbxInode &I = V->ino[k];
+                if (!(I.flags & SBX_I_DIR) && !all) continue;
+                uint32_t depth = 1; for (uint32_t z = r ? r + 1 : 0; z < I.path_len; z++) if (V->paths[I.path_off + z] == '/') depth++;
+                if (maxd >= 0 && (long)depth > maxd) continue;
+                ix[m++] = (int)k;
+            }
+            sbx_sort(ix, m, [&](int x, int y) {      // post-order: a deeper path under y sorts before y
+                const SbxInode &X = V->ino[x], &Y = V->ino[y];
+                const uint8_t *px = V->paths + X.path_off, *py = V->paths + Y.path_off;
+                if (X.path_len > Y.path_len && px[Y.path_len] == '/' && sbx_eq(px, Y.path_len, py, Y.path_len)) return true;
+                if (Y.path_len > X.path_len && py[X.path_len] == '/' && sbx_eq(py, X.path_len, px, X.path_len)) return false;
+                return sbx_cmp(px, X.path_len, py, Y.path_len) < 0;
+            });
+            for (int z = 0; z < m; z++) {
+                const SbxInode &I = V->ino[ix[z]];
+                uint64_t k = 0;
+                if (I.flags & SBX_I_DIR) { for (uint32_t w = 0; w < V->n_ino; w++) if (sbx_vfs_under(V, (int)w, V->paths + I.path_off, I.path_len, false)) k += fkib((int)w); }
+                else k = fkib(ix[z]);
+                uint8_t *disp = sbx_tmp(S->C->A, SBX_PATH_MAX + 64); uint32_t nd = 0;
+                for (uint32_t w = 0; w < a.n && nd < SBX_PATH_MAX; w++) disp[nd++] = a.p[w];
+                if (!(nd && disp[nd - 1] == '/')) disp[nd++] = '/';
+                for (uint32_t w = r ? r + 1 : 0; w < I.path_len && nd < SBX_PATH_MAX + 60; w++) disp[nd++] = V->paths[I.path_off + w];
+                line(k, disp, nd);
+            }
+        }
+        line(tot, a.p, a.n); grand += tot;
+    }
+    if (total) line(grand, (const uint8_t *)"total", 5);
+    return st;
+}
+
+#include "sbx_diff.h"   // diff (GNU diff 3.7 analysis and formats)
+
+// ------------------------------------------------------------------ cmp
+SBX_HD static SBX_NOINLINE int bi_cmp(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+    bool silent = false; long lim = -1; SbxArg ops[2]; int no = 0;
+    for (int i = 1; i < argc; i++) {
+        const SbxArg &a = av[i];
+        if (a.n > 1 && a.p[0] == '-') {
+            if (sbx_eqs(a.p, a.n, "-s") || sbx_eqs(a.p, a.n, "--silent") || sbx_eqs(a.p, a.n, "--quiet")) { silent = true; continue; }
+            if (sbx_eqs(a.p, a.n, "-n") && i + 1 < argc) { if (!sh_num(av[++i], &lim) || lim < 0) return SBX_UNSUPPORTED; continue; }
+            S->why = "cmp option"; return SBX_UNSUPPORTED;
+        }
+        if (no >= 2) { S->why = "cmp skip operands"; return SBX_UNSUPPORTED; }
+        ops[no++] = a;
+    }
+    if (no < 2) { S->why = "cmp with one operand"; return SBX_UNSUPPORTED; }
+    const uint8_t *d[2]; uint32_t n[2];
+    for (int f = 0; f < 2; f++) {
+        if (sbx_eqs(ops[f].p, ops[f].n, "-")) { d[f] = io->in; n[f] = io->nin; io->took = 1; continue; }
+        uint8_t eb0[8]; SbxBuf eb{eb0, 0, 0, 0}; SbxIO eio = *io; eio.err = &eb;
+        if (!sh_readfile(S, &eio, "cmp", ops[f], &d[f], &n[f])) {
+            if (S->unsup) return SBX_UNSUPPORTED;
+            if (!silent) { sb_s(io->err, "cmp: "); sb_put(io->err, ops[f].p, ops[f].n); sb_s(io->err, ": No such file or directory\n"); }
+            return 2;
+        }
+    }
+    uint64_t m = n[0] < n[1] ? n[0] : n[1];
+    if (lim >= 0 && (uint64_t)lim < m) m = (uint64_t)lim;
+    uint64_t lines = 1;
+    for (uint64_t k = 0; k < m; k++) {
+        if (d[0][k] != d[1][k]) {
+            if (!silent) { sb_put(io->out, ops[0].p, ops[0].n); sb_c(io->out, ' '); sb_put(io->out, ops[1].p, ops[1].n); sb_s(io->out, " differ: byte "); sb_u(io->out, k + 1); sb_s(io->out, ", line "); sb_u(io->out, lines); sb_c(io->out, '\n'); }
+            return 1;
+        }
+        if (d[0][k] == '\n') lines++;
+    }
+    if ((lim >= 0 && (uint64_t)lim <= m) || n[0] == n[1]) return 0;
+    int s0 = n[0] < n[1] ? 0 : 1;            // the shorter one ended
+    if (!silent) {
+        sb_s(io->err, "cmp: EOF on "); sb_put(io->err, ops[s0].p, ops[s0].n);
+        if (n[s0] == 0) sb_s(io->err, " which is empty\n");
+        else { uint64_t nl = 0; for (uint64_t k = 0; k < n[s0]; k++) if (d[s0][k] == '\n') nl++; sb_s(io->err, " after byte "); sb_u(io->err, n[s0]);
+               if (d[s0][n[s0] - 1] == '\n') { sb_s(io->err, ", line "); sb_u(io->err, nl); } else { sb_s(io->err, ", in line "); sb_u(io->err, nl + 1); }
+               sb_c(io->err, '\n'); }
+    }
+    return 1;
+}
+
 // Programs of this header; SBX_T2_NONE: not one of them (sh_run_argv goes on).
 SBX_HD static SBX_NOINLINE int sbx_tools2_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
     const SbxArg &c = av[0];
@@ -877,6 +1057,23 @@ SBX_HD static SBX_NOINLINE int sbx_tools2_run(SbxSh *S, int argc, SbxArg *av, Sb
     if (is("sed")) return sbx_sed_main(S, argc, av, io);
     if (is("stat")) return bi_stat(S, argc, av, io);
     if (is("bc")) return bi_bc(S, argc, av, io);
+    if (is("du")) return bi_du(S, argc, av, io);
+    if (is("diff")) return bi_diff(S, argc, av, io);
+    if (is("cmp")) return bi_cmp(S, argc, av, io);
+    if (is("locale") && argc == 1) {                 // the jail's (and agentd's) locale: LANG=C.UTF-8, nothing else set
+        const ShVar *lg = sh_getvar(S, (const uint8_t *)"LANG", 4);
+        if (!lg || !sbx_eqs(lg->val, lg->vlen, "C.UTF-8") || sh_getvar(S, (const uint8_t *)"LC_ALL", 6) || sh_getvar(S, (const uint8_t *)"LANGUAGE", 8) ||
+            sh_getvar(S, (const uint8_t *)"LC_CTYPE", 8) || sh_getvar(S, (const uint8_t *)"LC_COLLATE", 10) || sh_getvar(S, (const uint8_t *)"LC_NUMERIC", 10)) { S->why = "locale with LC_* set"; return SBX_UNSUPPORTED; }
+        sb_s(io->out, "LANG=C.UTF-8\nLANGUAGE=\n");
+        static const char *cat[] = {"CTYPE", "NUMERIC", "TIME", "COLLATE", "MONETARY", "MESSAGES", "PAPER", "NAME", "ADDRESS", "TELEPHONE", "MEASUREMENT", "IDENTIFICATION"};
+        for (unsigned k = 0; k < sizeof(cat) / sizeof(cat[0]); k++) { sb_s(io->out, "LC_"); sb_s(io->out, cat[k]); sb_s(io->out, "=\"C.UTF-8\"\n"); }
+        sb_s(io->out, "LC_ALL=\n");
+        return 0;
+    }
+    if (is("nproc") && S->gpu_only) {                // one GPU thread runs this agent's tools
+        for (int i = 1; i < argc; i++) if (!sbx_eqs(av[i].p, av[i].n, "--all")) { S->why = "nproc option"; return SBX_UNSUPPORTED; }
+        sb_s(io->out, "1\n"); return 0;
+    }
     if (is("id")) return bi_id(S, argc, av, io);
     if (is("file")) return bi_file(S, argc, av, io);
     if (is("comm")) return bi_comm(S, argc, av, io);

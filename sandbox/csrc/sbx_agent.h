@@ -415,6 +415,9 @@ SBX_HD static SBX_NOINLINE SbxCallResult sbx_run_call(SbxCtx *C, SbxSh *sh, cons
         SbxMark M;
         if (sbx_vfs_mark(C->V, C->A, &M)) {
             sh->C = C; sh->ncwd = 0; sh->gpu_only = P.gpu_only != 0;
+#if defined(SBX_AGENT_STACK_ROOM) && defined(__CUDA_ARCH__)
+            sh->stack_room = SBX_AGENT_STACK_ROOM;   // agentd: from its stack limit and kernel chain (0: SBX_SH_STACK)
+#endif
             int st = sbx_sh_run(sh, p->val, p->nv);
             if (st != SBX_UNSUPPORTED && !C->A->oom) { r.exit = st; return r; }
             sbx_vfs_rollback(C->V, &M);
@@ -549,6 +552,9 @@ SBX_HD static SBX_NOINLINE int sbx_agent_step(SbxAgent *g) {
         g->A.n = 0; g->A.oom = 0; g->out.n = 0; g->out.trunc = 0;
         sbx_agent_shell_env(g);
         g->n_calls++;
+#if defined(SBX_CALL_BEGIN) && defined(__CUDA_ARCH__)
+        SBX_CALL_BEGIN();   // agentd: this tool call's wall-clock deadline (SBX_CALL_EXPIRED() in long-running parts)
+#endif
         SbxCallResult r;
         if (g->P.max_calls && g->n_calls > g->P.max_calls) {
             r = SbxCallResult{PL_INVALID, V_DENY, false, 1};

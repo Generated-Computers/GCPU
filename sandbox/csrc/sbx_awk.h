@@ -992,6 +992,7 @@ struct AwVm {
     const char *why;
     uint8_t *scratch;
     uint64_t steps;
+    SbxArg fatal_open;              // a main input that does not exist: mawk's fatal "cannot open" (bi_awk reports it)
 };
 
 #define AW_FAIL(V, w) do { if (!(V)->why) (V)->why = (w); } while (0)
@@ -1646,9 +1647,14 @@ SBX_HD static SBX_NOINLINE bool aw_open_next(AwVm *V) {
             else { d = V->io->in; n = V->io->nin; V->used_stdin = true; V->io->took = 1; }
         } else {
             SbxIO eio = *V->io;
+            uint8_t eb0[8]; SbxBuf eb{eb0, 0, 0, 0};             // sh_readfile's own message is not mawk's
+            eio.err = &eb;
             if (!sh_readfile(V->S, &eio, "awk", a, &d, &n)) {
                 if (V->S->unsup) { AW_FAIL(V, "awk: file outside the workspace"); return false; }
-                AW_FAIL(V, "awk: missing input file (message differs)"); return false;
+                uint8_t *rel = sbx_tmp(V->A, SBX_PATH_MAX);
+                int r = sbx_path_norm(V->S->cwd, V->S->ncwd, a.p, a.n, rel);
+                if (r > 0 && sbx_vfs_lookup(V->S->C->V, rel, (uint32_t)r) == -1) { V->fatal_open = a; AW_FAIL(V, "awk: cannot open (fatal)"); return false; }
+                AW_FAIL(V, "awk: unreadable input file"); return false;
             }
         }
         V->in = d; V->nin = n; V->ipos = 0; V->in_open = true;
@@ -2347,7 +2353,18 @@ SBX_HD static SBX_NOINLINE int bi_awk(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
     AwVm *V = (AwVm *)sbx_alloc(A, sizeof(AwVm));
     if (!P || !V) { S->why = "out of memory"; return SBX_UNSUPPORTED; }
     const char *why = 0;
-    if (!aw_compile(S, prog, nprog, P, &why)) { S->why = why ? why : "awk program"; return SBX_UNSUPPORTED; }
+    if (!aw_compile(S, prog, nprog, P, &why)) {
+        if (why && sbx_eqs((const uint8_t *)why, sbx_strlen(why), "call of an undefined function")) {
+            // mawk: every function never defined, last referenced first, at the line after the program's end; status 2
+            uint32_t line = 2; for (uint32_t k = 0; k < nprog; k++) if (prog[k] == '\n') line++;
+            const char *pfx = sbx_eqs(av[0].p, av[0].n, "mawk") ? "mawk: line " : "awk: line ";
+            for (int k = P->nfn - 1; k >= 0; k--) if (!P->fn[k].defined) {
+                sb_s(io->err, pfx); sb_u(io->err, line); sb_s(io->err, ": function "); sb_put(io->err, P->fn[k].name, P->fn[k].nlen); sb_s(io->err, " never defined\n");
+            }
+            return 2;
+        }
+        S->why = why ? why : "awk program"; return SBX_UNSUPPORTED;
+    }
     memset(V, 0, sizeof(AwVm));
     V->S = S; V->A = A; V->P = P; V->io = io;
     V->g = (AwCell *)sbx_alloc(A, sizeof(AwCell) * (P->nvar + 1));
@@ -2382,6 +2399,16 @@ SBX_HD static SBX_NOINLINE int bi_awk(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
         for (;;) {
             const uint8_t *rec; uint32_t rn;
             int g = aw_read_main(V, &rec, &rn);
+            if (g < 0 && V->fatal_open.p) {      // mawk: "cannot open" ends the run (status 2, no END); stdout follows
+                sb_s(io->err, sbx_eqs(av[0].p, av[0].n, "mawk") ? "mawk: cannot open " : "awk: cannot open ");
+                sb_put(io->err, V->fatal_open.p, V->fatal_open.n); sb_s(io->err, " (No such file or directory)\n");
+                V->why = 0;
+                if (!aw_flush_all(V) || !aw_stdout_check(V)) { S->why = V->why ? V->why : "awk output"; return SBX_UNSUPPORTED; }
+                if (io->out == io->err && V->out.n > 4096) { S->why = "awk: error and output order"; return SBX_UNSUPPORTED; }
+                sb_put(io->out, V->out.p, V->out.n);
+                if (V->used_stdin) io->took = 1;
+                return 2;
+            }
             if (g < 0) { S->why = V->why ? V->why : "awk input"; return SBX_UNSUPPORTED; }
             if (g == 0) break;
             aw_setrec(V, rec, rn);

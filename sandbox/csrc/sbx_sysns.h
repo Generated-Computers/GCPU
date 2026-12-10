@@ -16,7 +16,8 @@ SBX_HD static inline const char *sbx_sys_prog_name(unsigned k) {
     "false", "fgrep", "find", "gcc", "git", "grep", "head", "install", "jq", "ls", "make", "mawk", "md5sum", "mkdir",
     "mktemp", "mv", "nl", "od", "printenv", "printf", "pwd", "python", "python3", "python3.12", "readlink", "realpath",
     "rm", "rmdir", "sed", "seq", "sh", "sha256sum", "sleep", "sort", "tail", "tcc", "tee", "test", "timeout", "touch",
-    "tr", "tree", "true", "uniq", "wc", "whoami", "xargs", "xxd", "ar", "ranlib", "cpp", "["};
+    "tr", "tree", "true", "uniq", "wc", "whoami", "xargs", "xxd", "ar", "ranlib", "cpp", "[", "stat", "file", "comm", "paste",
+    "rev", "tac", "base64", "fold", "bc", "id", "locale", "nproc", "gzip", "gunzip", "zcat", "tar", "type", "hash"};
     return k < sizeof(sbx_sys_progs) / sizeof(sbx_sys_progs[0]) ? sbx_sys_progs[k] : 0;
 }
 
