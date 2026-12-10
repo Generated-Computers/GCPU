@@ -1,0 +1,1 @@
+{"category": "sql-data", "difficulty": "medium", "needs_exec": true, "summary": "rewrite a CSV->sqlite product importer as an idempotent upsert: any column order, BOM, exact decimal cents, validation with line numbers, versioning, one transaction", "near_misses_checked": 6}

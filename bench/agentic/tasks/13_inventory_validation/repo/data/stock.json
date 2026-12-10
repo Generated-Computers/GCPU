@@ -1,0 +1,6 @@
+[
+  {"sku": "BOL-0042", "name": "M6x20 bolt", "qty": 120, "unit_price": 0.12},
+  {"sku": "WSH-0010", "name": "M6 washer", "qty": 8, "unit_price": 0.02},
+  {"sku": "BRK-0300", "name": "Shelf bracket", "qty": 15, "unit_price": 3.5},
+  {"sku": "SCR-1001", "name": "Wood screw 4x40", "qty": 4, "unit_price": 0.05}
+]

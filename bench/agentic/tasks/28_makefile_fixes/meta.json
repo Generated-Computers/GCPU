@@ -1,0 +1,1 @@
+{"category": "config-docs", "difficulty": "medium", "needs_exec": true, "summary": "fix a C project's Makefile: .PHONY test vs test/ dir, header deps, clean, PREFIX/DESTDIR install with modes"}

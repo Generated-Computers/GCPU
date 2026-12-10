@@ -1,0 +1,1 @@
+{"category": "long-horizon", "difficulty": "medium", "needs_exec": false, "summary": "add a priority field end to end to a 23-file issue tracker (model+old records, create/edit/list filter+sort+column, show, validation message, README, tests)", "near_misses_checked": 8}

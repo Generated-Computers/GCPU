@@ -1,0 +1,1 @@
+{"category": "refactor", "difficulty": "medium", "needs_exec": false, "summary": "rename calc_total -> compute_total across package, tests and docs, keeping a deprecated alias that warns"}

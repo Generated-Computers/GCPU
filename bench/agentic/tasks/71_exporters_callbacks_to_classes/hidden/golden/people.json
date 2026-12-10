@@ -1,0 +1,6 @@
+[
+  {"name": "Ada Lovelace", "city": "London", "role": "engineer", "score": "98"},
+  {"name": "Grace \"Amazing\" Hopper", "city": "New York", "role": "admiral|engineer", "score": "95"},
+  {"name": "Zoë Müller", "city": "Zürich", "role": "", "score": "87"},
+  {"name": "Ken", "city": "Berkeley, CA", "role": "dev", "score": ""}
+]

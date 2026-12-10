@@ -1,0 +1,9 @@
+{
+  "service": "billing",
+  "debug": false,
+  "db": {"host": "db1.internal", "port": 5432, "user": "billing", "password": null},
+  "features": ["invoices", "refunds"],
+  "replicas": [{"host": "r1", "weight": 0.5}, {"host": "r2", "weight": 0.5}],
+  "limits": {},
+  "version": "2024"
+}

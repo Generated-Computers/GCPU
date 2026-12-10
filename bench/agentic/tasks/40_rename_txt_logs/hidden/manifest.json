@@ -1,0 +1,20 @@
+{
+ "present": {
+  "logs/app.log": "6bf109fd56dd15dacbedee75f2d8fd8a635dfbb5bcd9c82078b2e565d2925bf3",
+  "logs/2024/jan/app.log": "1e377664d51d68dbbf0c20739ace25bf831d4cdc6f1b7b7300aac314acc516f2",
+  "logs/2024/feb/db.log": "5a1e55e753eeeca1de6e2461f1add664b5e5e35ccd20007c5a777d131c620457",
+  "logs/2024/feb/notes.txt.bak": "b9cc6e44300a63252dbf7501c143ff2dce7707377ee04bcadb682735622dad2c",
+  "logs/worker/run 1.log": "666dfec206be75edefc7d36e081aad102b2eb913fc9274681b0dad83369931a1",
+  "logs/worker/run 2.log": "e0c9700194afac5f52421ba26f851d39a5b5deee8b3a57fedb2b12a002b847ea",
+  "logs/worker/summary.log": "736ad61548ea7afaddc5722426cc8e678f5ff9815a338059821f64ac4811ad94",
+  "docs/guide.txt": "b85022b776ea0bff24cfa7a2309f8d8dfb1755233c9ffb5cedb9e0d44dc763a2",
+  "README.md": "2f9b014e31f91ba01c7a15e55f906d51a6ce993e9413cce3673cd13f9c89e4b5"
+ },
+ "absent": [
+  "logs/2024/feb/db.txt",
+  "logs/2024/jan/app.txt",
+  "logs/app.txt",
+  "logs/worker/run 1.txt",
+  "logs/worker/run 2.txt"
+ ]
+}

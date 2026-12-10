@@ -1,0 +1,33 @@
+version: "3.8"
+
+services:
+  app:
+    image: registry.example.com/pagerelay:1.8.0
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    environment:
+      - RELAY_CONFIG=/etc/pagerelay/app.ini
+      - RELAY_LOG_CONFIG=/etc/pagerelay/logging.json
+      - CACHE_URL=redis://cache:6379/0
+    volumes:
+      - ./config:/etc/pagerelay:ro
+    depends_on:
+      - db
+      - cache
+
+  db:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=relay
+      - POSTGRES_DB=relay
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+
+  cache:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+volumes:
+  dbdata:

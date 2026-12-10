@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "easy", "needs_exec": false, "summary": "page-range normalize must sort, merge adjacent/contained ranges (max end); select() off-by-one at the range end (2 files, symptom report)", "near_misses_checked": 4}

@@ -1,0 +1,6 @@
+{
+  "db": {"host": "localhost", "port": 5432, "pool": {"size": 5, "timeout": 30}},
+  "dbx": {"host": "replica.local"},
+  "log": {"level": "info", "file": "/var/log/app.log"},
+  "features": ["search", "export"]
+}

@@ -1,0 +1,6 @@
+Please add time-based expiry and explicit invalidation to `cachekit`:
+
+- `LRUCache(capacity=128, ttl=None, clock=time.monotonic)`. With `ttl` (seconds; must be > 0, else `ValueError("ttl must be > 0")`) an entry expires as soon as `clock() - t >= ttl`, where `t` is the `clock()` value of its last `put` (a `get` does not extend its life). `ttl=None` means entries never expire.
+- Expired entries behave exactly as if absent: `get` returns the default and counts a miss, `in` is False, and they are not included in `len()`, `keys()` or `stats()["size"]`. Every public method (`get`, `put`, `in`, `len`, `keys`, `stats`, `invalidate`) first removes all expired entries, and each removed entry increments a new `stats()["expirations"]` counter (always present, 0 without ttl). So an expired entry never counts as an eviction: `put` into a full cache only evicts the least recently used entry if the cache is still full after the expired entries were removed.
+- `LRUCache.invalidate(key)` removes a live entry and returns True, or returns False if the key is absent (or expired); it does not change hits, misses or evictions.
+- `lru_cached(capacity=128, ttl=None, clock=time.monotonic)` passes `ttl` and `clock` to its cache, and the wrapper gets `cache_invalidate(*args, **kwargs)`, which invalidates the entry for exactly those call arguments and returns the same bool.

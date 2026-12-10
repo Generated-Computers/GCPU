@@ -1,0 +1,1 @@
+{"category": "workspace-ops", "difficulty": "easy", "needs_exec": false, "summary": "delete byte-identical duplicates under scans/ keeping the earliest-dated name (date only in the file name, then shortest path, then byte order) and write a sorted kept/removed CSV", "near_misses_checked": 6}

@@ -1,0 +1,9 @@
+{"id": 1, "title": "Crash on startup", "status": "open", "assignee": "ann", "labels": ["bug"]}
+{"id": 2, "title": "Slow search", "status": "open", "priority": "high", "assignee": "bob", "labels": ["perf"]}
+{"id": 3, "title": "Typo in footer", "status": "closed", "priority": "low", "assignee": null, "labels": ["ui"]}
+{"id": 4, "title": "Data loss on save", "status": "open", "priority": "urgent", "assignee": "ann", "labels": ["bug", "data"]}
+{"id": 5, "title": "Export to CSV"}
+{"id": 6, "title": "Login button misaligned", "status": "open", "priority": "low", "assignee": "cid", "labels": ["ui"]}
+{"id": 7, "title": "Security audit", "status": "closed", "priority": "urgent", "labels": []}
+{"id": 8, "title": "Flaky test", "status": "open", "priority": "high", "assignee": "bob", "labels": ["ci"]}
+{"id": 9, "title": "Update docs", "status": "open", "assignee": "dee", "labels": ["docs"]}

@@ -1,0 +1,3 @@
+How to write a .bat file:
+@echo off
+rem comment

@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "medium", "needs_exec": false, "summary": "register three new line-based plugins (slugify, truncate:N[:SUFFIX], uniq) in a decorator-based transform registry"}

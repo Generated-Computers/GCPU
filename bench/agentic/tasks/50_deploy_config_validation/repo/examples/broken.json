@@ -1,0 +1,16 @@
+{
+  "name": "api",
+  "region": "eu-central",
+  "image": {"repo": "registry.local/api"},
+  "replicas": 0,
+  "strategy": "canary",
+  "servers": [
+    {"host": "api1.internal", "port": 8080},
+    {"host": "api2.internal", "port": "8080", "weight": 1.5},
+    {"port": 70000, "zone": "b"}
+  ],
+  "env": {"LOG_LEVEL": "debug", "WORKERS": 4},
+  "healthcheck": {"path": "/ping", "interval": 0, "timeout": 90},
+  "debug": "yes",
+  "owner": "team-api"
+}

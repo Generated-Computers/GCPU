@@ -1,0 +1,18 @@
+2024-06-01T08:02:09Z INFO smtp heartbeat
+2024-06-01T08:03:48Z INFO smtp request ok
+2024-06-01T08:06:46Z INFO api cache hit
+2024-06-01T08:08:57Z ERROR smtp invalid token
+2024-06-01T08:13:48Z INFO api job started
+2024-06-01T08:18:22Z ERROR smtp connection reset
+2024-06-01T08:18:31Z INFO api request ok
+2024-06-01T08:24:51Z INFO smtp job started
+2024-06-01T08:26:06Z ERROR smtp connection reset
+2024-06-01T08:30:04Z ERROR smtp invalid token
+2024-06-01T08:33:03Z INFO api cache hit
+2024-06-01T08:34:52Z ERROR api invalid token
+2024-06-01T08:39:08Z INFO smtp user login
+2024-06-01T08:43:30Z INFO api heartbeat
+2024-06-01T08:49:18Z INFO api job finished
+2024-06-01T08:53:31Z INFO api user login
+2024-06-01T08:56:50Z INFO api heartbeat
+2024-06-01T08:58:55Z WARN api retrying request

@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "easy", "needs_exec": false, "summary": "add a CSV `import` subcommand to a JSON address book: flexible header, line-numbered errors with all-or-nothing import, duplicate skipping, summary line", "near_misses_checked": 5}

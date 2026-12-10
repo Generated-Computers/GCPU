@@ -1,0 +1,10 @@
+category,count,total
+gym,9,445.80
+travel,11,444.80
+coffee,6,414.91
+misc,9,394.61
+pets,7,357.67
+books,3,199.30
+art,2,42.10
+zoo,1,42.10
+TOTAL,48,2341.29

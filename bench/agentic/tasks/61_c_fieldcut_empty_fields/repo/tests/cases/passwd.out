@@ -1,0 +1,2 @@
+root:/bin/bash
+daemon:/usr/sbin/nologin

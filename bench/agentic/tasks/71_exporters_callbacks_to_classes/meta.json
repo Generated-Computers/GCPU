@@ -1,0 +1,1 @@
+{"category": "refactor", "difficulty": "hard", "needs_exec": false, "summary": "convert a callback-dict exporter registry (and an HTML plugin) to an abstract Exporter class hierarchy with __init_subclass__ auto-registration, byte-identical output", "near_misses_checked": 5}

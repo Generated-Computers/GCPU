@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "easy", "needs_exec": false, "summary": "convert a quoted CSV to JSON Lines with typed fields (number, int, array split on ;, bool)"}

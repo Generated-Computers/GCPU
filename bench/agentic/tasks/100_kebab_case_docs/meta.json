@@ -1,0 +1,1 @@
+{"category": "workspace-ops", "difficulty": "hard", "needs_exec": false, "summary": "rename a docs tree to kebab-case and update every relative link/image/reference definition and mkdocs nav (%20, <...>, ./, ../, anchors, titles; code fences and files outside docs/ untouched), plus a byte-sorted renames.csv", "near_misses_checked": 9}

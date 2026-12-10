@@ -1,0 +1,5 @@
+# a small chain
+app: api
+api: utils
+utils: core
+core

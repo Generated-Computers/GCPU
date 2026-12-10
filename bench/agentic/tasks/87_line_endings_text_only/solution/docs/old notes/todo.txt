@@ -1,0 +1,2 @@
+- port deploy.CMD to PowerShell
+- drop Python 3.6

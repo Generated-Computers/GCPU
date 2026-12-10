@@ -1,0 +1,10 @@
+Our notes app keeps one global SQLite connection (`notes.db._conn` / `get_conn()`), opened from `notes.config.DB_PATH`, which is computed from `$NOTES_DB` at import time. That makes it impossible to use two databases in one process, and the tests have to poke at module globals. Please refactor it to explicit dependency injection:
+
+- `notes.db.Database(path)` opens the SQLite database at `path` (`~` is expanded, `":memory:"` must work), turns on foreign keys, creates the schema, and exposes the connection as `.conn`. It has `.close()` and works as a context manager (`with Database(p) as db:` gives you the Database and closes it on exit).
+- `notes.repo.NoteRepository(db)` replaces the module-level functions in `notes/repo.py` and `notes/search.py`, with the same behaviour: `add(title, body="", tags=())` returns the new id, `get(note_id)` returns a `Note` or None, `list(tag=None)` returns a list of `Note`, `delete(note_id)` returns a bool, and `search(query)` returns a list of `Note`. `notes/search.py` can go.
+- `notes.export.export_markdown(repo)` takes the repository.
+- In `notes/config.py`, replace the `DB_PATH` constant with a function `default_db_path()` that returns `$NOTES_DB` if it is set, else `~/.notes.db` expanded. It should look the variable up each time it's called.
+- The CLI gets a global `--db PATH` option (`python -m notes --db PATH list`). Precedence is `--db`, then `$NOTES_DB`, then `~/.notes.db`. `notes.cli.main(argv=None)` creates the Database and NoteRepository itself, closes the database when it's done, and returns the exit code as now. All command output and exit codes stay exactly the same.
+- No module-level connection or other mutable state anywhere in the package afterwards. Remove `_conn`, `get_conn()` and `close()` from `notes/db.py`, and `DB_PATH` from `notes/config.py`. Nothing in the repo (code, tests, README) should refer to `get_conn` or `DB_PATH` any more.
+
+Please update the tests to use the new API (no more patching module globals) and update the README.

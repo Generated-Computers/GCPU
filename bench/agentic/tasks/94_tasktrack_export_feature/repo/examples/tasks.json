@@ -1,0 +1,11 @@
+{
+  "next_id": 7,
+  "tasks": [
+    {"id": 1, "title": "Fix login bug", "status": "done", "due": null, "tags": ["bug", "auth"]},
+    {"id": 2, "title": "Update dependencies", "status": "open", "due": null, "tags": ["chore"]},
+    {"id": 3, "title": "Write release notes", "status": "open", "due": "2024-03-01", "tags": ["docs"]},
+    {"id": 5, "title": "Review \"Payments\" PR, then merge", "status": "open", "due": "2024-02-20", "tags": ["review", "payments"]},
+    {"id": 4, "title": "Plan Q2 budget", "status": "done", "due": "2024-02-01", "tags": []},
+    {"id": 6, "title": "Clean up CI", "status": "open", "tags": ["chore", "ci"]}
+  ]
+}

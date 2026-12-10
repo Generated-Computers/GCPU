@@ -1,0 +1,1 @@
+{"category": "sql-data", "difficulty": "medium", "needs_exec": true, "summary": "fix a sqlite report query: LEFT JOIN filter in WHERE, COUNT(*)/SUM NULLs for customers without orders, BETWEEN on ISO timestamps missing the last day (two queries)", "near_misses_checked": 4}

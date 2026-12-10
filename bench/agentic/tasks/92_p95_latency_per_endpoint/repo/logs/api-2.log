@@ -1,0 +1,115 @@
+2024-05-15T08:03:41Z INFO app started version=3.2.1
+2024-05-15T08:06:01Z INFO http method=GET path=/api/users/311/orders/66233 status=200 took=0.101s
+2024-05-15T08:08:22Z INFO http method=GET path=/api/users/7 status=200 took=0.031s
+2024-05-15T08:09:07Z INFO http method=DELETE path=/api/orders/29094 status=200 took=0.063s
+2024-05-15T08:09:33Z INFO http method=GET path=/api/orders/86802/items status=200 took=0.132s
+2024-05-15T08:11:44Z INFO http method=GET path=/api/users/311?fields=name,email status=500 took=0.055s
+2024-05-15T08:13:38Z INFO http method=GET path=/api/v2/search?q=desk status=200 took=0.708s
+2024-05-15T08:15:14Z INFO http method=GET path=/api/products/270 status=404 took=0.025s
+2024-05-15T08:16:39Z INFO http method=DELETE path=/api/orders/96957 status=200 took=0.065s
+2024-05-15T08:17:38Z INFO http method=GET path=/api/v2/search?q=lamp status=200 took=0.770s
+2024-05-15T08:17:47Z INFO http method=GET path=/api/orders/40256 status=200 took=0.060s
+2024-05-15T08:19:24Z INFO http method=GET path=/api/users/311/orders/95435 status=404 took=0.103s
+2024-05-15T08:21:37Z INFO http method=GET path=/api/users status=200 took=0.216s
+2024-05-15T08:23:11Z WARN slow query took=1.250s table=orders
+2024-05-15T08:23:44Z INFO http method=GET path=/api/users?page=2 status=200 took=0.212s
+2024-05-15T08:26:08Z INFO http method=GET path=/api/users/1024 status=200 took=0.063s
+2024-05-15T08:26:41Z INFO http method=GET path=/healthz status=404 took=0.003s
+2024-05-15T08:28:25Z INFO http method=GET path=/api/orders/86917 status=200 took=0.085s
+2024-05-15T08:29:43Z INFO http method=POST path=/api/users status=201 took=0.149s
+2024-05-15T08:31:47Z INFO http method=GET path=/api/v2/search?q=usb-c status=200 took=1.600s
+2024-05-15T08:33:15Z INFO http method=GET path=/api/orders/90534/items status=404 took=0.023s
+2024-05-15T08:34:34Z INFO http method=GET path=/api/v2/search?q=chair+red status=200 took=0.703s
+2024-05-15T08:35:32Z INFO http method=GET path=/api/users/7?fields=name,email status=200 took=0.056s
+2024-05-15T08:35:55Z INFO http method=GET path=/api/users/7/orders/18293 status=200 took=2.332s
+2024-05-15T08:36:06Z INFO http method=GET path=/api/orders/10789 status=200 took=0.057s
+2024-05-15T08:36:16Z INFO http method=GET path=/api/orders/63741 status=200 took=0.171s
+2024-05-15T08:38:36Z INFO http method=GET path=/api/users?page=3&size=50 status=200 took=0.117s
+2024-05-15T08:39:45Z INFO http method=GET path=/api/users status=200 took=0.080s
+2024-05-15T08:40:34Z INFO http method=POST path=/api/orders status=201 took=0.239s
+2024-05-15T08:41:23Z INFO http method=GET path=/api/orders/27537/items status=500 took=0.101s
+2024-05-15T08:41:33Z INFO http method=GET path=/api/orders/15365 status=200 took=0.022s
+2024-05-15T08:43:40Z INFO http method=GET path=/api/users/1024?fields=name,email status=200 took=0.071s
+2024-05-15T08:45:57Z INFO http method=POST path=/api/orders status=200 took=0.971s
+2024-05-15T08:46:40Z INFO http method=GET path=/api/v2/search?q=desk status=200 took=0.275s
+2024-05-15T08:48:31Z INFO http method=GET path=/api/users/42?expand=roles status=200 took=0.029s
+2024-05-15T08:50:40Z INFO http method=GET path=/api/products/12 status=200 took=0.038s
+2024-05-15T08:52:26Z INFO http method=GET path=/api/users/108/orders/75639 status=200 took=0.204s
+2024-05-15T08:53:14Z INFO http method=GET path=/api/orders/18387/items status=404 took=0.107s
+2024-05-15T08:54:49Z INFO http method=DELETE path=/api/orders/40190 status=200 took=0.078s
+2024-05-15T08:56:51Z INFO http method=DELETE path=/api/orders/76438 status=200 took=0.041s
+2024-05-15T08:57:17Z INFO http method=GET path=/api/users/311/orders/21683 status=200 took=0.688s
+2024-05-15T08:58:02Z INFO http method=GET path=/api/orders/24143/items status=500 took=0.187s
+2024-05-15T08:59:56Z INFO http method=GET path=/api/users/5531?fields=name,email status=200 took=0.011s
+2024-05-15T09:00:52Z INFO http method=POST path=/api/orders status=201 took=0.208s
+2024-05-15T09:02:58Z INFO http method=GET path=/api/orders/61611 status=200 took=0.048s
+2024-05-15T09:03:23Z INFO http method=GET path=/api/users/5531/orders/40070 status=200 took=0.071s
+2024-05-15T09:04:51Z INFO http method=GET path=/api/orders/69817/items status=200 took=0.052s
+2024-05-15T09:06:55Z INFO http method=GET path=/api/orders/54221 status=200 took=0.101s
+2024-05-15T09:08:28Z INFO http method=GET path=/api/v2/search?q=desk status=200 took=0.262s
+2024-05-15T09:09:30Z INFO http method=POST path=/api/orders status=201 took=0.443s
+2024-05-15T09:11:47Z INFO http method=POST path=/api/v2/reports/export status=201 took=1.584s
+2024-05-15T09:12:43Z INFO http method=GET path=/healthz status=200 took=0.003s
+2024-05-15T09:14:33Z INFO http method=GET path=/api/users?page=2 status=200 took=0.135s
+2024-05-15T09:16:25Z INFO http method=GET path=/api/users/42?expand=roles status=200 took=0.048s
+2024-05-15T09:18:47Z INFO http method=POST path=/api/users status=201 took=0.352s
+2024-05-15T09:19:50Z INFO http method=GET path=/api/products/381 status=200 took=0.020s
+2024-05-15T09:20:13Z INFO app stopping (deploy)
+2024-05-15T09:20:53Z INFO app started version=3.3.0
+2024-05-15T09:20:56Z INFO http method=GET path=/api/orders/51844 status=200 took=
+2024-05-15T09:22:45Z INFO http method=GET path=/api/users?page=2 status=200 took=50ms req=ec689011
+2024-05-15T09:23:21Z INFO http method=GET path=/api/orders/17519/items status=200 took=156ms req=cb5ff2df
+2024-05-15T09:25:27Z INFO http method=GET path=/api/users/311 status=200 took=30ms req=57739ee9
+2024-05-15T09:26:18Z INFO http method=GET path=/api/users/108 status=200 took=13ms req=605595fc
+2024-05-15T09:28:39Z INFO cache warmed entries=48211
+2024-05-15T09:30:26Z INFO http method=GET path=/api/orders/30591/items status=200 took=45ms req=2bd56a7f
+2024-05-15T09:32:34Z INFO http method=GET path=/api/orders/66625 status=404 took=34ms req=ce654908
+2024-05-15T09:34:55Z INFO http method=GET path=/api/users/7/orders/75259 status=200 took=423ms req=da757293
+2024-05-15T09:35:20Z INFO http method=GET path=/api/users/1024 status=404 took=30ms req=828e98b1
+2024-05-15T09:36:18Z INFO http method=GET path=/api/orders/15322 status=200 took=77ms req=847a68dc
+2024-05-15T09:36:27Z INFO http method=GET path=/api/users/42/orders/14043 status=200 took=218ms req=4d5218a1
+2024-05-15T09:38:38Z INFO http method=GET path=/api/users/108/orders/75575 status=200 took=119ms req=fc41ca7e
+2024-05-15T09:39:03Z INFO http method=GET path=/api/users/1024?expand=roles status=200 took=65ms req=6086e0da
+2024-05-15T09:40:03Z INFO http method=GET path=/api/users/5531/orders/50868 status=200 took=73ms req=be272eda
+2024-05-15T09:41:50Z INFO http method=GET path=/api/v2/search?q=desk status=500 took=375ms req=29f738e0
+2024-05-15T09:44:14Z INFO http method=GET path=/api/orders/30106/items status=200 took=118ms req=6fef628d
+2024-05-15T09:45:54Z INFO http method=GET path=/api/users/5531?expand=roles status=200 took=96ms req=da9970ee
+2024-05-15T09:48:02Z ERROR upstream timeout service=billing after=5000ms
+2024-05-15T09:49:04Z INFO http method=GET path=/api/orders/62823 status=200 took=29ms req=c8e4c1e3
+2024-05-15T09:50:39Z INFO cache warmed entries=48211
+2024-05-15T09:51:51Z INFO http method=GET path=/api/orders/1275 status=200 took=53ms req=2a60a9f0
+2024-05-15T09:52:37Z INFO http method=GET path=/api/orders/70779 status=200 took=174ms req=26ec4837
+2024-05-15T09:54:10Z INFO http method=GET path=/api/users/7?expand=roles status=200 took=38ms req=5371ceea
+2024-05-15T09:55:23Z INFO http method=GET path=/api/users/7 status=200 took=28ms req=b3491b4d
+2024-05-15T09:55:42Z INFO http method=GET path=/healthz status=200 took=2ms req=646e6937
+2024-05-15T09:57:22Z INFO http method=GET path=/api/orders/33391 status=200 took=82ms req=a31ceb42
+2024-05-15T09:58:13Z INFO http method=GET path=/api/users?page=2 status=200 took=150ms req=920be08d
+2024-05-15T09:59:52Z INFO http method=GET path=/api/users/42?expand=roles status=200 took=54ms req=cbd214ee
+2024-05-15T10:00:37Z INFO http method=GET path=/api/users?page=2 status=200 took=32ms req=8b78c06f
+2024-05-15T10:03:06Z INFO http method=GET path=/api/orders/27318/items status=200 took=54ms req=d83afe74
+2024-05-15T10:04:44Z INFO http method=POST path=/api/v2/reports/export status=201 took=2526ms req=5f2f4d61
+2024-05-15T10:04:53Z INFO http method=GET path=/api/users/311?expand=roles status=200 took=63m
+2024-05-15T10:05:50Z INFO http method=GET path=/api/users/1024?expand=roles status=200 took=25ms req=038dba0b
+2024-05-15T10:06:25Z INFO http method=GET path=/healthz?full=1 status=200 took=2ms req=23f22246
+2024-05-15T10:08:22Z INFO http method=GET path=/healthz status=200 took=5ms req=b0307a91
+2024-05-15T10:08:43Z INFO http method=GET path=/api/orders/75600/items status=200 took=107ms req=c71b9c80
+2024-05-15T10:09:06Z INFO http method=GET path=/healthz?full=1 status=200 took=1ms req=f019dba6
+2024-05-15T10:09:22Z INFO http method=GET path=/api/users/108?expand=roles status=200 took=32ms req=34fc2eeb
+2024-05-15T10:10:08Z INFO http method=GET path=/api/orders/23150 status=200 took=62ms req=b1a84460
+2024-05-15T10:10:24Z INFO http method=GET path=/api/orders/13437/items status=200 took=62ms req=619aa444
+2024-05-15T10:10:36Z INFO http method=GET path=/api/users/90017/orders/22445 status=404 took=120ms req=31f4fe5c
+2024-05-15T10:11:31Z INFO http method=GET path=/api/v2/search?q=chair+red status=200 took=234ms req=06170139
+2024-05-15T10:11:56Z INFO http method=POST path=/api/orders status=201 took=269ms req=a0bfc607
+2024-05-15T10:13:46Z INFO http method=GET path=/api/users/90017?fields=name,email status=200 took=38ms req=1087a5d9
+2024-05-15T10:15:17Z INFO http method=GET path=/healthz?full=1 status=404 took=1ms req=62c4c7ec
+2024-05-15T10:15:36Z INFO http method=POST path=/api/users status=201 took=374ms req=4cbb3786
+2024-05-15T10:16:24Z INFO http method=GET path=/healthz status=200 took=2ms req=2a1ea43b
+2024-05-15T10:18:48Z INFO http method=GET path=/api/orders/66848 status=200 took=69ms req=bf3cda32
+2024-05-15T10:20:57Z INFO http method=GET path=/api/users?page=2 status=200 took=73ms req=edafa287
+2024-05-15T10:21:37Z INFO http method=GET path=/api/orders/99325/items status=200 took=61ms req=91193c65
+2024-05-15T10:23:19Z INFO http method=DELETE path=/api/orders/91721 status=200 took=204ms req=8c5d4df9
+2024-05-15T10:24:18Z INFO http method=POST path=/api/users status=200 took=214ms req=a5e03096
+2024-05-15T10:25:18Z INFO http method=GET path=/healthz status=200 took=2ms req=5237aa18
+2024-05-15T10:27:05Z ERROR upstream timeout service=billing after=5000ms
+2024-05-15T10:28:02Z WARN db pool almost exhausted in_use=19 max=20
+2024-05-15T10:29:28Z INFO http method=GET path=/api/users/311/orders/63342 status=200 took=122ms req=a88d7f1a

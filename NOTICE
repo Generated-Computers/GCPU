@@ -1,0 +1,11 @@
+GCPU
+Copyright 2026 Generated Computers
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+GCPU drives the model code of vLLM (Apache-2.0) and the tokenizers of the served models; neither is included here.
+Model weights are not included and are subject to their own licenses.
+
+Guest software built by vm/guests (downloaded at build time, not included here): CPython (PSF License), musl
+(MIT), SQLite (public domain), TinyCC (LGPL-2.1; vm/guests/cc/tcc-gcpu.patch is a patch to it and is under the
+LGPL-2.1).

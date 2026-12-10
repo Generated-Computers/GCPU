@@ -1,0 +1,15 @@
+file         |   size |   done |            eta
+-------------+--------+--------+---------------
+alpha.tar.gz | 1.5 KB |  25.6% |     1h 02m 05s
+beta.iso     | 4.7 GB | 100.0% |            59s
+gamma.zip    |   12 B |   0.0% | 1d 01h 01m 01s
+
+stat  |         value
+------+--------------
+files |             3
+bytes | 4,700,001,548
+ratio |          0.33
+
+format_number(1234567.891) = 1,234,567.89
+human_bytes(1536, binary=True) = 1.5 KiB
+parse_duration('1h 30m') = 5400

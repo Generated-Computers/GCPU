@@ -1,0 +1,6 @@
+# services in the monorepo and what they depend on
+gateway: auth, billing
+auth: common, db
+billing: common, db
+db: common
+common:

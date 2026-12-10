@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "medium", "needs_exec": false, "summary": "add ttl expiry (injectable clock), an expirations stat and invalidate() to an LRU cache class and its decorator"}

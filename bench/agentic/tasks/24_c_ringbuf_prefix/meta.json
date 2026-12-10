@@ -1,0 +1,1 @@
+{"category": "refactor", "difficulty": "easy", "needs_exec": false, "summary": "C project: rename rb_/RB_ API to ringbuf_/RINGBUF_ and rb.[ch] to ringbuf.[ch] across sources, Makefile, tests, README"}

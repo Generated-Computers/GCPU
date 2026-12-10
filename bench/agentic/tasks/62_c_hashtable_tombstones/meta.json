@@ -1,0 +1,1 @@
+{"category": "c-systems", "difficulty": "hard", "needs_exec": true, "summary": "open-addressing hash table: rehash with the old mask, delete without tombstones, keys not copied; symptom-based wcount report", "near_misses_checked": 4}

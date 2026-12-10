@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "medium", "needs_exec": false, "summary": "add `export` subcommand (json/csv/md, --tag filter, -o FILE) with exact formats, messages and exit codes to an argparse bookmark CLI", "near_misses_checked": 6}

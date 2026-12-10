@@ -1,0 +1,2 @@
+{"number": "INV-3", "customer": "Corner Shop", "tax_percent": 5, "discount_percent": 0,
+ "lines": [{"description": "Label roll", "qty": 1, "unit_price": 2.50}]}

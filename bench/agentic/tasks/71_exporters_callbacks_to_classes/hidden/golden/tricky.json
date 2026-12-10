@@ -1,0 +1,6 @@
+[
+  {"key": "1", "text": "pipe | inside", "note": "multi\nline"},
+  {"key": "2", "text": "ünïcödé ✓", "note": "<b>&amp;</b>"},
+  {"key": "3", "text": "", "note": "trailing space "},
+  {"key": "10", "text": "a \"quoted\" word", "note": "x,y"}
+]

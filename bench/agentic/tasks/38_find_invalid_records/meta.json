@@ -1,0 +1,1 @@
+{"category": "needs-exec", "difficulty": "medium", "needs_exec": true, "summary": "run validate.py over 200 JSONL payment records (Luhn, dates, currency decimals...) and list rejected ids numerically"}

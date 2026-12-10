@@ -1,0 +1,7 @@
+{
+  "jobs": [
+    {"name": "backup", "command": "tar czf /backup/home.tgz /home", "every": "1d", "timeout": "2h", "retries": 2},
+    {"name": "sync", "command": "rsync -a src/ dst/", "every": "15m", "timeout": "5m"},
+    {"name": "report", "command": "make report", "timeout": "90s"}
+  ]
+}

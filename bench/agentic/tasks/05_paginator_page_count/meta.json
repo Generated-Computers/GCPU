@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "easy", "needs_exec": false, "summary": "Paginator.num_pages off by one on exact multiples and with orphans (affects CLI footer)"}

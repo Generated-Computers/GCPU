@@ -1,0 +1,1 @@
+{"category": "refactor", "difficulty": "hard", "needs_exec": false, "summary": "replace a global sqlite connection singleton with Database/NoteRepository dependency injection, add --db with env/default precedence, keep CLI output", "near_misses_checked": 5}

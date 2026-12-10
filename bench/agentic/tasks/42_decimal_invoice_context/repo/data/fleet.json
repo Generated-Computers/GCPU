@@ -1,0 +1,6 @@
+{"number": "FL-0912", "customer": "Northside Couriers", "tax_percent": 19, "discount_percent": 0,
+ "lines": [
+  {"description": "Diesel (l)", "qty": 45, "unit_price": 1.789},
+  {"description": "Charging (kWh)", "qty": 312.5, "unit_price": 0.2844},
+  {"description": "Car wash", "qty": 2, "unit_price": 7.90}
+ ]}

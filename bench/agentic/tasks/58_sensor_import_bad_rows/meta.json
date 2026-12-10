@@ -1,0 +1,1 @@
+{"category": "needs-exec", "difficulty": "medium", "needs_exec": true, "summary": "importer crashes on a 600-row gateway export: strict README timestamp/value formats (Z offsets, 1-6 digit fractions, seconds required, decimal comma, no nan/exponent), exact 'line N: reason' reports (header = line 1, exactly 3 columns)", "near_misses_checked": 4}

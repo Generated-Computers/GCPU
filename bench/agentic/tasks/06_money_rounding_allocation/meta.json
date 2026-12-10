@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "medium", "needs_exec": false, "summary": "Decimal ROUND_HALF_UP per-currency rounding, allocate remainder distribution, float tax rate; bugs in money.py and invoice.py"}

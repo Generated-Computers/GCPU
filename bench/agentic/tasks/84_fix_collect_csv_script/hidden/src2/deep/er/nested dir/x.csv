@@ -1,0 +1,4 @@
+date,store,sku,qty,note
+
+2024-03-08,deep,X-10,10,blank line before
+2024-03-08,deep,X-11,11,and no newline after

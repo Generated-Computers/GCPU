@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "medium", "needs_exec": false, "summary": "write scripts/summarize.sh: per-category count/total over data/*.csv, sorted, graded on a hidden dataset too"}

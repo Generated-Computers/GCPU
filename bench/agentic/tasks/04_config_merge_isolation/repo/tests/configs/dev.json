@@ -1,0 +1,4 @@
+{
+  "app": {"debug": true, "workers": 1},
+  "features": {"beta": true}
+}

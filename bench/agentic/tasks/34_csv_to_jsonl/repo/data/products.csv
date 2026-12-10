@@ -1,0 +1,27 @@
+sku,name,price,stock,tags,discontinued
+SKU-100,"Widget, large",35,0,garden;home,false
+SKU-107,Gadget,19.5,0,,false
+SKU-114,"12"" steel ruler",24,0,,false
+SKU-121,Café mug,18,205,tech,false
+SKU-128,Desk lamp,20,0,office;tech;kitchen,false
+SKU-135,"Cable organizer, 3-pack",17,0,garden;kitchen,true
+SKU-142,Notebook A5,39,104,sale;home,false
+SKU-149,Mouse pad,60.46,0,office,false
+SKU-156,USB-C hub,21,150,office;kitchen,false
+SKU-163,Plant pot (small),69.92,248,,true
+SKU-170,"Plant pot, large",7.43,0,garden;kitchen,false
+SKU-177,"Picture frame 8""x10""",30.5,158,tech;home;office,false
+SKU-184,Thermos 0.5 l,3.5,141,garden,false
+SKU-191,Sticky notes,12.5,209,home,false
+SKU-198,Water bottle,22,69,gift;tech;sale,false
+SKU-205,Tea sampler; assorted,53.59,162,office,true
+SKU-212,Headphone stand,27,214,office;kitchen,false
+SKU-219,Monitor riser,25.5,0,office,false
+SKU-226,Pen set,44,199,kitchen;tech,false
+SKU-233,Doormat,17,240,sale,false
+SKU-240,Coasters (set of 6),50,83,kitchen,false
+SKU-247,Wall clock,4,148,,false
+SKU-254,Bookends,56,196,home;gift,false
+SKU-261,"Laptop sleeve 14""",43,62,sale,false
+SKU-268,Ceramic vase,15.99,0,home,false
+SKU-275,Key hook rack,88.03,60,garden;sale;kitchen,false

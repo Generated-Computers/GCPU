@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "easy", "needs_exec": false, "summary": "write scripts/reconcile.sh: case-insensitive diff of an HR CSV (CRLF, quoted commas, empty emails) and an app email list, C-sorted sections, graded on a hidden pair", "near_misses_checked": 3}

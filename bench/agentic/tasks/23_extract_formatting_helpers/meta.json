@@ -1,0 +1,1 @@
+{"category": "refactor", "difficulty": "hard", "needs_exec": false, "summary": "extract drifted money/slug helpers from 3 exporters into reportgen/formatting.py using the html versions as reference"}

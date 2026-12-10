@@ -1,0 +1,4 @@
+date,store,sku,qty,note
+2024-02-01,north,HD-512,2,
+2024-02-06,north,KB-101,5,
+2024-02-07,north,MS-330,1,last row has no newline

@@ -1,0 +1,1 @@
+{"category": "sql-data", "difficulty": "hard", "needs_exec": true, "summary": "fix sqlite schema migrations: table rebuild with shuffled columns, FK cascade wiping orders, lost index, off-by-one re-apply, non-atomic executescript/DDL", "near_misses_checked": 6}

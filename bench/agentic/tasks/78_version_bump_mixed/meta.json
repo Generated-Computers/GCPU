@@ -1,0 +1,1 @@
+{"category": "config-docs", "difficulty": "easy", "needs_exec": false, "summary": "mixed Python/C/JS project: bump 1.8.2 -> 1.9.0 in six files incl. numeric header macros, leave a dependency pinned at 1.8.2 alone, cut a reST CHANGELOG section", "near_misses_checked": 4}

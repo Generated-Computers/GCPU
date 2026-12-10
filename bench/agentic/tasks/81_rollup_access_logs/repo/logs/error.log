@@ -1,0 +1,2 @@
+2024/03/10 13:55:36 [error] 812#812: *4411 upstream timed out (110: Connection timed out) while reading response header from upstream, client: 10.1.2.3, server: shop.example.com, request: "GET /api/orders HTTP/1.1", upstream: "http://127.0.0.1:8080/api/orders"
+2024/03/11 02:10:04 [error] 812#812: *5012 open() "/srv/www/favicon.ico" failed (2: No such file or directory), client: 10.9.8.7, server: shop.example.com, request: "GET /favicon.ico HTTP/1.1"

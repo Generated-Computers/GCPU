@@ -1,0 +1,1 @@
+{"category": "py-review", "difficulty": "hard", "needs_exec": false, "summary": "address 6 review comments across an order-desk package: Decimal money end to end incl. sqlite, non-mutating discount, SQL params, OrderNotFound + CLI stderr, closed files, shared format_money", "near_misses_checked": 7}

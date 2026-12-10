@@ -1,0 +1,7 @@
+# release excludes for 2.x
+*.bak
+build
+node_modules
+.git*
+*.sw?
+__pycache__

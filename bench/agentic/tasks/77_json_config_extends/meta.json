@@ -1,0 +1,1 @@
+{"category": "config-docs", "difficulty": "hard", "needs_exec": true, "summary": "fix a JSON config loader: extends relative to the including file, list order, deep merge with null deletes, cache mutation, env bool coercion, cycle vs diamond detection", "near_misses_checked": 5}

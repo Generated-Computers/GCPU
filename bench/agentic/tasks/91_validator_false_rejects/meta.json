@@ -1,0 +1,1 @@
+{"category": "investigate", "difficulty": "hard", "needs_exec": true, "summary": "compare validator.py with SPEC.md (leap-century, age boundary, '+' in email, NL postcode without space; wrongful accepts as traps) and list the 14 wrongly rejected signup ids", "near_misses_checked": 5}

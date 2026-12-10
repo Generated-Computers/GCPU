@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "hard", "needs_exec": false, "summary": "write scripts/release.sh: reproducible tar.gz (sorted files only, prefix, 0:0, 0644, fixed mtime, gzip -n) + sha256 manifest honoring .releaseignore globs per path component; re-run identical, hidden app/", "near_misses_checked": 6}

@@ -1,0 +1,15 @@
+#!/bin/sh
+# CPU-only tests: the GPU userland built for the host, checked against real bash / PowerShell semantics and its own
+# unit cases (no GPU, no model). The shell comparison runs reference commands in the bubblewrap jail (needs bwrap).
+set -e
+cd "$(dirname "$0")/.."
+PY=${PY:-python3}
+echo "== shell: GPU shell (host build) vs bash, unit cases"
+$PY sandbox/tests/sh_diff.py
+echo "== PowerShell subset, unit cases"
+$PY sandbox/tests/ps_test.py
+if [ -f core/gcpu_core/libgcpu_core.so ]; then
+  echo "== engine ABI layout (C vs Python mirror)"
+  $PY core/tests/test_abi.py
+fi
+echo "CPU tests passed"

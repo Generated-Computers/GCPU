@@ -1,0 +1,1 @@
+{"category": "pwsh-windows", "difficulty": "medium", "needs_exec": false, "summary": "rewrite in-project Windows paths in settings.json to relative forward-slash paths (case-insensitive root, project-old trap, UNC/regex untouched)"}

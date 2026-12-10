@@ -1,0 +1,6 @@
+Every month I have to compare the HR export with the list of accounts in our app by hand, so please write `scripts/reconcile.sh` that does it. It's called as `bash scripts/reconcile.sh HR_CSV APP_TXT` (the paths may contain spaces), e.g. `bash scripts/reconcile.sh exports/hr.csv exports/app_users.txt`, and prints to stdout:
+
+- first one line `missing_account,<email>` for every email that is in the HR file but has no app account,
+- then one line `orphan_account,<email>` for every email in the app list that isn't in the HR file.
+
+The HR file is a CSV with the header `employee_id,full_name,email`; some names are quoted because they contain commas, and rows with an empty email (contractors without a mailbox) should be ignored. The app list has one email per line. Emails must be compared case-insensitively after trimming surrounding whitespace (spaces/tabs), and printed in lowercase. Within each section sort by email in plain byte order (`LC_ALL=C`), and never print the same line twice. Both files may have Windows (CRLF) line endings, blank lines, or no newline at the end of the last line. Nothing else should be printed. It will be run on future exports too, not just the two in `exports/`.

@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "easy", "needs_exec": false, "summary": "add a -n/--dry-run flag to an argparse cleanup CLI (exact output lines, nothing deleted)"}

@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "medium", "needs_exec": false, "summary": "schema validation for deploy configs: exact path/message formats (missing/unknown/type/choices/range), plain path sort, new `check` command and `plan` refusing invalid configs, exit codes 0/1/2", "near_misses_checked": 8}

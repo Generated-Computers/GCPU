@@ -1,0 +1,20 @@
+site_name: Acme Sync
+docs_dir: docs
+repo_url: https://example.com/acme/sync
+nav:
+  - Home: index.md
+  - Getting Started: Getting Started.md
+  - How-To Guides:
+      - How-To Guides/Deploy to Production.md
+      - How-To Guides/Backup & Restore.md
+      - How-To Guides/Using the CLI.md
+  - API Reference:
+      - Overview: API Reference/Overview.md
+      - Auth Tokens: API Reference/Auth_Tokens.md
+      - API Reference/Rate Limits.MD
+      - Error Codes: API Reference/errors.md
+  - Release Notes: Release Notes 2024.md
+  - FAQ: FAQ.md
+theme:
+  name: material
+  logo: img/architecture.svg

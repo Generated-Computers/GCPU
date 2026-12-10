@@ -1,0 +1,1 @@
+{"category": "needs-exec", "difficulty": "medium", "needs_exec": true, "summary": "run sim.py over seeds 1-20 with a modified profile (5 agents) without editing inputs; report the worst seed and its mean wait"}

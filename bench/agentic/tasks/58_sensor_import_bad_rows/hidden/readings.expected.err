@@ -1,0 +1,10 @@
+line 37: bad value ''
+line 83: bad value 'n/a'
+line 129: bad value 'NaN'
+line 165: wrong number of columns
+line 196: bad timestamp '2024-03-05 08:20'
+line 237: missing sensor
+line 270: bad value '1e3'
+line 290: bad timestamp '2024-03-31T25:00:00+01:00'
+line 342: wrong number of columns
+line 367: bad timestamp '2024-02-30 11:00:00'

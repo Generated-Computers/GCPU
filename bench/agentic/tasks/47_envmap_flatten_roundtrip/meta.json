@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "hard", "needs_exec": false, "summary": "env-var flatten/unflatten round trip: scalars in lists and empty containers dropped, bool/None/JSON-looking strings mis-encoded, lists ordered lexicographically without index check, prefix match too loose (3 files)", "near_misses_checked": 5}

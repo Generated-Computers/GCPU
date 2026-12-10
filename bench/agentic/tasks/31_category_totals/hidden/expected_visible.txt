@@ -1,0 +1,8 @@
+category,count,total
+rent,3,2850.00
+utilities,20,742.98
+transport,12,616.37
+food,12,475.55
+fun,13,428.12
+health,6,85.04
+TOTAL,66,5198.06

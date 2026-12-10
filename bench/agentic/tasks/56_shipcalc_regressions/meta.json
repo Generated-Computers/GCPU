@@ -1,0 +1,1 @@
+{"category": "needs-exec", "difficulty": "hard", "needs_exec": true, "summary": "shipping-cost package (18 files) fails its suite after a refactor: fix six regressions in six modules (float truncation vs half-up grams, parcel orientation, longest-prefix zone, inclusive bracket bound, mutable default, discount tier order) without touching tests/data", "near_misses_checked": 5}

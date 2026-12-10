@@ -1,0 +1,15 @@
+supplier,sku,product,on_hand,reorder_level,order_qty
+Acme Fasteners,HW-1007,"Wood screws, 4x40mm (200 pcs)",17,20,43
+"Brightline Electric, Inc.",HW-1063,LED bulb E27 9W,0,25,100
+"Brightline Electric, Inc.",HW-1066,Extension cord 5m,14,20,26
+"Brightline Electric, Inc.",HW-1079,Cable tie 200mm (100 pcs),31,40,49
+"Brightline Electric, Inc.",HW-1092,Junction box IP65,0,5,15
+"Brightline Electric, Inc.",HW-1095,"Wire 1.5mm2, 50m roll",0,5,10
+Delta Plumbing Supply,HW-1123,"Ball valve 1/2""",12,20,48
+Delta Plumbing Supply,HW-1136,"Silicone sealant, clear",0,40,120
+Kestrel Paints,HW-1150,"Primer, white 2.5L",20,25,55
+Kestrel Paints,HW-1177,Paint roller 25cm,0,20,60
+"Northwind Tooling, Ltd.",HW-1256,Jigsaw blades T101B (5),0,40,120
+"Northwind Tooling, Ltd.",HW-1269,Router bit 6mm,0,10,20
+"Northwind Tooling, Ltd.",HW-1282,Sanding discs P120 (10),6,10,34
+Northwind Tools,HW-1200,Spirit level 60cm,39,40,41

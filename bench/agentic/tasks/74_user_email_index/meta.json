@@ -1,0 +1,1 @@
+{"category": "sql-data", "difficulty": "easy", "needs_exec": false, "summary": "replace a Python full-table scan with one case-insensitive query backed by an expression index on lower(email) created idempotently by init_db", "near_misses_checked": 4}

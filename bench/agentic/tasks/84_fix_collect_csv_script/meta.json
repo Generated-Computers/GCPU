@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "medium", "needs_exec": false, "summary": "fix a CSV-merge bash script: word splitting on spaces, ((n++)) and grep -c under set -e, read without -r/IFS=, missing final newline, blank last line under pipefail", "near_misses_checked": 6}

@@ -1,0 +1,539 @@
+"""OpenAI-compatible chat completions on a GCPU engine lane.
+
+Host work per request (honest accounting): the chat template and tokenization of the prompt, incremental
+detokenization of the output, parsing Qwen3-Coder XML tool calls, and HTTP/JSON. The engine itself (scheduling,
+model steps, sampling) runs on the GPU; this process only writes request records into its lane and reads token
+records back.
+
+One lane (gcpu_core.abi.Client) serves every API request; a poll thread routes token records by request id.
+"""
+import itertools
+import json
+import re
+import secrets
+import threading
+import time
+import uuid
+
+from gcpu_core import abi
+
+IM_END, ENDOFTEXT = 248046, 248044
+TOOL_CALL, TOOL_CALL_END = 248058, 248059
+THINK, THINK_END = 248068, 248069
+EOS = (IM_END, ENDOFTEXT)
+API_ID_BIT = 1 << 62            # API request ids: bit 62 set (agentd task ids stay below 2^55, subagents use bit 63)
+
+
+class EngineLane:
+    """One engine lane shared by all API requests. submit() registers a callback that receives lists of
+    (index, token, flags) records; a poll thread delivers them in order."""
+
+    def __init__(self, shm, wait_s=60):
+        self.c = abi.Client(shm, wait_s=wait_s)
+        self.geom = self.c.geom
+        self._subs = {}
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = False
+        self._ids = itertools.count(1)
+        self._base = API_ID_BIT | (secrets.randbits(24) << 32)
+        self.error = None
+        self.th = threading.Thread(target=self._run, name="engine-lane", daemon=True)
+        self.th.start()
+
+    def new_id(self):
+        return self._base | next(self._ids)
+
+    def submit(self, rid, ids, max_new, cb, temperature=0.0, seed=0, eos=EOS, ckpt=0):
+        with self._lock:
+            self._subs[rid] = cb
+        self.c.submit(rid, ids, max_new, temperature=temperature, seed=seed, eos=eos, ckpt=ckpt)
+        self._wake.set()
+
+    def cancel(self, rid):
+        """Cancel any engine request by id (also agentd's: its CANCELLED answer goes to agentd's lane)."""
+        self.c.cancel(rid)
+
+    def forget(self, rid):
+        with self._lock:
+            self._subs.pop(rid, None)
+
+    def active(self):
+        return len(self._subs)
+
+    def _run(self):
+        idle = 0
+        while not self._stop:
+            try:
+                recs = self.c.poll()
+            except Exception as ex:  # noqa: BLE001 - a corrupt ring is fatal for this lane: fail every request
+                self.error = repr(ex)
+                with self._lock:
+                    subs, self._subs = self._subs, {}
+                for cb in subs.values():
+                    cb(None)
+                return
+            if recs:
+                idle = 0
+                by = {}
+                for rid, idx, tok, fl in recs:
+                    by.setdefault(rid, []).append((idx, tok, fl))
+                for rid, lst in by.items():
+                    with self._lock:
+                        cb = self._subs.get(rid)
+                        if cb is not None and lst[-1][2] & abi.TOK_FINAL:
+                            del self._subs[rid]
+                    if cb is not None:
+                        cb(lst)
+                continue
+            if not self._subs:                       # nothing outstanding: sleep until a submit
+                self._wake.wait(0.2)
+                self._wake.clear()
+                continue
+            idle += 1
+            time.sleep(min(0.0002 * (1 + idle // 50), 0.002))
+
+    def close(self, stop_engine=False):
+        self._stop = True
+        self._wake.set()
+        self.th.join(timeout=2)
+        if stop_engine:
+            self.c.stop_engine()
+        self.c.close()
+
+
+class Detok:
+    """Incremental detokenizer (prefix/read offsets) with an explicit flush."""
+
+    def __init__(self, tok):
+        self.tok, self.ids, self.p, self.r = tok, [], 0, 0
+
+    def push(self, t):
+        self.ids.append(t)
+        prefix = self.tok.decode(self.ids[self.p:self.r], skip_special_tokens=True)
+        full = self.tok.decode(self.ids[self.p:], skip_special_tokens=True)
+        if len(full) > len(prefix) and not full.endswith("�"):
+            self.p, self.r = self.r, len(self.ids)
+            return full[len(prefix):]
+        return ""
+
+    def flush(self):
+        prefix = self.tok.decode(self.ids[self.p:self.r], skip_special_tokens=True)
+        full = self.tok.decode(self.ids[self.p:], skip_special_tokens=True)
+        self.p = self.r = len(self.ids)
+        return full[len(prefix):] if len(full) > len(prefix) else ""
+
+
+FUNC_RE = re.compile(r"<function=(.*?)>(.*?)(?:</function>|$)", re.S)
+PARAM_RE = re.compile(r"<parameter=(.*?)>\r?\n?(.*?)\r?\n?</parameter>", re.S)
+
+
+def _convert(val, schema):
+    """A parameter value (text) -> JSON value, by the tool schema's declared type (as vLLM's qwen3coder parser)."""
+    t = (schema or {}).get("type")
+    if isinstance(t, list):
+        t = next((x for x in t if x != "null"), None)
+    if t is None or t == "string":
+        return val
+    s = val.strip()
+    if s.lower() == "null":
+        return None
+    try:
+        if t == "integer":
+            return int(s)
+        if t == "number":
+            v = float(s)
+            return int(v) if v.is_integer() and "." not in s and "e" not in s.lower() else v
+        if t == "boolean":
+            if s.lower() in ("true", "false"):
+                return s.lower() == "true"
+            return val
+        return json.loads(s)                      # object / array / anything else typed
+    except (ValueError, TypeError):
+        return val
+
+
+def parse_tool_call(text, tools_by_name):
+    """Body of one <tool_call>...</tool_call> (decoded) -> [{"name", "arguments": dict}] (empty if malformed)."""
+    out = []
+    for m in FUNC_RE.finditer(text):
+        name = m.group(1).strip()
+        props = (((tools_by_name.get(name) or {}).get("parameters") or {}).get("properties") or {})
+        args = {}
+        for pm in PARAM_RE.finditer(m.group(2)):
+            k = pm.group(1).strip()
+            args[k] = _convert(pm.group(2), props.get(k))
+        out.append(dict(name=name, arguments=args))
+    return out
+
+
+class OutputParser:
+    """Token ids of one completion -> reasoning / content / tool-call deltas. Tool calls are delimited by the
+    special ids <tool_call>/</tool_call> (text cannot forge them); the XML inside follows Qwen3-Coder."""
+
+    def __init__(self, tok, thinking, tools):
+        self.tok = tok
+        self.mode = "think" if thinking else "content"
+        self.det = Detok(tok)
+        self.tools = {}
+        for t in tools or []:
+            f = t.get("function", t) if isinstance(t, dict) else {}
+            if f.get("name"):
+                self.tools[f["name"]] = f
+        self.reasoning, self.content, self.tool_calls = "", "", []
+        self.buf = []
+        self.n = 0
+
+    def _flush(self):
+        s = self.det.flush()
+        self.det = Detok(self.tok)
+        return s
+
+    def _text(self, s, out):
+        if not s:
+            return
+        if self.mode == "think":
+            self.reasoning += s
+            out.append(("reasoning", s))
+        else:
+            if self.tool_calls and not s.strip():
+                return                                  # whitespace between / after tool calls
+            self.content += s
+            out.append(("content", s))
+
+    def push(self, t):
+        out = []
+        self.n += 1
+        if t in EOS:
+            return out
+        if self.mode == "tool":
+            if t == TOOL_CALL_END:
+                body = self.tok.decode(self.buf, skip_special_tokens=False)
+                calls = parse_tool_call(body, self.tools)
+                if calls:
+                    for c in calls:
+                        c["id"] = "call_" + uuid.uuid4().hex[:24]
+                        self.tool_calls.append(c)
+                        out.append(("tool_call", c))
+                else:                                   # malformed: keep it visible as text
+                    self.mode = "content"
+                    self._text("<tool_call>" + body + "</tool_call>", out)
+                self.mode, self.buf = "content", []
+            else:
+                self.buf.append(t)
+            return out
+        if t == THINK_END and self.mode == "think":
+            self._text(self._flush(), out)
+            self.mode = "content"
+            return out
+        if t == THINK and self.mode == "content" and not self.content.strip():
+            self._text(self._flush(), out)
+            self.mode = "think"
+            return out
+        if t == TOOL_CALL:
+            self._text(self._flush(), out)
+            self.mode, self.buf = "tool", []
+            return out
+        self._text(self.det.push(t), out)
+        return out
+
+    def finish(self):
+        out = []
+        if self.mode == "tool":                         # cut off inside a call (max_tokens): keep as text
+            body = self.tok.decode(self.buf, skip_special_tokens=False)
+            self.mode = "content"
+            self._text("<tool_call>" + body, out)
+        else:
+            self._text(self._flush(), out)
+        return out
+
+
+class BadRequest(Exception):
+    def __init__(self, msg, code=400, etype="invalid_request_error"):
+        super().__init__(msg)
+        self.code, self.etype = code, etype
+
+
+def _args_dict(a):
+    if a is None or a == "":
+        return {}
+    if isinstance(a, dict):
+        return a
+    if isinstance(a, str):
+        try:
+            v = json.loads(a)
+        except ValueError:
+            raise BadRequest("tool_calls[].function.arguments is not valid JSON: %r" % a[:200])
+        if isinstance(v, dict):
+            return v
+        raise BadRequest("tool_calls[].function.arguments must be a JSON object")
+    raise BadRequest("tool_calls[].function.arguments must be a JSON object string")
+
+
+def _content(c):
+    if c is None or isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        parts = []
+        for p in c:
+            if isinstance(p, str):
+                parts.append({"type": "text", "text": p})
+            elif isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"):
+                parts.append({"type": "text", "text": p.get("text", "")})
+            elif isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image", "video", "audio"):
+                raise BadRequest("this GCPU server serves text only (content part %r)" % p.get("type"))
+            else:
+                raise BadRequest("unsupported content part %r" % (p.get("type") if isinstance(p, dict) else p))
+        return "".join(p["text"] for p in parts)
+    return json.dumps(c)
+
+
+def template_messages(msgs):
+    """OpenAI messages -> the chat template's message dicts (arguments as dicts, text-only content)."""
+    if not isinstance(msgs, list) or not msgs:
+        raise BadRequest("messages must be a non-empty list")
+    out = []
+    for m in msgs:
+        if not isinstance(m, dict) or "role" not in m:
+            raise BadRequest("each message needs a role")
+        role = m["role"]
+        if role == "function":
+            role = "tool"
+        if role not in ("system", "developer", "user", "assistant", "tool"):
+            raise BadRequest("unsupported role %r" % role)
+        d = {"role": role, "content": _content(m.get("content"))}
+        if role == "assistant":
+            tcs = []
+            for tc in m.get("tool_calls") or []:
+                f = tc.get("function") or {}
+                tcs.append({"id": tc.get("id"), "type": "function",
+                            "function": {"name": f.get("name", ""), "arguments": _args_dict(f.get("arguments"))}})
+            if tcs:
+                d["tool_calls"] = tcs
+            r = m.get("reasoning_content", m.get("reasoning"))
+            if r:
+                d["reasoning_content"] = r
+            if d["content"] is None:
+                d["content"] = ""
+        elif role == "tool":
+            d["tool_call_id"] = m.get("tool_call_id") or m.get("name")
+            if d["content"] is None:
+                d["content"] = ""
+        out.append(d)
+    return out
+
+
+EFFORT = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
+
+
+class ChatService:
+    def __init__(self, lane, tok_enc, tok_dec, enc_lock, model_name, max_model_len, slots, default_thinking=False,
+                 default_max_tokens=8192, default_temperature=0.0):
+        self.lane, self.tok_enc, self.tok_dec, self.enc_lock = lane, tok_enc, tok_dec, enc_lock
+        self._pre = {}                     # (system messages, tools) -> their rendered prefix ids (prompt cache)
+        self.model_name, self.max_model_len = model_name, max_model_len
+        self.default_thinking, self.default_max_tokens = default_thinking, default_max_tokens
+        self.default_temperature = default_temperature
+        self.slots = slots                   # asyncio.Semaphore: never more API requests in the engine than API slots
+        self.stats = dict(requests=0, prompt_tokens=0, completion_tokens=0, errors=0)
+
+    # -- request -> prompt ids (runs in a worker thread: template + tokenizer are host CPU work)
+    def prepare(self, body):
+        if not isinstance(body, dict):
+            raise BadRequest("body must be a JSON object")
+        if int(body.get("n") or 1) != 1:
+            raise BadRequest("only n=1 is supported")
+        msgs = template_messages(body.get("messages"))
+        tools = body.get("tools") or None
+        if body.get("tool_choice") == "none":
+            tools = None
+        if tools is not None and not isinstance(tools, list):
+            raise BadRequest("tools must be a list")
+        kw = dict(body.get("chat_template_kwargs") or {})
+        effort = kw.pop("reasoning_effort", None) or body.get("reasoning_effort")
+        think = kw.pop("enable_thinking", None)
+        if effort is not None:
+            effort = EFFORT.get(str(effort).lower())
+            if effort is None:
+                raise BadRequest("reasoning_effort must be one of none, low, medium, high, xhigh")
+        if think is None:
+            think = (effort != "off") if effort is not None else self.default_thinking
+        if not think:
+            effort = None
+        tkw = dict(enable_thinking=bool(think))
+        if effort and effort != "off":
+            tkw["reasoning_effort"] = effort
+        try:
+            with self.enc_lock:
+                ids = self.tok_enc.apply_chat_template(msgs, tools=tools, tokenize=True, add_generation_prompt=True, **tkw)
+        except BadRequest:
+            raise
+        except Exception as ex:  # noqa: BLE001 - template errors are the client's
+            raise BadRequest("chat template: %s" % ex)
+        if hasattr(ids, "keys"):
+            ids = ids["input_ids"]
+        ids = list(ids)
+        ckpt = self._prefix_len(msgs, tools, tkw, ids)
+        room = self.max_model_len - len(ids)
+        if room < 1 or len(ids) > self.lane.geom["max_prompt"]:
+            raise BadRequest("This model's maximum context length is %d tokens; the messages have %d tokens."
+                             % (self.max_model_len, len(ids)))
+        mx = body.get("max_completion_tokens", body.get("max_tokens"))
+        mx = self.default_max_tokens if mx is None else int(mx)
+        if mx < 1:
+            raise BadRequest("max_tokens must be >= 1")
+        stop = body.get("stop")
+        stop = [stop] if isinstance(stop, str) else [s for s in (stop or []) if s]
+        temp = body.get("temperature")
+        temp = self.default_temperature if temp is None else float(temp)
+        seed = body.get("seed")
+        seed = secrets.randbits(31) if seed is None else int(seed) & 0x7FFFFFFF
+        return dict(ids=ids, ckpt=ckpt, max_new=min(mx, room), stop=stop[:8], temperature=max(0.0, temp), seed=seed,
+                    thinking=bool(think), tools=tools or [],
+                    stream=bool(body.get("stream")),
+                    include_usage=bool((body.get("stream_options") or {}).get("include_usage")))
+
+    def _prefix_len(self, msgs, tools, tkw, ids):
+        """Length of the prompt's leading system messages + tools as the template renders them: the prefix other
+        requests with the same instructions and tools share. The engine's prompt cache checkpoints it (hybrid
+        models), so those requests skip its prefill. 0 if the prompt does not start with it."""
+        lead = []
+        for m in msgs:
+            if m.get("role") not in ("system", "developer"):
+                break
+            lead.append(m)
+        if not lead and not tools:
+            return 0
+        key = json.dumps([lead, tools, sorted(tkw.items())], sort_keys=True, default=str)
+        pre = self._pre.get(key)
+        if pre is None:
+            try:
+                with self.enc_lock:
+                    pre = self.tok_enc.apply_chat_template(lead, tools=tools, tokenize=True, add_generation_prompt=False, **tkw)
+                pre = list(pre["input_ids"] if hasattr(pre, "keys") else pre)
+            except Exception:  # noqa: BLE001 - e.g. a template that needs a user turn: no checkpoint
+                pre = []
+            if len(self._pre) > 256:
+                self._pre.clear()
+            self._pre[key] = pre
+        return len(pre) if pre and ids[:len(pre)] == pre else 0
+
+    # -- the generation: an async generator of ("delta", kind, value) and a final ("end", finish, usage)
+    async def generate(self, p, loop):
+        import asyncio
+        q = asyncio.Queue()
+        rid = self.lane.new_id()
+        parser = OutputParser(self.tok_dec, p["thinking"], p["tools"])
+        stops = p["stop"]
+        hold = max((len(s) for s in stops), default=1) - 1
+        sent = 0                               # content chars already released (stop-string hold-back)
+        n_tok, finish, t_first = 0, None, None
+        async with self.slots:
+            self.lane.submit(rid, p["ids"], p["max_new"], lambda recs: loop.call_soon_threadsafe(q.put_nowait, recs),
+                             temperature=p["temperature"], seed=p["seed"], ckpt=p.get("ckpt", 0))
+            self.stats["requests"] += 1
+            try:
+                while finish is None:
+                    recs = await q.get()
+                    if recs is None:
+                        raise RuntimeError("engine lane failed: %s" % self.lane.error)
+                    for idx, tok, fl in recs:
+                        if fl & abi.TOK_REJECTED:
+                            raise BadRequest("the engine rejected the request (reason %d: %s)" % (
+                                tok, {2: "too long", 3: "no KV capacity", 5: "duplicate id"}.get(tok, "?")), 400)
+                        if fl & abi.TOK_CANCELLED:
+                            finish = "cancelled"
+                            break
+                        n_tok += 1
+                        t_first = t_first or time.perf_counter()
+                        for kind, val in parser.push(tok):
+                            yield ("delta", kind, val)
+                        if fl & abi.TOK_FINAL:
+                            finish = "length" if fl & abi.TOK_LENGTH and not fl & abi.TOK_EOS else "stop"
+                            for kind, val in parser.finish():
+                                yield ("delta", kind, val)
+                        if stops and finish != "stop_string":
+                            # release content up to the hold-back; cut at a stop string
+                            cut = min((i for i in (parser.content.find(s, max(0, sent - len(s))) for s in stops) if i >= 0),
+                                      default=-1)
+                            if cut >= 0:
+                                parser.content = parser.content[:cut]
+                                if cut > sent:
+                                    yield ("release", "content", parser.content[sent:cut])
+                                sent = cut
+                                finish = "stop_string"
+                                self.lane.forget(rid)
+                                self.lane.cancel(rid)
+                                break
+                            upto = len(parser.content) if finish else max(sent, len(parser.content) - hold)
+                            if upto > sent:
+                                yield ("release", "content", parser.content[sent:upto])
+                                sent = upto
+                        if finish:
+                            break
+            except BaseException:
+                if finish is None:                     # client went away or an error: free the engine slot
+                    self.lane.forget(rid)
+                    self.lane.cancel(rid)
+                raise
+        if finish == "stop_string":
+            finish = "stop"
+        if parser.tool_calls and finish == "stop":
+            finish = "tool_calls"
+        usage = dict(prompt_tokens=len(p["ids"]), completion_tokens=n_tok, total_tokens=len(p["ids"]) + n_tok)
+        self.stats["prompt_tokens"] += len(p["ids"])
+        self.stats["completion_tokens"] += n_tok
+        yield ("end", finish, usage, parser)
+
+    async def complete(self, p, loop):
+        """Non-streaming: the whole message."""
+        res = None
+        async for ev in self.generate(p, loop):
+            if ev[0] == "end":
+                res = ev
+        _, finish, usage, parser = res
+        msg = {"role": "assistant", "content": parser.content if (parser.content.strip() or not parser.tool_calls) else None}
+        if parser.reasoning:
+            msg["reasoning_content"] = parser.reasoning
+        if parser.tool_calls:
+            msg["tool_calls"] = [{"id": c["id"], "type": "function",
+                                  "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}
+                                 for c in parser.tool_calls]
+        return {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()),
+                "model": self.model_name,
+                "choices": [{"index": 0, "message": msg, "finish_reason": finish, "logprobs": None}], "usage": usage}
+
+    async def stream(self, p, loop):
+        """Streaming: SSE lines (chat.completion.chunk)."""
+        cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
+
+        def chunk(delta, finish=None, usage=None, choices=True):
+            d = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": self.model_name,
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish, "logprobs": None}] if choices else []}
+            if usage is not None:
+                d["usage"] = usage
+            return "data: " + json.dumps(d, ensure_ascii=False) + "\n\n"
+
+        yield chunk({"role": "assistant", "content": ""})
+        ntc = 0
+        has_stops = bool(p["stop"])
+        async for ev in self.generate(p, loop):
+            if ev[0] == "end":
+                _, finish, usage, _parser = ev
+                yield chunk({}, finish)
+                if p["include_usage"]:
+                    yield chunk({}, usage=usage, choices=False)
+                break
+            kind, val = ev[1], ev[2]
+            if ev[0] == "delta" and kind == "content" and has_stops:
+                continue                               # content goes out through "release" (stop-string hold-back)
+            if kind == "content":
+                yield chunk({"content": val})
+            elif kind == "reasoning":
+                yield chunk({"reasoning_content": val})
+            elif kind == "tool_call":
+                yield chunk({"tool_calls": [{"index": ntc, "id": val["id"], "type": "function",
+                                             "function": {"name": val["name"],
+                                                          "arguments": json.dumps(val["arguments"], ensure_ascii=False)}}]})
+                ntc += 1
+        yield "data: [DONE]\n\n"

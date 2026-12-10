@@ -1,0 +1,307 @@
+[
+  {
+    "id": 39,
+    "user_name": "Yusuf Wei",
+    "mail": "Yusuf.Wei@Mail.example.org",
+    "active": true,
+    "updated_at": "2024-07-25T18:24:33Z",
+    "tags": [
+      "ops",
+      "beta",
+      "admin"
+    ],
+    "source": "signup-form"
+  },
+  {
+    "id": 36,
+    "user_name": "Uma Petrov",
+    "mail": "\tUma.Petrov@Example.com ",
+    "active": true,
+    "updated_at": "2024-03-28T11:55:50Z",
+    "tags": [],
+    "source": "signup-form"
+  },
+  {
+    "id": 60,
+    "user_name": "Tariq Mensah",
+    "mail": "Tariq.Mensah@Example.com",
+    "active": true,
+    "updated_at": "2024-11-13T05:00:50Z",
+    "tags": [
+      "beta"
+    ],
+    "source": "import-2023"
+  },
+  {
+    "id": 88,
+    "user_name": "Emeka Sato",
+    "mail": "Emeka.Sato@example.COM",
+    "updated_at": "2025-04-01T14:09:27Z",
+    "tags": [],
+    "source": "import-2023"
+  },
+  {
+    "id": 8,
+    "user_name": "Bruno Sato",
+    "mail": "\tBruno.Sato@Mail.example.org  ",
+    "active": true,
+    "updated_at": "2025-04-22T07:54:55Z",
+    "tags": [
+      "support"
+    ],
+    "source": "crm"
+  },
+  {
+    "id": 7,
+    "user_name": "Viktor Ivanova",
+    "mail": "Viktor.Ivanova@Example.com",
+    "updated_at": "2024-07-26T16:14:14Z",
+    "tags": [
+      "beta",
+      "vip",
+      "ops",
+      "dev"
+    ],
+    "source": "import-2023"
+  },
+  {
+    "id": 2,
+    "user_name": "Kofi Petrov",
+    "mail": "Kofi.Petrov@Example.com",
+    "active": false,
+    "updated_at": "2024-02-12T02:12:44Z",
+    "tags": [
+      "billing",
+      "admin"
+    ],
+    "source": "signup-form"
+  },
+  {
+    "id": 99,
+    "user_name": "Wen Petrov",
+    "mail": "Wen.Petrov@Mail.example.org",
+    "updated_at": "2024-03-20T21:08:51Z",
+    "tags": [
+      "dev"
+    ],
+    "source": "crm"
+  },
+  {
+    "id": 5,
+    "user_name": "Lena Costa",
+    "mail": "Lena.Costa@Mail.example.org",
+    "active": true,
+    "updated_at": "2024-01-01T00:00:00Z",
+    "tags": [
+      "ops"
+    ],
+    "source": "crm"
+  },
+  {
+    "id": 101,
+    "user_name": "Ximena Wei",
+    "mail": "Ximena.Wei@example.COM",
+    "active": true,
+    "updated_at": "2024-03-23T12:48:45Z",
+    "tags": [
+      "billing",
+      "admin",
+      "billing",
+      "billing"
+    ],
+    "source": "signup-form"
+  },
+  {
+    "id": 9,
+    "user_name": "Tariq Petrov",
+    "mail": " Tariq.Petrov@example.COM",
+    "active": true,
+    "updated_at": "2024-07-19T11:25:39Z",
+    "tags": null,
+    "source": "signup-form"
+  },
+  {
+    "id": 100,
+    "user_name": "Omar Li",
+    "mail": "Omar.Li@example.COM",
+    "active": false,
+    "updated_at": "2024-05-25T16:29:10Z",
+    "tags": [
+      "dev",
+      "support"
+    ],
+    "source": "signup-form"
+  },
+  {
+    "id": 6,
+    "user_name": "Dana Sato",
+    "mail": "  Dana.Sato@example.COM ",
+    "active": false,
+    "updated_at": "2022-01-01T00:00:00Z",
+    "tags": null,
+    "source": "crm"
+  },
+  {
+    "id": 5,
+    "user_name": "Jia Haddad",
+    "mail": "  Jia.Haddad@example.COM  ",
+    "active": false,
+    "updated_at": "2024-01-01T00:00:10Z",
+    "tags": [
+      "ops",
+      "admin",
+      "vip"
+    ],
+    "source": "crm"
+  },
+  {
+    "id": 250,
+    "user_name": "Ana Petrov",
+    "mail": "Ana.Petrov@example.COM",
+    "active": true,
+    "updated_at": "2024-04-18T05:23:34Z",
+    "tags": [],
+    "source": "crm"
+  },
+  {
+    "id": 101,
+    "user_name": "Sven Mensah",
+    "mail": "  Sven.Mensah@Mail.example.org",
+    "active": true,
+    "updated_at": "2024-11-24T02:47:29Z",
+    "tags": [
+      "dev",
+      "ops"
+    ],
+    "source": "signup-form"
+  },
+  {
+    "id": 52,
+    "user_name": "Emeka Mensah",
+    "mail": "Emeka.Mensah@Mail.example.org",
+    "active": true,
+    "updated_at": "2024-01-23T11:31:23Z",
+    "tags": [
+      "support"
+    ],
+    "source": "import-2023"
+  },
+  {
+    "id": 11,
+    "user_name": "Nadia Berg",
+    "mail": "  Nadia.Berg@Example.com  ",
+    "active": false,
+    "updated_at": "2024-05-18T11:45:08Z",
+    "tags": [],
+    "source": "signup-form"
+  },
+  {
+    "id": 8,
+    "user_name": "Sven Novak",
+    "mail": "Sven.Novak@Example.com",
+    "active": true,
+    "updated_at": "2024-09-27T08:42:48Z",
+    "tags": [],
+    "source": "import-2023"
+  },
+  {
+    "id": 6,
+    "user_name": "Omar Petrov",
+    "mail": " Omar.Petrov@example.COM ",
+    "updated_at": "2024-11-30T23:00:00Z",
+    "tags": null,
+    "source": "crm"
+  },
+  {
+    "id": 5,
+    "user_name": "Fatima Lima",
+    "mail": " Fatima.Lima@Mail.example.org",
+    "active": true,
+    "updated_at": "2023-06-01T00:00:00Z",
+    "tags": [
+      "ops",
+      "admin"
+    ],
+    "source": "import-2023"
+  },
+  {
+    "id": 88,
+    "user_name": "Chen Petrov",
+    "mail": " Chen.Petrov@Example.com ",
+    "active": false,
+    "updated_at": "2024-05-09T08:16:23Z",
+    "tags": [
+      "admin",
+      "support"
+    ],
+    "source": "crm"
+  },
+  {
+    "id": 1000,
+    "user_name": "Mateo Li",
+    "mail": "  Mateo.Li@example.COM ",
+    "active": false,
+    "updated_at": "2024-11-11T03:16:09Z",
+    "tags": [],
+    "source": "signup-form"
+  },
+  {
+    "id": 98,
+    "user_name": "Ximena Haddad",
+    "mail": "Ximena.Haddad@Example.com",
+    "active": true,
+    "updated_at": "2024-08-24T03:46:21Z",
+    "tags": [
+      "dev",
+      "ops",
+      "admin"
+    ],
+    "source": "crm"
+  },
+  {
+    "id": 12,
+    "user_name": "Priya Costa",
+    "mail": "\tPriya.Costa@Example.com ",
+    "active": true,
+    "updated_at": "2024-12-25T04:50:22Z",
+    "tags": [
+      "admin"
+    ],
+    "source": "crm"
+  },
+  {
+    "id": 10,
+    "user_name": "Ana Li",
+    "mail": "Ana.Li@Example.com",
+    "active": true,
+    "updated_at": "2024-04-22T05:28:37Z",
+    "tags": [
+      "ops",
+      "billing"
+    ],
+    "source": "crm"
+  },
+  {
+    "id": 98,
+    "user_name": "Ximena Novak",
+    "mail": "  Ximena.Novak@Example.com  ",
+    "active": false,
+    "updated_at": "2024-08-02T23:09:47Z",
+    "tags": [
+      "vip",
+      "support",
+      "admin"
+    ],
+    "source": "crm"
+  },
+  {
+    "id": 20,
+    "user_name": "Priya Costa",
+    "mail": "\tPriya.Costa@Mail.example.org  ",
+    "updated_at": "2024-05-04T05:57:49Z",
+    "tags": [
+      "ops"
+    ],
+    "source": "import-2023"
+  }
+]

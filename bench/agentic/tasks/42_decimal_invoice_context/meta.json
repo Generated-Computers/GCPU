@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "medium", "needs_exec": false, "summary": "symptom-only invoice report: Decimal Context(prec=6) mistaken for 2 decimal places, banker's rounding in tax, and Decimal(float) that the low precision was masking (fixing prec alone breaks the currently-correct fleet invoice)", "near_misses_checked": 4}

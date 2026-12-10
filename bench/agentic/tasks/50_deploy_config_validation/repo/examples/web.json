@@ -1,0 +1,11 @@
+{
+  "name": "web",
+  "region": "eu-west",
+  "image": {"repo": "registry.local/web", "tag": "1.4.2"},
+  "replicas": 3,
+  "servers": [
+    {"host": "web1.internal", "port": 8080, "weight": 0.5},
+    {"host": "web2.internal", "port": 8080, "weight": 0.5}
+  ],
+  "env": {"LOG_LEVEL": "info"}
+}

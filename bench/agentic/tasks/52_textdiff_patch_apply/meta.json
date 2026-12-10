@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "hard", "needs_exec": false, "summary": "add apply_patch() for unified diffs (strict hunk parsing, no-newline marker, +-3 line offset search in a fixed order, reverse) and an `apply` CLI command with --check/--reverse", "near_misses_checked": 6}

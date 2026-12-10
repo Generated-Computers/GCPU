@@ -1,0 +1,10 @@
+{"id": 1, "name": "Ada Lovelace", "role": "admin", "age": 36, "active": true, "address": {"city": "London", "zip": "N1"}, "tags": ["math"]}
+{"id": 2, "name": "Alan Turing", "role": "dev", "age": 41, "active": false, "address": {"city": "Wilmslow"}}
+{"id": 3, "name": "Grace Hopper", "role": "admin", "age": 85, "active": true, "address": {"city": "New York"}}
+{"id": 4, "name": "Linus", "role": "dev", "age": 28.5, "active": true}
+{"id": 5, "name": "Margaret Hamilton", "role": "lead", "age": null, "active": true, "address": {"city": "Boston", "zip": 2134}}
+{"id": 6, "name": "Edsger Dijkstra", "role": "dev", "age": "72", "active": false, "address": "Austin"}
+{"id": 7, "name": "Barbara Liskov", "role": "lead", "age": 84, "address": {"city": "Boston"}}
+{"id": 8, "name": "Ken O'Brien", "role": "ops", "age": 41, "active": true, "email": "ken@example.com"}
+{"id": 9, "name": "Dennis \"dmr\" Ritchie", "role": "dev", "age": 70, "active": false}
+{"id": 10, "name": "Frances Allen", "role": "Admin", "age": 88, "active": true, "address": {"city": "boston"}}

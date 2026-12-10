@@ -1,0 +1,1 @@
+{"category": "refactor", "difficulty": "hard", "needs_exec": false, "summary": "rename Client.fetch_all(page_size) -> list_items(batch_size) across package, CLI, examples, tests, docs with exact single DeprecationWarnings (stacklevel) and a TypeError for both names", "near_misses_checked": 6}

@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "hard", "needs_exec": false, "summary": "add a backtracking dependency resolver (alphabetical decision order, highest-first, full undo of abandoned choices, exact error messages) and a `resolve` CLI command", "near_misses_checked": 5}

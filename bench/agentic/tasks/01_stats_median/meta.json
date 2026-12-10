@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "easy", "needs_exec": false, "summary": "median() must sort a copy of its input"}

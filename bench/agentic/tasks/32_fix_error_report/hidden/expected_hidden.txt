@@ -1,0 +1,9 @@
+api	7
+batch jobs	3
+cache	0
+mail out	5
+TOTAL	15
+top components:
+api	4
+db	4
+smtp	4

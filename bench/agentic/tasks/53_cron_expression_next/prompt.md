@@ -1,0 +1,10 @@
+`cronlite` only understands `*` and single numbers, which is too limited for our job runner. Please extend `cronlite.parse()` (and with it `next_runs()`, `Schedule.matches()` and `python3 -m cronlite next`) to the usual cron syntax:
+
+- Each field is a comma-separated list of items. An item is `*`, a value `N`, or a range `A-B` (A <= B, both ends included). `*` and ranges may have a step `/S` (S >= 1) meaning every S-th value starting at the first one: `*/15` in the minute field is 0, 15, 30, 45 and `10-50/20` is 10, 30, 50. A step after a single value (`5/10`) is invalid.
+- Month names `jan`..`dec` and day names `sun`..`sat` (three letters, case-insensitive) can be used wherever a number is allowed in the month and day-of-week fields, also in ranges (`mon-fri`, `jan-mar`) and lists.
+- In the day-of-week field, 7 also means Sunday, e.g. `5-7` is Friday, Saturday and Sunday.
+- The whole expression may instead be a macro: `@yearly` and `@annually` (= `0 0 1 1 *`), `@monthly` (`0 0 1 * *`), `@weekly` (`0 0 * * 0`), `@daily` and `@midnight` (`0 0 * * *`), `@hourly` (`0 * * * *`). Any other expression starting with `@` raises `CronError` with the message `unknown macro '@whatever'` (the expression as given).
+- Day matching: if both the day-of-month and the day-of-week field are restricted, a day matches when EITHER of them matches (standard cron behaviour: `0 0 13 * fri` runs on every 13th and on every Friday). A field counts as restricted unless it is exactly `*`. If one of the two is `*`, only the other one decides (as now).
+- Invalid fields keep the existing message `invalid <field> field: '<text>'`, quoting the whole field as written (e.g. `invalid minute field: '5,61'`). That covers out-of-range values, reversed ranges like `5-1`, a step that is 0 or not a number, empty list items such as `1,,2`, unknown names, and names used in the wrong field (e.g. `mon` in the month field).
+
+Everything else (results strictly after `after`, the 10-year search limit, the CLI output and exit codes) stays as the README describes.

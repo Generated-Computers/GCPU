@@ -1,0 +1,3 @@
+I'd like `jobctl.durations.parse_duration()` to return a `datetime.timedelta` instead of an int number of seconds, and `format_duration()` to take a `timedelta` instead of seconds. `format_duration` should raise `TypeError` for anything that isn't a timedelta, drop fractions of a second, and still raise `ValueError` for negative durations.
+
+`parse_duration` is used all over the package, so please update every caller so that everything else behaves exactly as it does now. For example, `Job.interval`/`Job.timeout` stay whole seconds (int), `RetryPolicy.delays()` still returns float seconds, `wait_before_retry()` still sleeps for and returns int seconds, and the CLI output doesn't change. Update the tests, docstrings and README to match.

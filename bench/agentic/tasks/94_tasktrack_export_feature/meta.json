@@ -1,0 +1,1 @@
+{"category": "long-horizon", "difficulty": "hard", "needs_exec": false, "summary": "add an `export --format csv|json [--status] [--output]` command end to end: module, COMMANDS registration, tests/test_export.py, docs section, CHANGELOG Unreleased/Added", "near_misses_checked": 6}

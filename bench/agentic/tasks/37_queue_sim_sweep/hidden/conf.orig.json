@@ -1,0 +1,8 @@
+{
+  "default_profile": "normal",
+  "profiles": {
+    "normal": {"agents": 3, "arrival_rate": 0.6, "service_mean": 4.2, "callback_share": 0.10, "hours": 8, "days": 5},
+    "peak": {"agents": 4, "arrival_rate": 1.1, "service_mean": 3.4, "callback_share": 0.15, "hours": 10, "days": 5},
+    "weekend": {"agents": 2, "arrival_rate": 0.3, "service_mean": 5.0, "callback_share": 0.05, "hours": 6, "days": 2}
+  }
+}

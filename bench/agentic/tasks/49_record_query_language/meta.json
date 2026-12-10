@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "hard", "needs_exec": false, "summary": "add a --where query language (comparisons, not/and/or precedence, typed literals, missing-field and kind rules, positioned QueryError messages) to a JSON-lines record CLI", "near_misses_checked": 7}

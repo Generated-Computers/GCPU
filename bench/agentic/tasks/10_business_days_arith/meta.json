@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "hard", "needs_exec": true, "summary": "business-day add/between edge cases (negative n, n=0 on weekend, half-open and reversed ranges) + observed-holiday weekday numbers; bugs in busdays.py and holidays.py"}

@@ -1,0 +1,14 @@
+{
+  "service": {"name": "orders", "port": 8080, "debug": false, "workers": 4},
+  "db": {
+    "host": "localhost",
+    "port": 5432,
+    "name": "orders",
+    "pool": {"min": 1, "max": 10},
+    "timeout": 2.5
+  },
+  "features": {"beta": true, "audit": false},
+  "region": "us-east-1",
+  "allowed_origins": ["http://localhost:3000"],
+  "tls": null
+}

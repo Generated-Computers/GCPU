@@ -1,0 +1,26 @@
+{"sku": "SKU-100", "name": "Widget, large", "price": 35.0, "stock": 0, "tags": ["garden", "home"], "discontinued": false}
+{"sku": "SKU-107", "name": "Gadget", "price": 19.5, "stock": 0, "tags": [], "discontinued": false}
+{"sku": "SKU-114", "name": "12\" steel ruler", "price": 24.0, "stock": 0, "tags": [], "discontinued": false}
+{"sku": "SKU-121", "name": "Café mug", "price": 18.0, "stock": 205, "tags": ["tech"], "discontinued": false}
+{"sku": "SKU-128", "name": "Desk lamp", "price": 20.0, "stock": 0, "tags": ["office", "tech", "kitchen"], "discontinued": false}
+{"sku": "SKU-135", "name": "Cable organizer, 3-pack", "price": 17.0, "stock": 0, "tags": ["garden", "kitchen"], "discontinued": true}
+{"sku": "SKU-142", "name": "Notebook A5", "price": 39.0, "stock": 104, "tags": ["sale", "home"], "discontinued": false}
+{"sku": "SKU-149", "name": "Mouse pad", "price": 60.46, "stock": 0, "tags": ["office"], "discontinued": false}
+{"sku": "SKU-156", "name": "USB-C hub", "price": 21.0, "stock": 150, "tags": ["office", "kitchen"], "discontinued": false}
+{"sku": "SKU-163", "name": "Plant pot (small)", "price": 69.92, "stock": 248, "tags": [], "discontinued": true}
+{"sku": "SKU-170", "name": "Plant pot, large", "price": 7.43, "stock": 0, "tags": ["garden", "kitchen"], "discontinued": false}
+{"sku": "SKU-177", "name": "Picture frame 8\"x10\"", "price": 30.5, "stock": 158, "tags": ["tech", "home", "office"], "discontinued": false}
+{"sku": "SKU-184", "name": "Thermos 0.5 l", "price": 3.5, "stock": 141, "tags": ["garden"], "discontinued": false}
+{"sku": "SKU-191", "name": "Sticky notes", "price": 12.5, "stock": 209, "tags": ["home"], "discontinued": false}
+{"sku": "SKU-198", "name": "Water bottle", "price": 22.0, "stock": 69, "tags": ["gift", "tech", "sale"], "discontinued": false}
+{"sku": "SKU-205", "name": "Tea sampler; assorted", "price": 53.59, "stock": 162, "tags": ["office"], "discontinued": true}
+{"sku": "SKU-212", "name": "Headphone stand", "price": 27.0, "stock": 214, "tags": ["office", "kitchen"], "discontinued": false}
+{"sku": "SKU-219", "name": "Monitor riser", "price": 25.5, "stock": 0, "tags": ["office"], "discontinued": false}
+{"sku": "SKU-226", "name": "Pen set", "price": 44.0, "stock": 199, "tags": ["kitchen", "tech"], "discontinued": false}
+{"sku": "SKU-233", "name": "Doormat", "price": 17.0, "stock": 240, "tags": ["sale"], "discontinued": false}
+{"sku": "SKU-240", "name": "Coasters (set of 6)", "price": 50.0, "stock": 83, "tags": ["kitchen"], "discontinued": false}
+{"sku": "SKU-247", "name": "Wall clock", "price": 4.0, "stock": 148, "tags": [], "discontinued": false}
+{"sku": "SKU-254", "name": "Bookends", "price": 56.0, "stock": 196, "tags": ["home", "gift"], "discontinued": false}
+{"sku": "SKU-261", "name": "Laptop sleeve 14\"", "price": 43.0, "stock": 62, "tags": ["sale"], "discontinued": false}
+{"sku": "SKU-268", "name": "Ceramic vase", "price": 15.99, "stock": 0, "tags": ["home"], "discontinued": false}
+{"sku": "SKU-275", "name": "Key hook rack", "price": 88.03, "stock": 60, "tags": ["garden", "sale", "kitchen"], "discontinued": false}

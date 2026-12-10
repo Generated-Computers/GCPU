@@ -1,0 +1,14 @@
+missing_account,a.zed@corp.example
+missing_account,ana_ruiz@corp.example
+missing_account,cleo.tran@corp.example
+missing_account,olivia.evans@corp.example
+missing_account,pablo.garcia@corp.example
+missing_account,sam.jones@corp.example
+missing_account,victor.moore@corp.example
+missing_account,xavier.ortiz@corp.example
+orphan_account,_svc@corp.example
+orphan_account,ana.ruiz@corp.example
+orphan_account,ben.stone@corp.example
+orphan_account,former.ceo@corp.example
+orphan_account,svc-backup@corp.example
+orphan_account,zz.last@corp.example

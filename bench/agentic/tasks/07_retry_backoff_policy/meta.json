@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "medium", "needs_exec": false, "summary": "backoff exponent off by one, no sleep after last attempt, RetryError chaining, retry_on list normalization; bugs in policy.py and runner.py"}

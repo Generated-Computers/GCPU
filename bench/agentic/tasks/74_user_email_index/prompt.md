@@ -1,0 +1,3 @@
+`members.store.find_by_email` has become really slow now that the club database has a couple of hundred thousand members: it pulls every row of `users` into Python and compares the emails there.
+
+Please turn it into a single SQL query that SQLite can answer with an index. Add an index named `idx_users_email_lower` on `lower(email)` and have `init_db` create it. Production databases already exist, so `init_db` has to add the index to an existing database the next time it is opened (without touching the data), and it must stay safe to call repeatedly. `find_by_email` must keep behaving exactly as its docstring says (case-insensitive, surrounding whitespace ignored, same dict, lowest id wins, `None` when there's no match).

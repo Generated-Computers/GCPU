@@ -1,0 +1,17 @@
+{
+ "LICENSE.txt": "ec74c4e83d387419d1defdce3475de978f58a596ebafbfef0b590985467492eb",
+ "README.md": "c68635b4485f4175df45613890f66d6e869a7cb42bb2cb036329c049056e0a7d",
+ "assets/Splash.bmp": "f123de757a760fc66848f7c9224b2e52c7e01db886a479035d9d6a3034f46f50",
+ "assets/icons/app.ico": "3d6cf3c4f931cdac2f4ffa2ba75a94c36accdcaad3b9847e5093b369fec36676",
+ "assets/icons/tray.ico": "13995c3af9c07794932a6dc5855c0aabdb489c0cdeecd59a88de79cfd3fe4801",
+ "ci/check_paths.sh": "923b1719e8783aef7c1828e1768c25c11d5a035501967b32ffd8c0d194d33fd7",
+ "docs/CHANGES.md": "b6b390959531f729152a5480025f43835d9fd798f76882027ba5a478a9e2962a",
+ "docs/User guide.pdf": "eb01e34308b6c7ff49bae7d4b2087d87a0e4b6e2c9d8c07804bf7ad0f65cc026",
+ "installer/WinTool.iss": "05172e4e528d813341d0047dbb51679b94793a060aaab1c49ff92cb41fe429f3",
+ "scripts/Clean.bat": "6636704507564f3bc84a1ea338cb1f147f0c2b9c8b2f5a842aee2954a1ed0298",
+ "scripts/build.bat": "916147163155df3b914d64131ac9e8c7bc63f1e074a110b129cddd57c20a33b3",
+ "src/main.py": "03655cdc406e7f250f188d025c873763a008de21e12204afb3cab40ff757c086",
+ "tools/Sign.ps1": "fd7c0336e6493d5950aa9eeb0a1fbdfa3aa57529d11d868edc27ad4fe59c23c7",
+ "tools/lint.sh": "840e3702b8d99edf7823c78fc50c344ff81e8c96cfdee338628b9c93c17e0803",
+ "tools/run_tests.cmd": "10cf48b6f735def9d5e72a129d09a7ae21a1925c0ce4c6001b6bc35d6fd5e77e"
+}

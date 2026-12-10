@@ -1,0 +1,29 @@
+{
+  "users": [
+    {"id": 1, "name": "ada", "team": "web", "active": true},
+    {"id": 2, "name": "bob", "team": "data", "active": true},
+    {"id": 3, "name": "cyd", "team": "core", "active": true},
+    {"id": 4, "name": "dee", "team": "web", "active": false},
+    {"id": 5, "name": "eve", "team": "data", "active": true},
+    {"id": 6, "name": "fay", "team": "core", "active": true},
+    {"id": 7, "name": "gus", "team": "web", "active": true},
+    {"id": 8, "name": "hal", "team": "data", "active": false},
+    {"id": 9, "name": "ivy", "team": "core", "active": true}
+  ],
+  "orders": [
+    {"id": 100, "user_id": 1, "status": "open", "total": 9.5},
+    {"id": 101, "user_id": 6, "status": "paid", "total": 19.0},
+    {"id": 102, "user_id": 2, "status": "open", "total": 28.5},
+    {"id": 103, "user_id": 7, "status": "shipped", "total": 38.0},
+    {"id": 104, "user_id": 3, "status": "paid", "total": 47.5},
+    {"id": 105, "user_id": 8, "status": "open", "total": 57.0},
+    {"id": 106, "user_id": 4, "status": "cancelled", "total": 66.5},
+    {"id": 107, "user_id": 9, "status": "open", "total": 76.0},
+    {"id": 108, "user_id": 5, "status": "paid", "total": 85.5},
+    {"id": 109, "user_id": 1, "status": "open", "total": 95.0},
+    {"id": 110, "user_id": 6, "status": "shipped", "total": 104.5},
+    {"id": 111, "user_id": 2, "status": "paid", "total": 114.0},
+    {"id": 112, "user_id": 7, "status": "open", "total": 123.5},
+    {"id": 113, "user_id": 3, "status": "cancelled", "total": 133.0}
+  ]
+}

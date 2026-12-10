@@ -1,0 +1,1 @@
+{"category": "needs-exec", "difficulty": "hard", "needs_exec": true, "summary": "test suite fails after a refactor: fix six subtle regressions (negative amounts, banker vs half-up rounding, divmod split, mutable default, sort tie order) without touching tests"}

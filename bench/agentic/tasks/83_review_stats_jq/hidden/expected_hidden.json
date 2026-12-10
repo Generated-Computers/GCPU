@@ -1,0 +1,69 @@
+[
+  {
+    "reviewer": "dina",
+    "reviews": 7,
+    "approvals": 2,
+    "changes_requested": 2,
+    "prs": 5,
+    "repos": [
+      "core",
+      "mobile-app"
+    ]
+  },
+  {
+    "reviewer": "ann",
+    "reviews": 3,
+    "approvals": 2,
+    "changes_requested": 0,
+    "prs": 3,
+    "repos": [
+      "api",
+      "core",
+      "mobile-app"
+    ]
+  },
+  {
+    "reviewer": "ben",
+    "reviews": 3,
+    "approvals": 1,
+    "changes_requested": 0,
+    "prs": 3,
+    "repos": [
+      "api",
+      "core"
+    ]
+  },
+  {
+    "reviewer": "chen",
+    "reviews": 2,
+    "approvals": 1,
+    "changes_requested": 0,
+    "prs": 2,
+    "repos": [
+      "core",
+      "mobile-app"
+    ]
+  },
+  {
+    "reviewer": "fay",
+    "reviews": 2,
+    "approvals": 1,
+    "changes_requested": 0,
+    "prs": 2,
+    "repos": [
+      "api",
+      "docs"
+    ]
+  },
+  {
+    "reviewer": "gus",
+    "reviews": 2,
+    "approvals": 2,
+    "changes_requested": 0,
+    "prs": 2,
+    "repos": [
+      "core",
+      "docs"
+    ]
+  }
+]

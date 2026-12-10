@@ -1,0 +1,1 @@
+{"category": "needs-exec", "difficulty": "easy", "needs_exec": true, "summary": "run the loyalty points CLI over Jul-Nov monthly exports (excluding the December file / --until) and report the top customer, their points and the gold-tier count", "near_misses_checked": 3}

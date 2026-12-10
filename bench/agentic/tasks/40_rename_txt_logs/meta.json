@@ -1,0 +1,1 @@
+{"category": "pwsh-windows", "difficulty": "easy", "needs_exec": false, "summary": "rename *.txt under logs\\ to *.log recursively (spaces, .txt.bak trap) and write a backslash-path sorted logs\\index.txt"}

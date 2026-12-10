@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "easy", "needs_exec": false, "summary": "usernames must be unique under NFKC + casefold (ß/SS, full-width, combining accents, final sigma); fix canonical() and search()'s own lower() call site", "near_misses_checked": 5}

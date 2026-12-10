@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "hard", "needs_exec": true, "summary": "expression calculator: exponent literals (lexer), unary/** precedence and associativity (parser), floor div/mod semantics (evaluator)"}

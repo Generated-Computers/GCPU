@@ -1,0 +1,911 @@
+{
+ "summary": {
+  "tasks": 100,
+  "valid": 100,
+  "date": "2026-12-09 19:06",
+  "jail": "bench/agentic/jail_pinned.py (copy of sandbox/py/jail.py as of 2026-12-09 00:40; bwrap, no network, python3.8 stdlib)",
+  "rule": "original repo must fail test.sh; repo + solution must pass"
+ },
+ "tasks": {
+  "01_stats_median": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 4,
+   "repo_bytes": 1303,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "02_lru_cache_recency": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 5,
+   "repo_bytes": 5622,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "03_dotenv_quoted_values": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 6,
+   "repo_bytes": 6572,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "04_config_merge_isolation": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 11,
+   "repo_bytes": 7785,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "05_paginator_page_count": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 6,
+   "repo_bytes": 7559,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "06_money_rounding_allocation": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 7,
+   "repo_bytes": 8530,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "07_retry_backoff_policy": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 7,
+   "repo_bytes": 6714,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "08_build_order_false_cycle": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 9,
+   "repo_bytes": 7485,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "09_calc_python_semantics": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 9,
+   "repo_bytes": 10422,
+   "category": "py-bugfix",
+   "needs_exec": true
+  },
+  "100_kebab_case_docs": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 16,
+   "repo_bytes": 6666,
+   "category": "workspace-ops",
+   "needs_exec": false
+  },
+  "10_business_days_arith": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 8,
+   "repo_bytes": 8903,
+   "category": "py-bugfix",
+   "needs_exec": true
+  },
+  "11_tidy_dry_run": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 8,
+   "repo_bytes": 7215,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "12_report_markdown": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 11,
+   "repo_bytes": 7752,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "13_inventory_validation": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 7,
+   "repo_bytes": 5196,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "14_fetch_retry": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 10,
+   "repo_bytes": 7244,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "15_lru_ttl": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 6,
+   "repo_bytes": 5487,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "16_textpipe_plugins": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 8,
+   "repo_bytes": 7573,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "17_todo_filter_sort": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 8,
+   "repo_bytes": 7437,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "18_config_include": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 10,
+   "repo_bytes": 7878,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "19_log_summary": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 7,
+   "repo_bytes": 35539,
+   "category": "needs-exec",
+   "needs_exec": true
+  },
+  "20_ledger_regressions": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 10,
+   "repo_bytes": 11306,
+   "category": "needs-exec",
+   "needs_exec": true
+  },
+  "21_rename_calc_total": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 10,
+   "repo_bytes": 7731,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "22_move_helpers_to_util": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 10,
+   "repo_bytes": 9524,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "23_extract_formatting_helpers": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 7,
+   "repo_bytes": 4913,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "24_c_ringbuf_prefix": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 6,
+   "repo_bytes": 5564,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "25_retry_kwonly_backoff": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 9,
+   "repo_bytes": 6411,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "26_split_inventory_core": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 5,
+   "repo_bytes": 8861,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "27_service_config_update": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 7,
+   "repo_bytes": 4098,
+   "category": "config-docs",
+   "needs_exec": false
+  },
+  "28_makefile_fixes": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 13,
+   "repo_bytes": 4944,
+   "category": "config-docs",
+   "needs_exec": true
+  },
+  "29_readme_cli_options": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 6,
+   "repo_bytes": 8315,
+   "category": "config-docs",
+   "needs_exec": false
+  },
+  "30_release_version_bump": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 7,
+   "repo_bytes": 4350,
+   "category": "config-docs",
+   "needs_exec": false
+  },
+  "31_category_totals": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 4,
+   "repo_bytes": 2707,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "32_fix_error_report": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 6,
+   "repo_bytes": 6219,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "33_clean_users_json": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 2,
+   "repo_bytes": 9948,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "34_csv_to_jsonl": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 2,
+   "repo_bytes": 1378,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "35_errors_per_hour": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 3,
+   "repo_bytes": 18552,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "36_merge_customer_orders": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 3,
+   "repo_bytes": 2748,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "37_queue_sim_sweep": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 3,
+   "repo_bytes": 3054,
+   "category": "needs-exec",
+   "needs_exec": true
+  },
+  "38_find_invalid_records": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 3,
+   "repo_bytes": 33997,
+   "category": "needs-exec",
+   "needs_exec": true
+  },
+  "39_normalize_windows_paths": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 3,
+   "repo_bytes": 1527,
+   "category": "pwsh-windows",
+   "needs_exec": false
+  },
+  "40_rename_txt_logs": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 9,
+   "repo_bytes": 2006,
+   "category": "pwsh-windows",
+   "needs_exec": false
+  },
+  "41_tz_fixed_offsets": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 12,
+   "repo_bytes": 10234,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "42_decimal_invoice_context": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 12,
+   "repo_bytes": 8147,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "43_casefold_usernames": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 9,
+   "repo_bytes": 8165,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "44_conf_lexer_strings": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 11,
+   "repo_bytes": 16514,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "45_page_range_merge": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 6,
+   "repo_bytes": 4288,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "46_settings_cache_invalidation": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 12,
+   "repo_bytes": 13889,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "47_envmap_flatten_roundtrip": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 13,
+   "repo_bytes": 11325,
+   "category": "py-bugfix",
+   "needs_exec": false
+  },
+  "48_bookmarks_export_cmd": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 11,
+   "repo_bytes": 9421,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "49_record_query_language": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 12,
+   "repo_bytes": 9171,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "50_deploy_config_validation": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 10,
+   "repo_bytes": 6909,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "51_pkg_dependency_resolver": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 14,
+   "repo_bytes": 14409,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "52_textdiff_patch_apply": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 15,
+   "repo_bytes": 10904,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "53_cron_expression_next": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 11,
+   "repo_bytes": 10230,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "54_contacts_csv_import": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 9,
+   "repo_bytes": 7613,
+   "category": "py-feature",
+   "needs_exec": false
+  },
+  "55_roomcheck_perf": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 13,
+   "repo_bytes": 12031,
+   "category": "needs-exec",
+   "needs_exec": true
+  },
+  "56_shipcalc_regressions": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 18,
+   "repo_bytes": 20180,
+   "category": "needs-exec",
+   "needs_exec": true
+  },
+  "57_loyalty_top_customer": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 13,
+   "repo_bytes": 19700,
+   "category": "needs-exec",
+   "needs_exec": true
+  },
+  "58_sensor_import_bad_rows": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 8,
+   "repo_bytes": 20057,
+   "category": "needs-exec",
+   "needs_exec": true
+  },
+  "59_write_tests_slugify": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 5,
+   "repo_bytes": 4518,
+   "category": "py-tests",
+   "needs_exec": true
+  },
+  "60_write_tests_token_bucket": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 6,
+   "repo_bytes": 6057,
+   "category": "py-tests",
+   "needs_exec": true
+  },
+  "61_c_fieldcut_empty_fields": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 21,
+   "repo_bytes": 8281,
+   "category": "c-systems",
+   "needs_exec": true
+  },
+  "62_c_hashtable_tombstones": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 11,
+   "repo_bytes": 15658,
+   "category": "c-systems",
+   "needs_exec": true
+  },
+  "63_c_wrapln_width_option": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 13,
+   "repo_bytes": 7212,
+   "category": "c-systems",
+   "needs_exec": false
+  },
+  "64_c_makefile_libdeps": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 11,
+   "repo_bytes": 7887,
+   "category": "c-systems",
+   "needs_exec": true
+  },
+  "65_c_ctypes_stats_binding": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 7,
+   "repo_bytes": 4841,
+   "category": "c-systems",
+   "needs_exec": true
+  },
+  "66_c_strbuf_realloc": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 19,
+   "repo_bytes": 19962,
+   "category": "c-systems",
+   "needs_exec": true
+  },
+  "67_textkit_module_to_package": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 12,
+   "repo_bytes": 20965,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "68_rename_fetch_all_deprecation": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 17,
+   "repo_bytes": 17979,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "69_notes_global_to_di": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 12,
+   "repo_bytes": 11566,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "70_duration_returns_timedelta": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 18,
+   "repo_bytes": 13908,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "71_exporters_callbacks_to_classes": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 11,
+   "repo_bytes": 11005,
+   "category": "refactor",
+   "needs_exec": false
+  },
+  "72_sqlite_migrations_fix": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 7,
+   "repo_bytes": 10903,
+   "category": "sql-data",
+   "needs_exec": true
+  },
+  "73_sales_report_query": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 8,
+   "repo_bytes": 7957,
+   "category": "sql-data",
+   "needs_exec": true
+  },
+  "74_user_email_index": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 6,
+   "repo_bytes": 5239,
+   "category": "sql-data",
+   "needs_exec": false
+  },
+  "75_products_csv_upsert": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 8,
+   "repo_bytes": 5983,
+   "category": "sql-data",
+   "needs_exec": true
+  },
+  "76_cli_reference_generator": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 12,
+   "repo_bytes": 6887,
+   "category": "config-docs",
+   "needs_exec": true
+  },
+  "77_json_config_extends": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 15,
+   "repo_bytes": 11116,
+   "category": "config-docs",
+   "needs_exec": true
+  },
+  "78_version_bump_mixed": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 12,
+   "repo_bytes": 5366,
+   "category": "config-docs",
+   "needs_exec": false
+  },
+  "79_review_ratelimit": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 6,
+   "repo_bytes": 4460,
+   "category": "py-review",
+   "needs_exec": false
+  },
+  "80_review_orders": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 11,
+   "repo_bytes": 10951,
+   "category": "py-review",
+   "needs_exec": false
+  },
+  "81_rollup_access_logs": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 8,
+   "repo_bytes": 7109,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "82_reorder_report": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 4,
+   "repo_bytes": 3217,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "83_review_stats_jq": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 2,
+   "repo_bytes": 9352,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "84_fix_collect_csv_script": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 9,
+   "repo_bytes": 2447,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "85_reproducible_release": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 22,
+   "repo_bytes": 1649,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "86_reconcile_user_lists": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 3,
+   "repo_bytes": 992,
+   "category": "shell-data",
+   "needs_exec": false
+  },
+  "87_line_endings_text_only": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 25,
+   "repo_bytes": 1846,
+   "category": "pwsh-windows",
+   "needs_exec": false
+  },
+  "88_organize_downloads": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 38,
+   "repo_bytes": 2009,
+   "category": "pwsh-windows",
+   "needs_exec": false
+  },
+  "89_fix_build_ini_paths": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 16,
+   "repo_bytes": 2588,
+   "category": "pwsh-windows",
+   "needs_exec": false
+  },
+  "90_bisect_shipping_versions": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 17,
+   "repo_bytes": 28584,
+   "category": "investigate",
+   "needs_exec": true
+  },
+  "91_validator_false_rejects": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 4,
+   "repo_bytes": 14637,
+   "category": "investigate",
+   "needs_exec": true
+  },
+  "92_p95_latency_per_endpoint": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 4,
+   "repo_bytes": 31962,
+   "category": "investigate",
+   "needs_exec": true
+  },
+  "93_minimal_crash_lines": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 4,
+   "repo_bytes": 9753,
+   "category": "investigate",
+   "needs_exec": true
+  },
+  "94_tasktrack_export_feature": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 22,
+   "repo_bytes": 18108,
+   "category": "long-horizon",
+   "needs_exec": false
+  },
+  "95_mailer_ini_to_json": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 23,
+   "repo_bytes": 21105,
+   "category": "long-horizon",
+   "needs_exec": false
+  },
+  "96_lintkit_rule_plugin": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 29,
+   "repo_bytes": 20311,
+   "category": "long-horizon",
+   "needs_exec": false
+  },
+  "97_invoicer_triage_issues": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 27,
+   "repo_bytes": 25188,
+   "category": "long-horizon",
+   "needs_exec": false
+  },
+  "98_bugbox_priority_field": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 23,
+   "repo_bytes": 21290,
+   "category": "long-horizon",
+   "needs_exec": false
+  },
+  "99_dedupe_scans": {
+   "ok": true,
+   "original_exit": 1,
+   "solution_exit": 0,
+   "repo_files": 27,
+   "repo_bytes": 18791,
+   "category": "workspace-ops",
+   "needs_exec": false
+  }
+ }
+}

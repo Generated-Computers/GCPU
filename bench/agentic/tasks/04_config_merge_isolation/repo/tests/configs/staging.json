@@ -1,0 +1,5 @@
+{
+  "extends": "prod",
+  "app": {"workers": 4},
+  "db": {"name": "app_staging"}
+}

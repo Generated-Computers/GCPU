@@ -1,0 +1,1 @@
+{"category": "refactor", "difficulty": "medium", "needs_exec": false, "summary": "turn textkit/formatting.py into a package of 4 submodules, keeping textkit.formatting imports (incl. private helpers), __all__ and the python -m demo working", "near_misses_checked": 6}

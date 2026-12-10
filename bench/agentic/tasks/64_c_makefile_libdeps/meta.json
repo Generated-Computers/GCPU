@@ -1,0 +1,1 @@
+{"category": "c-systems", "difficulty": "medium", "needs_exec": true, "summary": "fix a lib+app Makefile: auto header deps (-MMD -MP), relink on library change, fake archive target, order-only build dir for clean/-j builds", "near_misses_checked": 5}

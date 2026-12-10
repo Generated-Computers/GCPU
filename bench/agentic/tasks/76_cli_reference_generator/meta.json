@@ -1,0 +1,1 @@
+{"category": "config-docs", "difficulty": "medium", "needs_exec": true, "summary": "write a script that regenerates the README CLI reference (exact markdown format) from argparse subcommands spread over several modules, with a --check mode, and run it", "near_misses_checked": 5}

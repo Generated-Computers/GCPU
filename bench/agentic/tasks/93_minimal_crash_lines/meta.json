@@ -1,0 +1,1 @@
+{"category": "investigate", "difficulty": "hard", "needs_exec": true, "summary": "find the unique smallest set of template lines that reproduces a KeyError in a tiny template renderer (set leaks out of a for loop; balanced blocks; one-line-at-a-time reduction keeps a useless if/endif pair)", "near_misses_checked": 6}

@@ -1,0 +1,6 @@
+{"number": "ACME-2024-017", "customer": "ACME Corp", "tax_percent": 19, "discount_percent": 2,
+ "lines": [
+  {"description": "Turbine housing", "qty": 3, "unit_price": 411522.63},
+  {"description": "Install crew (days)", "qty": 12, "unit_price": 1450.00},
+  {"description": "Freight", "qty": 1, "unit_price": 3875.50}
+ ]}

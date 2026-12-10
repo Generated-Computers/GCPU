@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "medium", "needs_exec": false, "summary": "settings cache: set/delete must invalidate the path, its ancestors and descendants (segment-wise, not string prefix), cached values must be returned as copies, Store.set must copy (cache.py + store.py)", "near_misses_checked": 5}

@@ -1,0 +1,1 @@
+{"category": "py-tests", "difficulty": "medium", "needs_exec": true, "summary": "write unittest tests for slugify()/unique_slug() covering 10 listed behaviours; graded on the pristine module (must pass) and 5 mutants (accent folding, separator collapse, whole-word truncation, -2/-3 counter, max_length with suffix) that must each fail", "near_misses_checked": 6}

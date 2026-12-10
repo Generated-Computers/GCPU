@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "hard", "needs_exec": false, "summary": "extend a cron parser to lists/ranges/steps, month and weekday names, dow 7, @macros and the dom/dow OR rule (parser + schedule), keeping exact error messages", "near_misses_checked": 5}

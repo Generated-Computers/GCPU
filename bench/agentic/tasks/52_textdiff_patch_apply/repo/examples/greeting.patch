@@ -1,0 +1,16 @@
+--- greeting_old.txt
++++ greeting_new.txt
+@@ -1,4 +1,4 @@
+-Hello,
++Hello there,
+ this is the greeting file.
+ It has several lines.
+ Line four.
+@@ -6,4 +6,5 @@
+ Line six.
+ Line seven.
+ Line eight.
+-Goodbye.
++Goodbye!
++P.S. no newline here
+\ No newline at end of file

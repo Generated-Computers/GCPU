@@ -1,0 +1,1 @@
+The partner's upload in `data/records.jsonl` has 200 payment records, and some of them don't pass our rules in `validate.py`. Please find every record for which `validate()` reports at least one problem and write their `id`s to `bad_ids.txt` in the repo root: one id per line, sorted in ascending numeric order, nothing else in the file. Don't change `validate.py` or the data file.

@@ -1,0 +1,53 @@
+# Setting up Qwen4-35B-A3B for GCPU
+
+Tested on Linux x86-64 with A100-SXM4-80GB GPUs, NVIDIA driver 570 (CUDA 12.8) and the CUDA 12.8 toolkit.
+
+## 1. Python environment
+
+vLLM 0.33 and newer ship CUDA 13 wheels only; with a CUDA 12.8 driver use vLLM 0.32.0 built for cu129:
+
+```
+python3.11 -m venv ~/gcpu-env && . ~/gcpu-env/bin/activate
+pip install vllm==0.32.0 --extra-index-url https://download.pytorch.org/whl/cu129   # pulls torch 2.13.0+cu129
+pip install -r requirements.txt
+export CUDA_HOME=/usr/local/cuda-12.8 PATH=/usr/local/cuda-12.8/bin:$PATH
+export VLLM_USE_FLASHINFER_SAMPLER=0
+```
+
+## 2. The model
+
+Download the FP8 checkpoint (60 GB) and make the view vLLM 0.32 can load. vLLM 0.32 has the model code under the name
+`qwen4_exp`; the view renames four config fields and symlinks everything else:
+
+```
+hf download Qwen/Qwen4-35B-A3B-FP8
+python scripts/make_qwen4_view.py ~/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/<rev> ~/qwen4-fp8-view
+```
+
+## 3. Build
+
+```
+make                                  # engine, RDMA server and client, agentd, host test libraries (ARCH=sm_80)
+make tokenizer MODEL=~/qwen4-fp8-view # GPU tokenizer tables (sandbox/data/qwen4.sbxt)
+make test                             # CPU tests
+```
+
+Other GPUs: `make ARCH=sm_90` (H100) or `sm_89`, `sm_86`, `sm_100`. Only A100 was tested end to end.
+
+## 4. Run
+
+```
+python sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --port 8811 --agents 8
+python sandbox/py/gcpu_console.py         # or open http://127.0.0.1:8811/console
+```
+
+Boot takes about 2 minutes (weights, graph capture). After READY the boot process is frozen (SIGSTOP) and the GPU
+runs the model, the scheduler and the agents by itself.
+
+Useful boot options (`python -m gcpu_core.boot --help`):
+- `--agentd N`, `--agentd-workers W`: agent slots and the worker blocks that run them in parallel.
+- `--spec-mtp 3`: MTP speculative decoding.
+- `--kv-block 64`: KV page packing; this is the default.
+- `--prompt-cache N`: recurrent-state checkpoints of shared prompts; the default is 4.
+- `--tenant-isolation`: no prefix sharing across client lanes.
+- `--gpu-mem F`: the fraction of GPU memory the engine takes; agentd's agents use part of the rest.

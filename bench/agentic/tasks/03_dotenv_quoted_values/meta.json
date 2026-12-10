@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "easy", "needs_exec": false, "summary": ".env parser must split on the first = and only strip # comments outside quotes (symptom-only report)"}

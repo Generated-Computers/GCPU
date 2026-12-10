@@ -1,0 +1,5 @@
+{
+  "extends": ["prod.json", "eu-overrides.json"],
+  "service": {"name": "orders-eu"},
+  "features": {"audit": true}
+}

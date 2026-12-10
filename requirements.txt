@@ -1,0 +1,14 @@
+# Tested versions (Linux x86-64, NVIDIA driver 570 / CUDA 12.8). vLLM 0.32 and torch 2.13 come as cu129 wheels.
+vllm==0.32.0
+torch==2.13.0
+torchcodec==0.16.0
+transformers==5.19.0
+numpy>=2.0
+ninja
+# front end and console
+fastapi>=0.136
+uvicorn>=0.55
+nvidia-ml-py>=13.0   # GPU panel of the console (falls back to nvidia-smi)
+pillow>=10           # console framebuffer captures (optional)
+# tests
+openai>=3.0

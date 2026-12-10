@@ -1,0 +1,1 @@
+{"category": "config-docs", "difficulty": "easy", "needs_exec": false, "summary": "bump version 2.3.1 -> 2.4.0 across setup.cfg, __init__, docs/conf.py, README and cut a Keep-a-Changelog release section"}

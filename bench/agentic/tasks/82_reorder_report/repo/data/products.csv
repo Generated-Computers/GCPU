@@ -1,0 +1,33 @@
+sku,name,supplier_id,reorder_level,target_level,discontinued
+HW-1136,"Silicone sealant, clear",S03,40,120,no
+HW-1243,Drill bit set HSS,S05,20,40,no
+HW-1045,Drywall screw 3.5x35,S02,10,40,yes
+HW-1123,"Ball valve 1/2""",S03,20,60,no
+HW-1120,PTFE tape,S03,10,40,no
+HW-1031,Wall plug 8mm (100 pcs),S02,40,120,no
+HW-1256,Jigsaw blades T101B (5),S05,40,120,no
+HW-1232,Hacksaw 300mm,S04,10,40,no
+HW-1282,Sanding discs P120 (10),S05,10,40,no
+HW-1150,"Primer, white 2.5L",S01,25,75,no
+HW-1056,"Threaded rod M8, 1m",S02,20,60,no
+HW-1139,Sink trap 40mm,S03,10,30,yes
+HW-1269,Router bit 6mm,S05,10,20,no
+HW-1174,Wood stain oak 750ml,S01,10,20,no
+HW-1095,"Wire 1.5mm2, 50m roll",S06,5,10,no
+HW-1200,Spirit level 60cm,S04,40,80,no
+HW-1218,Tape measure 5m,S04,20,60,no
+HW-1229,"Screwdriver set, 6 pcs",S04,20,80,no
+HW-1063,LED bulb E27 9W,S06,25,100,no
+HW-1020,Hex bolt M8x60,S02,25,100,no
+HW-1207,Utility knife,S04,10,40,yes
+HW-1066,Extension cord 5m,S06,20,40,no
+HW-1197,Claw hammer 450g,S04,20,60,no
+HW-1038,Washer M10 (50 pcs),S02,10,30,no
+HW-1092,Junction box IP65,S06,5,15,no
+HW-1102,"Socket, 2-gang",S06,5,15,no
+HW-1007,"Wood screws, 4x40mm (200 pcs)",S02,20,60,no
+HW-1079,Cable tie 200mm (100 pcs),S06,40,80,no
+HW-1190,Brush set (3),S01,10,30,no
+HW-1113,"Pipe 3/4"" brass elbow",S03,5,10,yes
+HW-1177,Paint roller 25cm,S01,20,60,no
+HW-1161,Masking tape 38mm,S01,40,160,no

@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "easy", "needs_exec": false, "summary": "add constructor/method input validation with exact TypeError/ValueError messages to an inventory model"}

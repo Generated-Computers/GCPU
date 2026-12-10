@@ -1,0 +1,1 @@
+`statkit.median()` returns wrong results when the input list is not already sorted, e.g. `median([3, 1, 2])` returns 1 instead of 2. It must also not reorder the caller's list. Please fix it and add a regression test to `tests/test_core.py`.

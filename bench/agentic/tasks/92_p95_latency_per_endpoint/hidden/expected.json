@@ -1,0 +1,46 @@
+{
+  "DELETE /api/orders/{id}": {
+    "count": 10,
+    "p95_ms": 204
+  },
+  "GET /api/orders/{id}": {
+    "count": 44,
+    "p95_ms": 171
+  },
+  "GET /api/orders/{id}/items": {
+    "count": 35,
+    "p95_ms": 215
+  },
+  "GET /api/products/{id}": {
+    "count": 19,
+    "p95_ms": 495
+  },
+  "GET /api/users": {
+    "count": 30,
+    "p95_ms": 342
+  },
+  "GET /api/users/{id}": {
+    "count": 56,
+    "p95_ms": 114
+  },
+  "GET /api/users/{id}/orders/{id}": {
+    "count": 23,
+    "p95_ms": 2025
+  },
+  "GET /api/v2/search": {
+    "count": 24,
+    "p95_ms": 1211
+  },
+  "POST /api/orders": {
+    "count": 23,
+    "p95_ms": 971
+  },
+  "POST /api/users": {
+    "count": 15,
+    "p95_ms": 1920
+  },
+  "POST /api/v2/reports/export": {
+    "count": 7,
+    "p95_ms": 8184
+  }
+}

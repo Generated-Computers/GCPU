@@ -1,0 +1,5 @@
+{
+  "app": {"workers": 16},
+  "db": {"host": "db.internal", "options": {"sslmode": "require"}},
+  "allowed_hosts": ["example.com", "www.example.com"]
+}

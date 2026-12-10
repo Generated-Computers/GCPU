@@ -1,0 +1,1 @@
+{"category": "py-tests", "difficulty": "medium", "needs_exec": true, "summary": "write unittest tests (with an injectable fake clock) for a TokenBucket covering 7 listed behaviours; graded on the pristine module and 5 mutants (no refill cap, strict >= boundary, cost > capacity accepted, negative wait_time, clock going backwards)", "near_misses_checked": 5}

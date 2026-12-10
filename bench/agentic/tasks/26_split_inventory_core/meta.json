@@ -1,0 +1,1 @@
+{"category": "refactor", "difficulty": "hard", "needs_exec": false, "summary": "split invent/core.py into models.py + queries.py (with a models<->queries cycle to break), keep core.py as a re-export shim"}

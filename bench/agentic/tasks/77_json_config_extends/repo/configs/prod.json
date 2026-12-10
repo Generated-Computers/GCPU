@@ -1,0 +1,8 @@
+{
+  "extends": "base.json",
+  "service": {"workers": 16},
+  "db": {"host": "db.prod.internal", "pool": {"max": 50}},
+  "features": {"beta": false},
+  "allowed_origins": ["https://shop.example.com"],
+  "tls": {"cert": "/etc/tls/orders.pem", "key": "/etc/tls/orders.key"}
+}

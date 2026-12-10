@@ -1,0 +1,2 @@
+set PYTHONIOENCODING=utf-8
+set APP_ENV=dev

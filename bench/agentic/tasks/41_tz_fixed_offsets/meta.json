@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "medium", "needs_exec": false, "summary": "fixed-offset datetime bugs in 3 files: offset sign applied only to hours, divmod formatting of negative offsets (the two cancel in round-trips), replace(tzinfo) instead of astimezone, agenda filters by the organizer's date", "near_misses_checked": 4}

@@ -1,0 +1,11 @@
+alice.martin@example.com
+  bao.nguyen@example.com
+CARLA.DIAZ@example.com
+
+eva.schmidt@example.com	
+grace.lee@example.com
+old.admin@example.com
+Alice.Martin@Example.com
+test-bot@example.com
+
+Ines.Costa@example.com

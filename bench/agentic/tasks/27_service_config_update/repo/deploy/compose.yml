@@ -1,0 +1,27 @@
+version: "3.8"
+
+services:
+  app:
+    image: registry.example.com/pagerelay:1.7.0
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - RELAY_CONFIG=/etc/pagerelay/app.ini
+      - RELAY_LOG_CONFIG=/etc/pagerelay/logging.json
+    volumes:
+      - ./config:/etc/pagerelay:ro
+    depends_on:
+      - db
+
+  db:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=relay
+      - POSTGRES_DB=relay
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+
+volumes:
+  dbdata:

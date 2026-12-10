@@ -1,0 +1,1 @@
+{"category": "config-docs", "difficulty": "medium", "needs_exec": false, "summary": "rewrite README options table to match every argparse option, its flags and its default"}

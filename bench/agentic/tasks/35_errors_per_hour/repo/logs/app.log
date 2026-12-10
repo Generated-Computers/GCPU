@@ -1,0 +1,316 @@
+2024-02-29 21:04:40,343 INFO  [auth] POST /api/orders 201 294ms
+2024-02-29 21:06:51,331 INFO  [web] recovered from ERROR state
+2024-02-29 21:09:26,104 INFO  [auth] healthcheck ok (377ms)
+2024-02-29 21:10:10,477 ERROR [cache] connection reset by peer
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 201, in handle
+    raise AppError("ERROR 1507: upstream unavailable")
+app.errors.AppError: ERROR 1507: upstream unavailable
+2024-02-29 21:10:36,826 INFO  [web] GET /api/items 200 242ms
+2024-02-29 21:12:19,906 WARN  [db] pool usage at 77%
+2024-02-29 21:14:42,772 INFO  [auth] POST /api/orders 201 592ms
+2024-02-29 21:15:22,462 INFO  [cache] healthcheck ok (844ms)
+2024-02-29 21:17:35,457 INFO  [auth] job batch-635 done
+2024-02-29 21:19:34,493 INFO  [cache] recovered from ERROR state
+2024-02-29 21:21:51,008 INFO  [web] GET /api/items 200 688ms
+2024-02-29 21:23:37,569 INFO  [web] job batch-417 done
+2024-02-29 21:24:48,021 INFO  [web] cache refresh took 599ms
+2024-02-29 21:26:04,273 INFO  [db] GET /api/items 200 683ms
+2024-02-29 21:26:44,369 CRITICAL [db] disk usage above 95%
+2024-02-29 21:27:10,500 INFO  [worker] session created uid=633
+2024-02-29 21:27:33,187 INFO  [db] session created uid=301
+2024-02-29 21:30:12,639 INFO  [web] healthcheck ok (401ms)
+2024-02-29 21:32:46,392 INFO  [cache] session created uid=175
+2024-02-29 21:34:34,012 INFO  [worker] healthcheck ok (102ms)
+2024-02-29 21:36:22,807 INFO  [cache] session created uid=864
+2024-02-29 21:38:12,556 INFO  [worker] GET /api/items 200 464ms
+2024-02-29 21:40:29,661 WARN  [auth] pool usage at 552%
+2024-02-29 21:41:31,639 INFO  [db] healthcheck ok (314ms)
+2024-02-29 21:42:21,894 INFO  [web] job batch-361 done
+2024-02-29 21:44:40,469 INFO  [db] session created uid=831
+2024-02-29 21:45:26,974 INFO  [cache] GET /api/items 200 730ms
+2024-02-29 21:48:00,226 INFO  [cache] job batch-785 done
+2024-02-29 21:49:23,186 WARN  [worker] slow request 266ms
+2024-02-29 21:50:41,944 INFO  [cache] job batch-465 done
+2024-02-29 21:51:50,095 INFO  [web] job batch-627 done
+2024-02-29 21:54:26,984 WARN  [web] pool usage at 368%
+2024-02-29 21:56:34,846 INFO  [db] healthcheck ok (816ms)
+2024-02-29 21:57:46,224 INFO  [web] session created uid=175
+2024-02-29 21:58:19,691 INFO  [auth] GET /api/items 200 85ms
+2024-02-29 22:00:19,267 INFO  [worker] session created uid=55
+2024-02-29 22:00:54,129 INFO  [web] recovered from ERROR state
+2024-02-29 22:02:43,397 ERROR [db] payment provider returned 502
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 178, in handle
+    raise AppError("ERROR 1314: upstream unavailable")
+app.errors.AppError: ERROR 1314: upstream unavailable
+2024-02-29 22:05:00,805 ERROR [cache] job batch-13 failed:
+ERROR: step 5 exited with code 2
+ERROR: remaining steps skipped
+2024-02-29 22:05:31,024 INFO  [worker] healthcheck ok (853ms)
+2024-02-29 22:07:20,421 INFO  [web] GET /api/items 200 124ms
+2024-02-29 22:09:54,217 INFO  [web] GET /api/items 200 726ms
+2024-02-29 22:11:06,167 INFO  [web] job batch-309 done
+2024-02-29 22:11:45,937 INFO  [auth] recovered from ERROR state
+2024-02-29 22:12:44,208 INFO  [auth] POST /api/orders 201 201ms
+2024-02-29 22:14:58,659 INFO  [worker] recovered from ERROR state
+2024-02-29 22:16:04,355 INFO  [db] cache refresh took 890ms
+2024-02-29 22:18:11,870 ERROR [worker] timeout after 97s
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 146, in handle
+    raise AppError("ERROR 1247: upstream unavailable")
+app.errors.AppError: ERROR 1247: upstream unavailable
+2024-02-29 22:20:40,107 ERROR [db] connection reset by peer
+2024-02-29 22:22:15,583 CRITICAL [auth] disk usage above 95%
+2024-02-29 22:23:57,119 INFO  [web] job batch-703 done
+2024-02-29 22:25:36,455 WARN  [worker] pool usage at 381%
+2024-02-29 22:27:05,334 INFO  [db] POST /api/orders 201 301ms
+2024-02-29 22:28:01,264 INFO  [db] POST /api/orders 201 634ms
+2024-02-29 22:28:49,348 INFO  [db] recovered from ERROR state
+2024-02-29 22:29:52,492 WARN  [worker] slow request 353ms
+2024-02-29 22:31:04,093 INFO  [worker] job batch-707 done
+2024-02-29 22:32:39,517 INFO  [cache] GET /api/items 200 497ms
+2024-02-29 22:34:44,654 INFO  [auth] cache refresh took 59ms
+2024-02-29 22:35:39,156 INFO  [cache] cache refresh took 579ms
+2024-02-29 22:36:17,221 INFO  [cache] POST /api/orders 201 376ms
+2024-02-29 22:37:56,805 ERROR [db] connection reset by peer
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 77, in handle
+    raise AppError("ERROR 1255: upstream unavailable")
+app.errors.AppError: ERROR 1255: upstream unavailable
+2024-02-29 22:39:48,063 INFO  [db] POST /api/orders 201 804ms
+2024-02-29 22:40:09,396 INFO  [db] healthcheck ok (58ms)
+2024-02-29 22:42:28,069 INFO  [cache] job batch-411 done
+2024-02-29 22:44:12,462 INFO  [web] recovered from ERROR state
+2024-02-29 22:44:40,078 INFO  [auth] cache refresh took 728ms
+2024-02-29 22:47:10,456 INFO  [worker] GET /api/items 200 227ms
+2024-02-29 22:48:44,810 INFO  [cache] session created uid=90
+2024-02-29 22:50:26,602 CRITICAL [cache] disk usage above 95%
+2024-02-29 22:51:35,592 INFO  [cache] job batch-842 done
+2024-02-29 22:52:14,614 INFO  [cache] POST /api/orders 201 863ms
+2024-02-29 22:53:26,360 ERROR [db] job batch-58 failed:
+ERROR: step 2 exited with code 3
+ERROR: remaining steps skipped
+2024-02-29 22:54:56,583 ERROR [db] job batch-69 failed:
+ERROR: step 3 exited with code 3
+ERROR: remaining steps skipped
+2024-02-29 22:56:54,062 INFO  [worker] cache refresh took 220ms
+2024-02-29 22:57:39,827 INFO  [web] cache refresh took 19ms
+2024-02-29 22:59:22,659 INFO  [db] GET /api/items 200 189ms
+2024-02-29 23:01:06,156 WARN  [cache] pool usage at 438%
+2024-02-29 23:02:11,174 INFO  [cache] healthcheck ok (854ms)
+2024-02-29 23:03:09,055 INFO  [cache] session created uid=710
+2024-02-29 23:05:09,027 INFO  [auth] GET /api/items 200 145ms
+2024-02-29 23:07:06,881 INFO  [cache] session created uid=629
+2024-02-29 23:08:45,556 INFO  [db] GET /api/items 200 892ms
+2024-02-29 23:09:08,361 INFO  [db] session created uid=882
+2024-02-29 23:09:53,528 INFO  [worker] job batch-547 done
+2024-02-29 23:12:10,064 INFO  [db] recovered from ERROR state
+2024-02-29 23:12:42,310 WARN  [db] pool usage at 471%
+2024-02-29 23:13:58,048 WARN  [cache] pool usage at 435%
+2024-02-29 23:15:50,309 INFO  [web] healthcheck ok (386ms)
+2024-02-29 23:16:34,049 INFO  [web] POST /api/orders 201 649ms
+2024-02-29 23:17:00,903 INFO  [worker] healthcheck ok (343ms)
+2024-02-29 23:17:25,807 INFO  [auth] POST /api/orders 201 82ms
+2024-02-29 23:19:20,457 ERROR [web] payment provider returned 502
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 21, in handle
+    raise AppError("ERROR 1577: upstream unavailable")
+app.errors.AppError: ERROR 1577: upstream unavailable
+2024-02-29 23:20:23,041 INFO  [web] job batch-261 done
+2024-02-29 23:21:17,503 INFO  [cache] POST /api/orders 201 489ms
+2024-02-29 23:22:17,582 INFO  [cache] GET /api/items 200 688ms
+2024-02-29 23:24:51,724 INFO  [worker] session created uid=275
+2024-02-29 23:27:06,811 WARN  [worker] pool usage at 190%
+2024-02-29 23:29:30,213 INFO  [cache] GET /api/items 200 518ms
+2024-02-29 23:31:46,839 INFO  [web] job batch-738 done
+2024-02-29 23:33:51,606 INFO  [db] POST /api/orders 201 183ms
+2024-02-29 23:34:39,087 WARN  [web] slow request 18ms
+2024-02-29 23:37:19,332 INFO  [cache] cache refresh took 691ms
+2024-02-29 23:38:06,392 INFO  [worker] job batch-14 done
+2024-02-29 23:40:36,201 WARN  [cache] pool usage at 59%
+2024-02-29 23:43:02,803 WARN  [db] pool usage at 323%
+2024-02-29 23:44:51,804 INFO  [cache] job batch-612 done
+2024-02-29 23:45:52,454 INFO  [worker] cache refresh took 253ms
+2024-02-29 23:47:17,848 CRITICAL [cache] disk usage above 95%
+2024-02-29 23:48:15,781 INFO  [db] cache refresh took 268ms
+2024-02-29 23:49:49,605 INFO  [auth] POST /api/orders 201 788ms
+2024-02-29 23:51:39,762 INFO  [worker] POST /api/orders 201 89ms
+2024-02-29 23:53:12,113 INFO  [worker] cache refresh took 697ms
+2024-02-29 23:54:27,024 ERROR [auth] unhandled exception in handler
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 231, in handle
+    raise AppError("ERROR 1375: upstream unavailable")
+app.errors.AppError: ERROR 1375: upstream unavailable
+2024-02-29 23:56:54,363 WARN  [web] slow request 123ms
+2024-02-29 23:59:22,244 INFO  [worker] POST /api/orders 201 857ms
+2024-03-01 00:01:23,796 INFO  [cache] session created uid=742
+2024-03-01 00:03:05,179 INFO  [cache] cache refresh took 206ms
+2024-03-01 00:04:10,855 INFO  [cache] GET /api/items 200 102ms
+2024-03-01 00:04:58,018 INFO  [db] POST /api/orders 201 29ms
+2024-03-01 00:06:02,355 INFO  [auth] session created uid=226
+2024-03-01 00:06:25,079 INFO  [cache] cache refresh took 517ms
+2024-03-01 00:07:01,931 WARN  [web] slow request 634ms
+2024-03-01 00:09:21,224 INFO  [db] job batch-49 done
+2024-03-01 00:11:32,220 INFO  [worker] healthcheck ok (559ms)
+2024-03-01 00:11:58,694 INFO  [auth] recovered from ERROR state
+2024-03-01 00:12:23,585 INFO  [auth] POST /api/orders 201 405ms
+2024-03-01 00:14:57,380 INFO  [auth] recovered from ERROR state
+2024-03-01 00:16:28,485 INFO  [db] session created uid=876
+2024-03-01 00:16:56,179 INFO  [db] session created uid=491
+2024-03-01 00:17:59,232 WARN  [worker] pool usage at 3%
+2024-03-01 00:18:38,975 INFO  [cache] healthcheck ok (444ms)
+2024-03-01 00:20:15,106 INFO  [auth] GET /api/items 200 537ms
+2024-03-01 00:22:19,060 ERROR [worker] payment provider returned 502
+2024-03-01 00:24:39,869 INFO  [db] job batch-121 done
+2024-03-01 00:26:17,868 INFO  [web] cache refresh took 829ms
+2024-03-01 00:27:10,399 INFO  [auth] session created uid=136
+2024-03-01 00:28:55,217 INFO  [db] GET /api/items 200 854ms
+2024-03-01 00:30:36,225 INFO  [web] GET /api/items 200 46ms
+2024-03-01 00:32:53,294 ERROR [db] connection reset by peer
+2024-03-01 00:34:52,658 WARN  [cache] retrying upstream call (attempt 794)
+2024-03-01 00:37:01,364 WARN  [auth] slow request 181ms
+2024-03-01 00:38:56,618 INFO  [cache] recovered from ERROR state
+2024-03-01 00:40:06,957 WARN  [db] pool usage at 584%
+2024-03-01 00:42:40,491 WARN  [db] pool usage at 202%
+2024-03-01 00:44:44,618 INFO  [worker] GET /api/items 200 6ms
+2024-03-01 00:46:08,762 INFO  [worker] GET /api/items 200 29ms
+2024-03-01 00:46:29,070 ERROR [auth] timeout after 88s
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 96, in handle
+    raise AppError("ERROR 1580: upstream unavailable")
+app.errors.AppError: ERROR 1580: upstream unavailable
+2024-03-01 02:09:47,004 WARN  [db] pool usage at 662%
+2024-03-01 02:10:55,225 ERROR [auth] timeout after 11s
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 75, in handle
+    raise AppError("ERROR 1903: upstream unavailable")
+app.errors.AppError: ERROR 1903: upstream unavailable
+2024-03-01 02:13:17,392 INFO  [web] job batch-680 done
+2024-03-01 02:14:33,356 INFO  [auth] cache refresh took 541ms
+2024-03-01 02:15:42,870 ERROR [db] connection reset by peer
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 124, in handle
+    raise AppError("ERROR 1854: upstream unavailable")
+app.errors.AppError: ERROR 1854: upstream unavailable
+2024-03-01 02:16:30,320 ERROR [db] unhandled exception in handler
+2024-03-01 02:17:20,331 ERROR [web] unhandled exception in handler
+2024-03-01 02:19:04,444 INFO  [web] cache refresh took 847ms
+2024-03-01 02:19:39,824 INFO  [db] healthcheck ok (325ms)
+2024-03-01 02:21:46,171 INFO  [worker] healthcheck ok (463ms)
+2024-03-01 02:22:09,204 WARN  [web] retrying upstream call (attempt 677)
+2024-03-01 02:22:53,051 WARN  [auth] retrying upstream call (attempt 356)
+2024-03-01 02:24:20,237 ERROR [auth] timeout after 37s
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 200, in handle
+    raise AppError("ERROR 1485: upstream unavailable")
+app.errors.AppError: ERROR 1485: upstream unavailable
+2024-03-01 02:26:57,042 INFO  [web] recovered from ERROR state
+2024-03-01 02:27:58,165 ERROR [web] job batch-48 failed:
+ERROR: step 4 exited with code 3
+ERROR: remaining steps skipped
+2024-03-01 02:29:23,908 INFO  [auth] healthcheck ok (426ms)
+2024-03-01 02:30:42,390 ERROR [auth] payment provider returned 502
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 233, in handle
+    raise AppError("ERROR 1081: upstream unavailable")
+app.errors.AppError: ERROR 1081: upstream unavailable
+2024-03-01 02:31:40,194 INFO  [worker] cache refresh took 808ms
+2024-03-01 02:33:33,946 ERROR [cache] connection reset by peer
+2024-03-01 02:35:47,883 ERROR [auth] payment provider returned 502
+2024-03-01 02:37:58,066 ERROR [cache] timeout after 61s
+2024-03-01 02:38:33,510 INFO  [cache] GET /api/items 200 142ms
+2024-03-01 02:41:08,017 ERROR [web] job batch-52 failed:
+ERROR: step 4 exited with code 1
+ERROR: remaining steps skipped
+2024-03-01 02:43:15,140 INFO  [worker] GET /api/items 200 334ms
+2024-03-01 02:43:58,895 INFO  [web] session created uid=245
+2024-03-01 02:44:39,863 ERROR [worker] connection reset by peer
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 245, in handle
+    raise AppError("ERROR 1820: upstream unavailable")
+app.errors.AppError: ERROR 1820: upstream unavailable
+2024-03-01 02:47:18,454 INFO  [web] session created uid=260
+2024-03-01 02:48:22,469 ERROR [worker] job batch-61 failed:
+ERROR: step 3 exited with code 2
+ERROR: remaining steps skipped
+2024-03-01 02:50:19,935 ERROR [worker] payment provider returned 502
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 34, in handle
+    raise AppError("ERROR 1640: upstream unavailable")
+app.errors.AppError: ERROR 1640: upstream unavailable
+2024-03-01 02:52:10,028 WARN  [auth] retrying upstream call (attempt 887)
+2024-03-01 02:53:26,820 INFO  [db] healthcheck ok (289ms)
+2024-03-01 02:55:16,103 CRITICAL [db] disk usage above 95%
+2024-03-01 02:57:18,889 INFO  [cache] GET /api/items 200 603ms
+2024-03-01 02:59:58,951 WARN  [worker] slow request 371ms
+2024-03-01 03:01:05,028 INFO  [web] healthcheck ok (767ms)
+2024-03-01 03:02:55,330 INFO  [cache] GET /api/items 200 547ms
+2024-03-01 03:03:55,754 INFO  [cache] cache refresh took 896ms
+2024-03-01 03:06:04,074 INFO  [db] cache refresh took 599ms
+2024-03-01 03:07:23,681 INFO  [cache] POST /api/orders 201 193ms
+2024-03-01 03:08:49,087 INFO  [worker] job batch-854 done
+2024-03-01 03:09:26,404 INFO  [worker] healthcheck ok (450ms)
+2024-03-01 03:10:01,399 INFO  [cache] GET /api/items 200 748ms
+2024-03-01 03:10:49,460 INFO  [auth] cache refresh took 633ms
+2024-03-01 03:12:17,063 INFO  [db] GET /api/items 200 122ms
+2024-03-01 03:12:40,008 CRITICAL [cache] disk usage above 95%
+2024-03-01 03:14:14,897 INFO  [worker] healthcheck ok (327ms)
+2024-03-01 03:15:28,002 INFO  [web] session created uid=155
+2024-03-01 03:17:51,300 WARN  [worker] retrying upstream call (attempt 27)
+2024-03-01 03:19:48,788 INFO  [db] POST /api/orders 201 239ms
+2024-03-01 03:21:16,369 WARN  [cache] pool usage at 452%
+2024-03-01 03:22:49,712 INFO  [worker] GET /api/items 200 240ms
+2024-03-01 03:23:33,833 INFO  [db] job batch-449 done
+2024-03-01 03:24:51,429 INFO  [web] GET /api/items 200 321ms
+2024-03-01 03:26:06,399 INFO  [worker] healthcheck ok (69ms)
+2024-03-01 03:28:32,779 INFO  [auth] cache refresh took 811ms
+2024-03-01 03:31:02,312 INFO  [db] POST /api/orders 201 513ms
+2024-03-01 03:33:30,421 WARN  [worker] retrying upstream call (attempt 61)
+2024-03-01 03:35:23,181 INFO  [web] session created uid=558
+2024-03-01 03:36:50,602 INFO  [auth] healthcheck ok (554ms)
+2024-03-01 03:37:53,550 INFO  [auth] GET /api/items 200 46ms
+2024-03-01 03:39:34,270 INFO  [cache] job batch-700 done
+2024-03-01 03:41:02,231 INFO  [db] session created uid=93
+2024-03-01 03:42:57,946 INFO  [worker] GET /api/items 200 149ms
+2024-03-01 03:44:47,603 INFO  [cache] recovered from ERROR state
+2024-03-01 03:45:20,606 WARN  [web] pool usage at 182%
+2024-03-01 03:46:22,353 INFO  [db] POST /api/orders 201 2ms
+2024-03-01 03:47:27,046 INFO  [cache] job batch-646 done
+2024-03-01 03:49:48,455 INFO  [worker] GET /api/items 200 349ms
+2024-03-01 03:52:26,992 WARN  [worker] retrying upstream call (attempt 15)
+2024-03-01 03:54:56,471 WARN  [db] pool usage at 229%
+2024-03-01 03:56:12,440 INFO  [db] job batch-746 done
+2024-03-01 03:57:22,348 INFO  [db] job batch-866 done
+2024-03-01 03:59:05,724 INFO  [web] healthcheck ok (67ms)
+2024-03-01 04:01:28,526 INFO  [web] cache refresh took 278ms
+2024-03-01 04:02:01,068 INFO  [worker] session created uid=102
+2024-03-01 04:03:42,750 INFO  [db] session created uid=681
+2024-03-01 04:04:53,446 WARN  [worker] slow request 679ms
+2024-03-01 04:05:48,523 INFO  [auth] POST /api/orders 201 858ms
+2024-03-01 04:07:30,837 INFO  [db] session created uid=517
+2024-03-01 04:08:06,464 INFO  [web] cache refresh took 175ms
+2024-03-01 04:10:06,100 INFO  [worker] GET /api/items 200 345ms
+2024-03-01 04:12:17,374 INFO  [worker] healthcheck ok (394ms)
+2024-03-01 04:14:37,547 INFO  [web] POST /api/orders 201 731ms
+2024-03-01 04:17:08,429 ERROR [web] payment provider returned 502
+Traceback (most recent call last):
+  File "/srv/app/handlers.py", line 132, in handle
+    raise AppError("ERROR 1801: upstream unavailable")
+app.errors.AppError: ERROR 1801: upstream unavailable
+2024-03-01 04:17:54,100 INFO  [cache] session created uid=860
+2024-03-01 04:18:34,306 INFO  [cache] GET /api/items 200 284ms
+2024-03-01 04:20:28,091 INFO  [worker] POST /api/orders 201 386ms
+2024-03-01 04:23:01,014 INFO  [db] job batch-255 done
+2024-03-01 04:24:21,767 INFO  [cache] recovered from ERROR state
+2024-03-01 04:26:24,387 INFO  [auth] GET /api/items 200 680ms
+2024-03-01 04:28:16,768 INFO  [db] session created uid=767
+2024-03-01 04:29:37,041 INFO  [auth] healthcheck ok (764ms)
+2024-03-01 04:30:31,900 INFO  [cache] healthcheck ok (773ms)
+2024-03-01 04:32:35,364 INFO  [auth] job batch-51 done
+2024-03-01 04:34:52,446 INFO  [cache] POST /api/orders 201 352ms
+2024-03-01 04:36:31,513 INFO  [web] healthcheck ok (781ms)
+2024-03-01 04:38:42,369 WARN  [cache] pool usage at 515%
+2024-03-01 04:39:34,588 INFO  [worker] healthcheck ok (58ms)
+2024-03-01 04:40:08,663 WARN  [web] pool usage at 621%
+2024-03-01 04:40:38,102 INFO  [cache] cache refresh took 874ms

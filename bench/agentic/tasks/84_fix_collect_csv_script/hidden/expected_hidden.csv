@@ -1,0 +1,13 @@
+date,store,sku,qty,note,source
+2024-03-01,a,X-1,1,upper A,A.csv
+2024-03-06,lab,X-7,7,R&D samples,R&D/q1 report.csv
+2024-03-06,lab,X-8,8,tab	here,R&D/q1 report.csv
+2024-03-02,a b,X-2,2,space,a b.csv
+2024-03-02,a b,X-3,3,  two spaces around  ,a b.csv
+2024-03-03,a-b,X-4,4,dash,a-b.csv
+2024-03-04,a,X-5,5,C:\temp\new\a.txt,a.csv
+2024-03-05,a,X-6,6,see * and ? and [ab],a/x.csv
+2024-03-08,deep,X-10,10,blank line before,deep/er/nested dir/x.csv
+2024-03-08,deep,X-11,11,and no newline after,deep/er/nested dir/x.csv
+2024-03-07,old,X-9,9,it's fine,it's/old one.csv
+2024-03-09,zz,X-12,12,trailing blank line follows,zz/end blank.csv

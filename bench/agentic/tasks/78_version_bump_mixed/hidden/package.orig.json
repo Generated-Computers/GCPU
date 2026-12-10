@@ -1,0 +1,16 @@
+{
+  "name": "meshtool-web",
+  "version": "1.8.2",
+  "private": true,
+  "description": "Browser viewer for meshtool reports",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite"
+  },
+  "dependencies": {
+    "three": "^0.158.0"
+  },
+  "devDependencies": {
+    "vite": "^5.0.0"
+  }
+}

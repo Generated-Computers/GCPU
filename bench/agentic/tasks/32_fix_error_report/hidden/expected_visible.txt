@@ -1,0 +1,9 @@
+auth	4
+billing	0
+edge proxy	6
+worker 2	4
+TOTAL	14
+top components:
+db	3
+proxy	3
+queue	3

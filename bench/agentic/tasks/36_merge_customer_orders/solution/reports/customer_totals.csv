@@ -1,0 +1,21 @@
+customer_id,name,paid_orders,paid_total
+C118,Nordic Supplies,7,1403.38
+C065,Maple & Co,5,1126.43
+C103,"O'Neil & Sons, Ltd.",4,941.40
+C008,"Smith, Jane",2,757.68
+C032,Delta Repairs,4,743.05
+C113,Green Valley Farm,3,611.52
+C043,Acme Corp,3,579.44
+C001,Okafor Logistics,2,535.40
+C003,Bluebird Bakery,2,518.06
+C011,Riverside Dental,2,469.28
+C102,Café Lumière,4,451.09
+C037,Tanaka Trading,2,325.79
+C035,Harbor Books,2,200.00
+C094,Ivanova Design,2,200.00
+C023,Sunrise Yoga,1,179.50
+C117,Zhang Wei,1,64.44
+C047,Atlas Movers,0,0.00
+C056,Pine Street Deli,0,0.00
+C081,"Kowalski, Piotr",0,0.00
+C084,Quartz Labs,0,0.00

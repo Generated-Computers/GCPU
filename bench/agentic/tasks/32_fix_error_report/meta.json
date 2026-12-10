@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "medium", "needs_exec": false, "summary": "fix a bash log report: word-splitting on spaces, grep -c under set -e, wrong awk field, tie order, level match"}

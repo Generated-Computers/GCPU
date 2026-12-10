@@ -1,0 +1,1 @@
+{"category": "needs-exec", "difficulty": "medium", "needs_exec": true, "summary": "write a log-summary script (mixed ms/s latencies, malformed lines, query strings, nearest-rank p95) and record its exact output in RESULTS.md"}

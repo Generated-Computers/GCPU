@@ -1,0 +1,5 @@
+{"id": 1, "title": "Crash when the database file is empty", "status": "closed", "assignee": "dana", "labels": ["bug"]}
+{"id": 2, "title": "Add a --json flag to list", "status": "closed", "assignee": "lee", "labels": ["feature"]}
+{"id": 3, "title": "Titles with tabs are stored verbatim", "status": "open", "assignee": null, "labels": ["bug", "validation"]}
+{"id": 4, "title": "Document the BUGBOX_DB variable", "status": "open", "assignee": "lee", "labels": ["docs"]}
+{"id": 5, "title": "Support priorities", "status": "open", "assignee": "dana", "labels": ["feature"]}

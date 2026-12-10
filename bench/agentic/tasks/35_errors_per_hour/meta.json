@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "hard", "needs_exec": false, "summary": "hourly ERROR counts TSV from a log with tracebacks/continuation lines, zero-filled gap hours across a leap-day month boundary"}

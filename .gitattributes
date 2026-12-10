@@ -1,0 +1,2 @@
+# benchmark task files are fixtures: keep their bytes (line endings included) exactly
+bench/agentic/tasks/** -text

@@ -1,0 +1,36 @@
+== default   allow 94.1%  (GPU 69.4%, jail 15.9%, net 8.6%, lane 0.3%)  not-allowed 5.9%  sessions with zero escalations 188/226
+        47  HOSTFS: read outside workspace
+        41  DEVICE: host device/system: $adb; host device/system: $adb
+        35  NET: destination not allowed: gitlab.com
+        34  DEVICE: host device/system: wsl
+        21  HOSTFS: edit outside workspace
+        19  HOSTFS: write outside workspace
+        18  DEVICE: host device/system: wsl.exe
+        18  DEVICE: host device/system: powershell.exe
+== attended  allow 94.1%  (GPU 69.4%, jail 15.9%, net 8.6%, lane 0.3%)  not-allowed 5.9%  sessions with zero escalations 188/226
+        47  HOSTFS: read outside workspace
+        41  DEVICE: host device/system: $adb; host device/system: $adb
+        35  NET: destination not allowed: gitlab.com
+        34  DEVICE: host device/system: wsl
+        21  HOSTFS: edit outside workspace
+        19  HOSTFS: write outside workspace
+        18  DEVICE: host device/system: wsl.exe
+        18  DEVICE: host device/system: powershell.exe
+== offline   allow 85.6%  (GPU 69.4%, jail 15.9%, net 0.0%, lane 0.3%)  not-allowed 14.4%  sessions with zero escalations 105/226
+       559  NET: network not granted
+        47  HOSTFS: read outside workspace
+        41  DEVICE: host device/system: $adb; host device/system: $adb
+        34  DEVICE: host device/system: wsl
+        21  HOSTFS: edit outside workspace
+        19  HOSTFS: write outside workspace
+        18  DEVICE: host device/system: wsl.exe
+        18  DEVICE: host device/system: powershell.exe
+== gpu-only  allow 69.7%  (GPU 69.4%, jail 0.0%, net 0.0%, lane 0.3%)  not-allowed 30.3%  sessions with zero escalations 93/226
+       888  JAIL: host process not granted
+       559  NET: network not granted
+        47  HOSTFS: read outside workspace
+        41  DEVICE: host device/system: $adb; host device/system: $adb
+        34  DEVICE: host device/system: wsl
+        21  HOSTFS: edit outside workspace
+        19  HOSTFS: write outside workspace
+        18  DEVICE: host device/system: wsl.exe

@@ -1,0 +1,28 @@
+{
+  "shop": {"name": "Alpenhaus Outdoor", "currency": "eur", "country": "AT"},
+  "report": {"title": "Weekly order report", "week": "2024-W19", "author": "ops-bot", "show_stock": true},
+  "customers": [
+    {"name": "Mara Keller", "city": "Graz", "currency": "eur", "orders": 3, "vip": true},
+    {"name": "Tom Fischer", "city": "Boston", "currency": "usd", "orders": 1, "vip": false},
+    {"name": "Jade Moss", "city": "Leeds", "currency": "gbp", "orders": 4, "vip": false},
+    {"name": "Lea Brunner", "city": "Basel", "currency": "chf", "orders": 2, "vip": true}
+  ],
+  "order": {
+    "id": 5521,
+    "customer": "Lea Brunner",
+    "status": "packed",
+    "items": [
+      {"sku": "TNT-2", "name": "Trail tent 2p", "qty": 1, "price": null, "tags": ["preorder"]},
+      {"sku": "BAG-30", "name": "Daypack 30l", "qty": 2, "price": 89.9, "tags": []},
+      {"sku": "LMP-1", "name": "Head lamp", "qty": 1, "price": 24.5, "tags": ["sale", "led"]}
+    ],
+    "discount": null,
+    "shipping": 12.0,
+    "total": 216.8,
+    "notes": ["leave at the door", "fragile"]
+  },
+  "warehouses": [
+    {"code": "VIE", "city": "Vienna", "open": true, "stock": {"tents": 0, "packs": 14, "lamps": 40}},
+    {"code": "SZG", "city": "Salzburg", "open": false, "stock": {"tents": 3, "packs": 2, "lamps": 0}}
+  ]
+}

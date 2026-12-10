@@ -1,0 +1,5 @@
+{
+  "region": "eu-west-1",
+  "db": {"host": "db.eu.internal"},
+  "gdpr": {"retention_days": 30, "dpo_email": "dpo@example.eu"}
+}

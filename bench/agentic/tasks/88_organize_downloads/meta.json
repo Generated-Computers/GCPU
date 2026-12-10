@@ -1,0 +1,1 @@
+{"category": "pwsh-windows", "difficulty": "medium", "needs_exec": false, "summary": "sort Downloads\\ into Finance/Documents/Pictures/Installers/Archives by case-insensitive rules with Windows-style (2)/(3) collision names, ordinal processing order and a backslash-path CSV log", "near_misses_checked": 5}

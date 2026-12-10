@@ -1,0 +1,9 @@
+Hello,
+this is the greeting file.
+It has several lines.
+Line four.
+Line five.
+Line six.
+Line seven.
+Line eight.
+Goodbye.

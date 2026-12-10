@@ -1,0 +1,6 @@
+{
+  "extends": "../base.json",
+  "service": {"debug": true, "workers": 1},
+  "db": {"pool": null, "name": "orders_dev"},
+  "features": {"beta": true, "new_checkout": true}
+}

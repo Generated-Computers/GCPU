@@ -1,0 +1,24 @@
+2024-06-01T08:05:37Z WARN billing slow response
+2024-06-01T08:10:34Z INFO billing cache hit
+2024-06-01T08:14:41Z INFO db user login
+2024-06-01T08:19:19Z INFO billing request ok
+2024-06-01T08:19:37Z INFO billing job finished
+2024-06-01T08:22:51Z INFO billing job started
+2024-06-01T08:24:06Z DEBUG db conn pool stats
+2024-06-01T08:26:44Z WARN billing retrying request
+2024-06-01T08:32:45Z INFO db heartbeat
+2024-06-01T08:34:51Z DEBUG billing payload size 512
+2024-06-01T08:40:52Z DEBUG billing conn pool stats
+2024-06-01T08:42:15Z INFO billing cache hit
+2024-06-01T08:42:44Z INFO billing cache hit
+2024-06-01T08:46:24Z INFO billing cache hit
+2024-06-01T08:47:12Z INFO db job finished
+2024-06-01T08:47:19Z INFO billing job finished
+2024-06-01T08:53:14Z WARN billing queue depth high
+2024-06-01T08:59:51Z INFO db request ok
+2024-06-01T09:02:20Z INFO billing cache hit
+2024-06-01T09:04:59Z WARN billing retrying request
+2024-06-01T09:09:32Z WARN billing retrying request
+2024-06-01T09:12:43Z INFO billing job started
+2024-06-01T09:17:38Z INFO billing request ok
+2024-06-01T09:22:31Z DEBUG db conn pool stats

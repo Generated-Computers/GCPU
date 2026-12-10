@@ -1,0 +1,1 @@
+{"category": "py-feature", "difficulty": "medium", "needs_exec": false, "summary": "add retries with exponential backoff (injectable sleep) to an HTTP client and --retries/--backoff CLI flags"}

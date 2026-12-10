@@ -1,0 +1,1 @@
+{"category": "pwsh-windows", "difficulty": "easy", "needs_exec": false, "summary": "fix Windows paths in a CRLF build.ini for Linux CI: forward slashes, no .\\, exact on-disk case, keep spacing/comments/CRLF and non-path backslash values", "near_misses_checked": 4}

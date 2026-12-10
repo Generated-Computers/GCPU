@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "easy", "needs_exec": false, "summary": "left-join customers with paid orders into a sorted totals CSV (quoted names, ties, unknown ids ignored)"}

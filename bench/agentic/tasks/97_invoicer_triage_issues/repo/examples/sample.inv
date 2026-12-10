@@ -1,0 +1,11 @@
+# Sample invoice (format: docs/format.md)
+invoice: INV-2024-031
+customer: Northwind Traders
+date: 2024-03-04
+currency: EUR
+tax: 19%
+
+3 x Widget, blue @ 19.99
+2 x Gadget @ 5.00 -10%
+1.5 x Consulting hours @ 80.00
+1 x Shipping @ 7.90 [exempt]

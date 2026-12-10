@@ -1,0 +1,85 @@
+{
+ "present": {
+  "scans/2022-01-05 batch/w2 summary.pdf": "8e4b550b652794d5e38015b6c2e05c71da58596a07b1c923537eae73ced6def9",
+  "scans/2023-01-14 invoice ACME.pdf": "d609cf8a1419a010c83055ea375c3ce051037109241879e3dc11188a271fc659",
+  "scans/Old/statement.pdf": "fd1b7c13d68666e3dd8c575cfd222bc29a02d2d76b87690c2e97cc8f3ca4f8c5",
+  "scans/archive/contract_2021-06-30.pdf": "170d78ea5e3883979ff6d13db60db706af64ceb40afa3c2631f9b50ac6b96c9d",
+  "scans/contract_2021-06-30.pdf": "073b82d1fb9c25da16f3e97f5da708ab1e079405e8ef622e95f7b53e2fcc1ca8",
+  "scans/id-card-2020-02-02.jpg": "f0ce7d682505da62d027fb28a4065abafed87310f47eb36867d09cf9921f9f2a",
+  "scans/inbox/scan_2023-01-14_0002.pdf": "bd7e1a0fb6b3085d674fa7cb1b6df97565e7938d793c85101cbd01e44a25f6b0",
+  "scans/mail/letter.pdf": "7129aef76b212392ffd0270250e6ae0dfab6b8e2dcafd42cf9fd762a1aa50c2f",
+  "scans/mail/postcard.jpg": "16e6e709c3edc1432c96b4ccb86c759df576762386e6a7cbc56235ce2f7338c5",
+  "scans/phone/IMG 2022-11-05 dinner.jpg": "3f9dbc48d3ce5ced5cd198fd67456c0ba0d2c716ccb51cf90718680e19a04535",
+  "scans/phone/receipt-2022-10-30.jpg": "9e672dc6ae1edf9896d577a85b932bc3bf04afe437e2be9d33d52ae24696f7df",
+  "scans/photo 2023-03-01.jpg": "984db80e20a6f46731937ed0abaf8450880c299b47256233f6d39307c398846a",
+  "scans/scan 2023-02-10.pdf": "281ca7cf6550ca4808a5159873f750cf3be13785e2aec6b9686827f3af003a08",
+  "scans/tax form 2022-03-01.pdf": "d499e21157ea18b73eff00c321a905e92e1bddf9150c6c11afd43693ecdfb7ed"
+ },
+ "absent": [
+  "scans/2022-01-05 batch/tax form.pdf",
+  "scans/IMG_20230105.jpg",
+  "scans/contract_2021-06-30 (1).pdf",
+  "scans/inbox/scan_2023-01-14_0001.pdf",
+  "scans/invoice ACME (copy).pdf",
+  "scans/mail/letter-copy.pdf",
+  "scans/new/statement.pdf",
+  "scans/phone/IMG 2022-11-02 receipt.jpg",
+  "scans/post/letter.pdf",
+  "scans/receipt-2022-11-02.jpg",
+  "scans/scan 2023-10-02.pdf",
+  "scans/tax-form.pdf"
+ ],
+ "other": {
+  "README.md": "f9d16e6cd73df751ee6090ab59e6329d87d98f5c18a536ff1572070feea52458"
+ },
+ "report": [
+  [
+   "tax form 2022-03-01.pdf",
+   "2022-01-05 batch/tax form.pdf"
+  ],
+  [
+   "photo 2023-03-01.jpg",
+   "IMG_20230105.jpg"
+  ],
+  [
+   "contract_2021-06-30.pdf",
+   "contract_2021-06-30 (1).pdf"
+  ],
+  [
+   "2023-01-14 invoice ACME.pdf",
+   "inbox/scan_2023-01-14_0001.pdf"
+  ],
+  [
+   "2023-01-14 invoice ACME.pdf",
+   "invoice ACME (copy).pdf"
+  ],
+  [
+   "mail/letter.pdf",
+   "mail/letter-copy.pdf"
+  ],
+  [
+   "Old/statement.pdf",
+   "new/statement.pdf"
+  ],
+  [
+   "phone/receipt-2022-10-30.jpg",
+   "phone/IMG 2022-11-02 receipt.jpg"
+  ],
+  [
+   "mail/letter.pdf",
+   "post/letter.pdf"
+  ],
+  [
+   "phone/receipt-2022-10-30.jpg",
+   "receipt-2022-11-02.jpg"
+  ],
+  [
+   "scan 2023-02-10.pdf",
+   "scan 2023-10-02.pdf"
+  ],
+  [
+   "tax form 2022-03-01.pdf",
+   "tax-form.pdf"
+  ]
+ ]
+}

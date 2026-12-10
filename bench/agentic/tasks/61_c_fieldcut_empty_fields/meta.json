@@ -1,0 +1,1 @@
+{"category": "c-systems", "difficulty": "medium", "needs_exec": true, "summary": "C cut clone: strtok drops empty fields, split_fields writes fields[max], fgets 256-byte buffer splits long lines", "near_misses_checked": 4}

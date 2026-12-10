@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "easy", "needs_exec": false, "summary": "3-way CSV join (products, per-warehouse stock, suppliers) into a sorted reorder list; quoted names with commas/quotes, missing stock rows, discontinued and at-level traps", "near_misses_checked": 6}

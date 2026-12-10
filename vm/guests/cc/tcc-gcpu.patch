@@ -1,0 +1,91 @@
+--- a/tccelf.c	2026-12-10 00:10:44.970677090 +0100
++++ b/tccelf.c	2026-12-10 00:29:05.918426859 +0100
+@@ -3658,31 +3658,65 @@
+     ar_index = data + entrysize;
+     ar_names = (char *) ar_index + nsyms * entrysize;
+ 
+-    do {
+-        bound = 0;
+-        for (p = ar_names, i = 0; i < nsyms; i++, p += strlen(p)+1) {
++    /* GCPU: hash the archive's symbol names once and resolve the undefined
++       symbols of the symbol table through it (the stock loop rescans every
++       archive name with strlen + find_elf_sym on every pass: 2/3 of a link). */
++    {
++        const char **names = tcc_malloc(nsyms * sizeof *names + 1);
++        unsigned hsize = 16, h;
++        int *htab;
++        char *tried = tcc_mallocz(nsyms + 1);
++        while (hsize < 2u * (unsigned)nsyms) hsize <<= 1;
++        htab = tcc_mallocz(hsize * sizeof(int));
++        for (p = ar_names, i = 0; i < nsyms; i++, p += strlen(p) + 1) {
++            names[i] = p;
++            h = elf_hash((const unsigned char *)p) & (hsize - 1);
++            while (htab[h] && strcmp(names[htab[h] - 1], p))
++                h = (h + 1) & (hsize - 1);
++            if (!htab[h])
++                htab[h] = i + 1;   /* the first member that defines it */
++        }
++        do {
+             Section *s = symtab_section;
+-            sym_index = find_elf_sym(s, p);
+-            if (!sym_index)
+-                continue;
+-            sym = &((ElfW(Sym) *)s->data)[sym_index];
+-            if(sym->st_shndx != SHN_UNDEF)
+-                continue;
+-            off = get_be(ar_index + i * entrysize, entrysize);
+-            len = read_ar_header(fd, off, &hdr);
+-            if (len <= 0 || memcmp(hdr.ar_fmag, ARFMAG, 2)) {
+-        invalid:
+-                tcc_error_noabort("invalid archive");
+-                goto the_end;
++            int nsym = s->data_offset / sizeof(ElfW(Sym));
++            bound = 0;
++            for (sym_index = 1; sym_index < nsym; sym_index++) {
++                const char *name;
++                sym = &((ElfW(Sym) *)s->data)[sym_index];
++                if (sym->st_shndx != SHN_UNDEF || ELFW(ST_BIND)(sym->st_info) == STB_LOCAL || !sym->st_name)
++                    continue;
++                name = (char *)s->link->data + sym->st_name;
++                h = elf_hash((const unsigned char *)name) & (hsize - 1);
++                while (htab[h] && strcmp(names[htab[h] - 1], name))
++                    h = (h + 1) & (hsize - 1);
++                if (!htab[h] || tried[htab[h] - 1])
++                    continue;
++                i = htab[h] - 1;
++                tried[i] = 1;
++                off = get_be(ar_index + i * entrysize, entrysize);
++                len = read_ar_header(fd, off, &hdr);
++                if (len <= 0 || memcmp(hdr.ar_fmag, ARFMAG, 2)) {
++                    tcc_free(names); tcc_free(htab); tcc_free(tried);
++                    goto invalid;
++                }
++                off += len;
++                if (s1->verbose == 2)
++                    printf("   -> %s\n", hdr.ar_name);
++                if (tcc_load_object_file(s1, fd, off) < 0) {
++                    tcc_free(names); tcc_free(htab); tcc_free(tried);
++                    goto the_end;
++                }
++                ++bound;
++                nsym = s->data_offset / sizeof(ElfW(Sym));
+             }
+-            off += len;
+-            if (s1->verbose == 2)
+-                printf("   -> %s\n", hdr.ar_name);
+-            if (tcc_load_object_file(s1, fd, off) < 0)
+-                goto the_end;
+-            ++bound;
+-        }
+-    } while(bound);
++        } while (bound);
++        tcc_free(names); tcc_free(htab); tcc_free(tried);
++    }
++    if (0) {
++ invalid:
++        tcc_error_noabort("invalid archive");
++        goto the_end;
++    }
+     ret = 0;
+  the_end:
+     tcc_free(data);

@@ -1,0 +1,10 @@
+# Files that must never end up in a release archive.
+# One glob per line; matched against the name of every file and folder below app/.
+__pycache__
+*.pyc
+*.log
+.DS_Store
+
+*.tmp
+*~
+tests

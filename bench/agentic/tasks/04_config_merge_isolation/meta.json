@@ -1,0 +1,1 @@
+{"category": "py-bugfix", "difficulty": "medium", "needs_exec": false, "summary": "deep_merge shares nested objects with DEFAULTS (env overrides leak across loads) + bool env coercion; bugs in merge.py and env.py"}

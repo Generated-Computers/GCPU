@@ -1,0 +1,1 @@
+{"category": "config-docs", "difficulty": "easy", "needs_exec": false, "summary": "apply a release spec to an INI file, a logging dictConfig JSON and a docker-compose YAML"}

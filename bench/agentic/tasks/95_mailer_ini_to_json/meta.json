@@ -1,0 +1,1 @@
+{"category": "long-horizon", "difficulty": "hard", "needs_exec": false, "summary": "migrate a 6-module package from configparser INI to a JSON config: typed values (%% interpolation, bools, int lists), load_config + env override, defaults kept, fixture/tests/docs/README updated", "near_misses_checked": 6}

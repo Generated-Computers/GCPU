@@ -1,0 +1,1 @@
+{"category": "pwsh-windows", "difficulty": "medium", "needs_exec": false, "summary": "repo-wide line-ending cleanup: CRLF->LF in text files, LF->CRLF in .bat/.cmd (any case), NUL-byte files untouched; keep BOM, Latin-1, final newline, lone CR, dot files", "near_misses_checked": 6}

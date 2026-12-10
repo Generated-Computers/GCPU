@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "hard", "needs_exec": false, "summary": "jq over nested repos/pulls/reviews: per-reviewer counts with case-insensitive logins, self-review and bot exclusion, null/missing reviews, distinct (repo, number) PRs; graded on a hidden export", "near_misses_checked": 5}

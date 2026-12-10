@@ -1,0 +1,1 @@
+{"category": "long-horizon", "difficulty": "hard", "needs_exec": false, "summary": "triage 3 issues in a 27-file invoicer package (thousands separators in parser+money, tax rounded once, markdown-only pipe escaping), add regression tests and CHANGELOG entries", "near_misses_checked": 9}

@@ -1,0 +1,1 @@
+{"category": "refactor", "difficulty": "medium", "needs_exec": false, "summary": "move notesapp/helpers.py to notesapp/util/text.py, update all imports and docs, no shim"}

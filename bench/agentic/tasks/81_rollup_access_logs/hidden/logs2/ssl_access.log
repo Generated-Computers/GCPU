@@ -1,0 +1,4 @@
+50.176.63.118 - - [10/Jan/2024:04:27:47 +0000] "POST /static/logo.png HTTP/1.1" 200 17624 "https://www.google.com/search?q=shop [x]" "curl/8.4.0"
+81.77.23.150 - alice [10/Jan/2024:06:14:38 +0000] "POST / HTTP/1.1" 200 14897 "-" "python-requests/2.31"
+150.65.100.198 - bob [10/Jan/2024:11:57:55 +0000] "GET /cart HTTP/1.1" 502 11196 "https://www.google.com/search?q=shop [x]" "python-requests/2.31"
+133.212.52.112 - alice [10/Jan/2024:14:22:25 +0000] "GET /login HTTP/1.1" 503 7302 "https://www.google.com/search?q=shop [x]" "python-requests/2.31"

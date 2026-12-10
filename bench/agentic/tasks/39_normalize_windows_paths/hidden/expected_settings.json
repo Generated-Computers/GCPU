@@ -1,0 +1,54 @@
+{
+  "app": {
+    "name": "InvoiceTool",
+    "version": "2.3.1",
+    "root": ".",
+    "configFile": "config/app.ini",
+    "logDir": "logs",
+    "dataDir": "data/invoices",
+    "backupDir": "C:\\Users\\dev\\project-old\\backup"
+  },
+  "assets": {
+    "images": "assets/img",
+    "fonts": [
+      "assets/fonts/Inter.ttf",
+      "assets/fonts/Mono.ttf"
+    ],
+    "templates": {
+      "invoice": "templates/invoice.html",
+      "reminder": "templates/reminder.html"
+    }
+  },
+  "tools": {
+    "pdfRenderer": "C:\\Program Files\\wkhtmltopdf\\bin\\wkhtmltopdf.exe",
+    "editor": "notepad.exe",
+    "tempDir": "D:\\temp\\invoicetool"
+  },
+  "cache": {
+    "dir": ".cache/thumbs",
+    "maxMB": 512,
+    "enabled": true
+  },
+  "export": {
+    "targets": [
+      {
+        "name": "local",
+        "path": "out/pdf",
+        "keepDays": 30
+      },
+      {
+        "name": "share",
+        "path": "\\\\fileserver\\finance\\invoices",
+        "keepDays": 365
+      }
+    ]
+  },
+  "patterns": {
+    "invoiceId": "^INV-\\d{6}$",
+    "customerRef": "^[A-Z]{3}\\.\\d+$"
+  },
+  "retry": {
+    "attempts": 3,
+    "backoffSeconds": 2.5
+  }
+}

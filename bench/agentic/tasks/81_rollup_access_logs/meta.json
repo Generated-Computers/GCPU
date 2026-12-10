@@ -1,0 +1,1 @@
+{"category": "shell-data", "difficulty": "medium", "needs_exec": false, "summary": "write scripts/rollup.sh: per-day requests/5xx/bytes over access.log + rotated (.N, .N.gz) nginx logs; graded on a hidden folder (spaces, empty .gz, year boundary, distractor files)", "near_misses_checked": 5}

@@ -1,0 +1,1 @@
+{"category": "investigate", "difficulty": "medium", "needs_exec": true, "summary": "run a quote repro against 13 archived releases (1.9.0 vs 1.10.0 ordering, a bug that is fixed and comes back, one release that raises) and list the affected ones", "near_misses_checked": 4}

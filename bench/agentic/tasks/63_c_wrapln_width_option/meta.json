@@ -1,0 +1,1 @@
+{"category": "c-systems", "difficulty": "easy", "needs_exec": false, "summary": "add a validated -w WIDTH option (10..200, exact stderr message, exit 2) to a small C word-wrap tool, plus usage text and README", "near_misses_checked": 5}

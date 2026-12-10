@@ -1,0 +1,23 @@
+date,category,description,amount
+2024-02-01,rent,monthly rent,950.00
+2024-02-02,fun,board game,83.11
+2024-02-02,health,dentist copay,19.85
+2024-02-02,food,farmers market,78.87
+2024-02-07,utilities,refund water bill,-67.24
+2024-02-08,utilities,internet,3.33
+2024-02-09,food,takeout pizza,81.74
+2024-02-10,fun,board game,35.05
+2024-02-10,utilities,electricity bill,115.83
+2024-02-15,utilities,electricity bill,30.35
+2024-02-17,transport,parking,33.38
+2024-02-17,food,farmers market,58.32
+2024-02-18,transport,parking,76.02
+2024-02-18,utilities,water bill,97.72
+2024-02-18,utilities,internet,34.62
+2024-02-19,food,refund supermarket,-102.07
+2024-02-19,fun,refund board game,-28.72
+2024-02-23,utilities,water bill,77.99
+2024-02-23,fun,concert tickets,34.01
+2024-02-24,food,bakery,71.11
+2024-02-26,transport,taxi home,33.17
+2024-02-28,utilities,water bill,62.51

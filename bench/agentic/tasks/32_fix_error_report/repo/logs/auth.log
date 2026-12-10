@@ -1,0 +1,31 @@
+2024-06-01T08:04:15Z INFO api request ok
+2024-06-01T08:04:15Z INFO api retry succeeded after ERROR from upstream
+2024-06-01T08:08:38Z ERROR auth null response
+2024-06-01T08:14:35Z DEBUG db conn pool stats
+2024-06-01T08:17:44Z INFO api job started
+2024-06-01T08:21:54Z INFO api cache hit
+2024-06-01T08:27:15Z DEBUG db conn pool stats
+2024-06-01T08:31:48Z INFO db job finished
+2024-06-01T08:36:13Z WARN db slow response
+2024-06-01T08:38:13Z WARN auth retrying request
+2024-06-01T08:41:30Z WARN db queue depth high
+2024-06-01T08:47:45Z INFO auth user login
+2024-06-01T08:49:29Z ERROR db null response
+2024-06-01T08:50:39Z DEBUG api conn pool stats
+2024-06-01T08:56:14Z WARN api retrying request
+2024-06-01T08:57:29Z INFO auth job finished
+2024-06-01T08:59:40Z INFO auth request ok
+2024-06-01T09:04:00Z WARN api slow response
+2024-06-01T09:05:00Z WARN auth slow response
+2024-06-01T09:10:08Z WARN auth slow response
+2024-06-01T09:12:54Z INFO auth job started
+2024-06-01T09:14:54Z INFO api job started
+2024-06-01T09:18:24Z ERROR auth connection reset
+2024-06-01T09:21:12Z INFO db job started
+2024-06-01T09:22:42Z ERROR db invalid token
+2024-06-01T09:25:22Z INFO api request ok
+2024-06-01T09:31:32Z INFO auth job finished
+2024-06-01T09:33:24Z INFO db cache hit
+2024-06-01T09:39:23Z INFO auth job finished
+2024-06-01T09:41:42Z DEBUG db conn pool stats
+2024-06-01T09:47:35Z INFO auth user login

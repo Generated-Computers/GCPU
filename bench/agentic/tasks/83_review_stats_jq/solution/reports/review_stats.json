@@ -1,0 +1,60 @@
+[
+  {
+    "reviewer": "carol",
+    "reviews": 6,
+    "approvals": 2,
+    "changes_requested": 1,
+    "prs": 3,
+    "repos": [
+      "billing-api",
+      "infra",
+      "web-shop"
+    ]
+  },
+  {
+    "reviewer": "dave",
+    "reviews": 5,
+    "approvals": 3,
+    "changes_requested": 0,
+    "prs": 5,
+    "repos": [
+      "billing-api",
+      "infra",
+      "web-shop"
+    ]
+  },
+  {
+    "reviewer": "alice",
+    "reviews": 4,
+    "approvals": 1,
+    "changes_requested": 1,
+    "prs": 3,
+    "repos": [
+      "billing-api",
+      "web-shop"
+    ]
+  },
+  {
+    "reviewer": "erin",
+    "reviews": 4,
+    "approvals": 1,
+    "changes_requested": 1,
+    "prs": 4,
+    "repos": [
+      "billing-api",
+      "infra",
+      "web-shop"
+    ]
+  },
+  {
+    "reviewer": "bob",
+    "reviews": 2,
+    "approvals": 0,
+    "changes_requested": 0,
+    "prs": 2,
+    "repos": [
+      "billing-api",
+      "web-shop"
+    ]
+  }
+]

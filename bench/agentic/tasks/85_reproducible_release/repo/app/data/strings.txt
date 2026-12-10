@@ -1,0 +1,2 @@
+title=Price list
+footer=All prices incl. VAT

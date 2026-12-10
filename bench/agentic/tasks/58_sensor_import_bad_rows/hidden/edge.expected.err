@@ -1,0 +1,20 @@
+line 9: bad value '1.2.3'
+line 10: wrong number of columns
+line 11: bad value '1,234.5'
+line 12: bad value 'inf'
+line 13: bad value 'nan'
+line 14: bad value '-'
+line 15: bad value '2e1'
+line 16: bad timestamp '2024-03-01T10:00'
+line 17: bad timestamp '2024-03-01'
+line 18: bad timestamp '2024-03-01T10:00:00+0100'
+line 19: bad timestamp '2024-03-01T10:00:00.1234567Z'
+line 20: bad timestamp '2024-13-01T10:00:00Z'
+line 21: bad timestamp '2024-03-01T10:00:00+01:00Z'
+line 22: missing sensor
+line 23: missing sensor
+line 24: bad timestamp 'bogus'
+line 25: wrong number of columns
+line 26: wrong number of columns
+line 27: bad value '   '
+line 28: wrong number of columns
