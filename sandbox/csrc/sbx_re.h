@@ -20,8 +20,8 @@
 // Past the budget searches fail and R->over is set; callers then decline (the jail answers) or report an error.
 #define SBX_RE_STEPS (1ull << 23)
 
-enum { RN_LIT, RN_ANY, RN_CLS, RN_CAT, RN_ALT, RN_REP, RN_BOL, RN_EOL, RN_WB, RN_NWB, RN_EMPTY };
-enum { RI_CHAR, RI_ANY, RI_CLS, RI_SPLIT, RI_JMP, RI_MATCH, RI_BOL, RI_EOL, RI_WB, RI_NWB };
+enum { RN_LIT, RN_ANY, RN_CLS, RN_CAT, RN_ALT, RN_REP, RN_BOL, RN_EOL, RN_WB, RN_NWB, RN_EMPTY, RN_GROUP, RN_BOW, RN_EOW };
+enum { RI_CHAR, RI_ANY, RI_CLS, RI_SPLIT, RI_JMP, RI_MATCH, RI_BOL, RI_EOL, RI_WB, RI_NWB, RI_SAVE, RI_BOW, RI_EOW };   // SAVE: capture slot x (sed)
 
 struct SbxReNode { uint8_t kind; uint8_t lazy; int16_t a, b; int16_t min, max; int32_t c; };  // CAT/ALT: a, b
 struct SbxReInst { uint8_t op; uint8_t pad[3]; int32_t x, y; };
@@ -34,6 +34,7 @@ struct SbxRe {
     uint64_t steps; bool over;               // matching work so far (SBX_RE_STEPS)
     int root; bool icase, bre, posix, err;   // posix: '\\' is literal inside [] (grep/sed), else Rust/PCRE
     bool dotall;                             // '.' also matches '\n' (awk)
+    bool caps; int ngroups;                  // capturing groups compiled to RI_SAVE (sed \1..\9; sbx_re_caps)
     // literal fast path: the whole pattern is a plain string
     uint8_t lit[256]; int nlit; bool is_lit;
     // parser state
@@ -142,18 +143,23 @@ SBX_HD static inline int re_atom(SbxRe *R) {
     int k;
     if ((k = re_op(R, R->i, '('))) {
         R->i += k;
+        bool cap = R->caps;
         if (!R->bre && R->i + 1 < R->n && R->p[R->i] == '?') {
+            cap = false;
             if (R->p[R->i + 1] == ':') R->i += 2;
             else if (R->p[R->i + 1] == 'i') {        // (?i) or (?i:...)
                 R->icase = true; R->i += 2;
                 if (R->i < R->n && R->p[R->i] == ')') { R->i++; return re_node(R, RN_EMPTY); }
                 if (R->i < R->n && R->p[R->i] == ':') R->i++;
             }
+            else { R->err = true; return 0; }       // (?= (?! (?<= (?P<..>: not compiled (the caller declines)
         }
         if (++R->depth > SBX_RE_MAXDEPTH) { R->err = true; return 0; }
+        const int gi = cap ? ++R->ngroups : 0;
         int a = re_alt(R);
         R->depth--;
         if ((k = re_op(R, R->i, ')'))) R->i += k; else R->err = true;
+        if (cap) a = re_node(R, RN_GROUP, a, -1, gi);
         return a;
     }
     uint8_t c = R->p[R->i];
@@ -169,7 +175,8 @@ SBX_HD static inline int re_atom(SbxRe *R) {
         }
         if (e == 'b') return re_node(R, RN_WB);
         if (e == 'B') return re_node(R, RN_NWB);
-        if (e == '<' || e == '>') return re_node(R, RN_WB);
+        if (e == '<') return re_node(R, RN_BOW);   // GNU: start / end of a word
+        if (e == '>') return re_node(R, RN_EOW);
         if (e == 'n') return re_node(R, RN_LIT, -1, -1, '\n');
         if (e == 't') return re_node(R, RN_LIT, -1, -1, '\t');
         if (e == 'r') return re_node(R, RN_LIT, -1, -1, '\r');
@@ -260,8 +267,11 @@ SBX_HD static void re_gen(SbxRe *R, int nd) {
         case RN_EOL: re_emit(R, RI_EOL); break;
         case RN_WB: re_emit(R, RI_WB); break;
         case RN_NWB: re_emit(R, RI_NWB); break;
+        case RN_BOW: re_emit(R, RI_BOW); break;
+        case RN_EOW: re_emit(R, RI_EOW); break;
         case RN_EMPTY: break;
         case RN_CAT: re_gen(R, nd); break;      // a CAT as a right child: its own chain
+        case RN_GROUP: re_emit(R, RI_SAVE, 2 * N.c); re_gen(R, N.a); re_emit(R, RI_SAVE, 2 * N.c + 1); break;
         case RN_ALT: {
             // a|b|c is parsed left-nested: walk the left spine (alternatives in priority order) iteratively,
             // so recursion depth does not grow with the number of alternatives
@@ -332,7 +342,8 @@ SBX_HD static void re_gen(SbxRe *R, int nd) {
 // Compile. extended: ERE/Rust (else BRE); icase; fixed: literal string; posix: POSIX bracket escapes (shell
 // grep/sed) instead of Rust's (the opencode grep tool runs ripgrep).
 SBX_HD static inline bool sbx_re_compile(SbxRe *R, const uint8_t *p, int n, bool extended, bool icase, bool fixed,
-                                         bool posix = false) {
+                                         bool posix = false, bool caps = false) {
+    R->caps = caps; R->ngroups = 0;
     R->nn = R->ni = R->nc = 0; R->err = false; R->icase = icase; R->bre = !extended; R->posix = posix || !extended; R->dotall = false;
     R->gtop = 0; R->depth = 0; R->work = 0; R->steps = 0; R->over = false;
     R->p = p; R->n = n; R->i = 0;
@@ -402,12 +413,13 @@ SBX_HD static inline bool sbx_re_search(SbxRe *R, const uint8_t *s, int n, int f
             const SbxReInst &I = R->prog[pc];
             switch (I.op) {
             case RI_JMP: stack[sp++] = I.x; break;
+            case RI_SAVE: stack[sp++] = pc + 1; break;
             case RI_SPLIT: stack[sp++] = I.y; stack[sp++] = I.x; break;   // x first (higher priority)
             case RI_BOL: if (pos == 0) stack[sp++] = pc + 1; break;
             case RI_EOL: if (pos == n) stack[sp++] = pc + 1; break;
-            case RI_WB: case RI_NWB: {
+            case RI_WB: case RI_NWB: case RI_BOW: case RI_EOW: {
                 bool a = pos > 0 && sbx_isword(s[pos - 1]), b = pos < n && sbx_isword(s[pos]);
-                if ((a != b) == (I.op == RI_WB)) stack[sp++] = pc + 1;
+                if (I.op == RI_BOW ? (!a && b) : I.op == RI_EOW ? (a && !b) : ((a != b) == (I.op == RI_WB))) stack[sp++] = pc + 1;
                 break;
             }
             default: list[cnt] = pc; st[cnt] = start; cnt++;

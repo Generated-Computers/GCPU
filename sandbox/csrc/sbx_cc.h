@@ -72,6 +72,7 @@ __device__ __noinline__ int cc_job(SbxSh *S, int sys, const uint8_t *elf, uint32
     rv::cvm::Ctl *c = g_cvm;
     if (!c) { S->why = "the C toolchain is not installed on this GPU system"; S->why_arg = SbxArg{(const uint8_t *)name, sbx_strlen(name)}; return SBX_UNSUPPORTED; }
     SbxCtx *C = S->C;
+    mk_used(S);                                      // stack statistics (make's recipes nest shells)
     if (!sh_flush_all(S)) return SBX_UNSUPPORTED;    // earlier redirections reach the files first
     rv::cvm::Job *J = nullptr;
     for (;;) {                                       // a free job slot

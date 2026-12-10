@@ -132,7 +132,7 @@ __device__ __forceinline__ bool cv_fast(uint64_t *X, uint8_t *const ram, const u
         } else if (cls == 2) {                             // loads (f < 8) and stores (f >= 8)
             const uint64_t ea = a + imm;
             const uint32_t lg = f & 3, n = 1u << lg;        // LB LH LW LD (f 0..3), LBU LHU LWU (f 4..6), SB SH SW SD (f 8..11)
-            if ((ea & (n - 1)) || ea >= rs) { uo = u; break; }
+            if ((ea & (n - 1)) || ea - 4096 >= rs - 4096) { uo = u; break; }   // misaligned, outside RAM or the null page: slow path
             uint64_t *wp = (uint64_t *)(ram + (ea & ~7ull));
             const uint32_t shb = ((uint32_t)ea & 7) * 8;
             const uint64_t m = lg == 3 ? ~0ull : ((1ull << (8 * n)) - 1);

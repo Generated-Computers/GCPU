@@ -6,6 +6,7 @@
 #include "sbx_jq.h"
 #include "sbx_versions.h"
 #include "sbx_git.h"      // git on the GPU (bi_git)
+#include "sbx_tools2.h"   // sed, stat, file, gzip / tar, comm, paste, ... (sbx_tools2_run)
 
 // ------------------------------------------------------------------ VFS transaction (rollback on UNSUPPORTED)
 struct SbxMark { SbxInode *saved; uint32_t n_ino, paths_used, clock; uint64_t data_used, data_live; };
@@ -344,6 +345,22 @@ SBX_HD static SBX_NOINLINE bool find_prim(SbxSh *S, SbxFind *F, const uint8_t *r
         if (unsure) { *bad = true; S->why = "find -path on multibyte names"; }
         return m;
     }
+    if (sbx_eqs(a.p, a.n, "-newer")) {        // the VFS's write clock orders modifications
+        SbxArg v = arg();
+        uint8_t *rr = sbx_tmp(S->C->A, SBX_PATH_MAX);
+        int r = sbx_path_norm(S->cwd, S->ncwd, v.p, v.n, rr);
+        int ri = r > 0 ? sbx_vfs_lookup(V, rr, (uint32_t)r) : -1;
+        if (ri < 0) { *bad = true; S->why = "find -newer of a missing file"; return false; }
+        if (!S->gpu_only) { *bad = true; S->why = "find -newer (host file times)"; return false; }
+        if (idx < 0 || (V->ino[idx].flags & SBX_I_DIR)) {
+            // directory times follow their entries on a real file system, not here: only with -type f in the expression
+            bool tf = false;
+            for (int q = 0; q + 1 < F->n; q++) if (sbx_eqs(F->t[q].p, F->t[q].n, "-type") && sbx_eqs(F->t[q + 1].p, F->t[q + 1].n, "f")) tf = true;
+            if (!tf) { *bad = true; S->why = "find -newer on directories"; }
+            return false;
+        }
+        return V->ino[idx].mtime > V->ino[ri].mtime;
+    }
     if (sbx_eqs(a.p, a.n, "-type")) {
         SbxArg v = arg();
         if (v.n != 1) { *bad = true; return false; }
@@ -392,7 +409,9 @@ SBX_HD static SBX_NOINLINE bool find_prim(SbxSh *S, SbxFind *F, const uint8_t *r
         }
         if (F->skip) return true;
         // -exec cmd ... \; : only commands that leave the tree alone
-        static const char *ro[] = {"grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "echo", "basename", "dirname", "ls", "md5sum", "sha256sum", "printf"};
+        static const char *ro[] = {"grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "echo", "basename", "dirname", "ls", "md5sum", "sha256sum", "printf",
+                                   "stat", "file", "xxd", "od", "jq", "cut", "sort", "uniq", "nl", "rev", "tac", "base64", "comm", "realpath", "readlink",
+                                   "test", "[", "true", "false", "zcat", "diff", "cmp"};
         bool ok = false;
         for (unsigned k = 0; k < sizeof(ro) / sizeof(ro[0]); k++) if (sbx_eqs(F->t[s0].p, F->t[s0].n, ro[k])) ok = true;
         if (!ok) { *bad = true; S->why = "find -exec ... \\; of this command"; return false; }
@@ -452,12 +471,12 @@ SBX_HD static SBX_NOINLINE int bi_find(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         if (sbx_eqs(a.p, a.n, "(") || sbx_eqs(a.p, a.n, "!") || sbx_eqs(a.p, a.n, "-not")) nest++;
         static const char *ok[] = {"-name", "-iname", "-path", "-ipath", "-wholename", "-type", "-empty", "-print", "-true", "-false",
                                    "-not", "!", "(", ")", "-o", "-or", "-a", "-and", "-maxdepth", "-mindepth", "-print0", "-printf",
-                                   "-prune", "-exec", "-delete"};
+                                   "-prune", "-exec", "-delete", "-newer"};
         bool known = false;
         for (unsigned q = 0; q < sizeof(ok) / sizeof(ok[0]); q++) if (sbx_eqs(a.p, a.n, ok[q])) known = true;
         if (!known && a.n && a.p[0] == '-') { S->why = "find predicate"; return SBX_UNSUPPORTED; }
         bool global = sbx_eqs(a.p, a.n, "-maxdepth") || sbx_eqs(a.p, a.n, "-mindepth");
-        if (global && seen_test) { S->why = "find global option after a test (warning text)"; return SBX_UNSUPPORTED; }
+        // a global option after a test: find warns only when stdin is a terminal (never here)
         if (!global && known) seen_test = true;
         if (sbx_eqs(a.p, a.n, "-maxdepth") && k + 1 < argc) { if (!sh_num(av[k + 1], &maxd)) return SBX_UNSUPPORTED; }
         if (sbx_eqs(a.p, a.n, "-mindepth") && k + 1 < argc) { if (!sh_num(av[k + 1], &mind)) return SBX_UNSUPPORTED; }
@@ -1354,7 +1373,7 @@ SBX_HD static SBX_NOINLINE int bi_chmod(SbxSh *S, int argc, SbxArg *av, SbxIO *i
         int e = r == 0 ? -1 : sbx_vfs_lookup(S->C->V, rel, (uint32_t)r);
         if (r > 0 && e < 0) { sb_s(io->err, "chmod: cannot access "); sb_quote_any(io->err, av[i].p, av[i].n, true); sb_s(io->err, ": No such file or directory\n"); st = 1; continue; }
         if (e < 0) continue;
-        if (S->C->V->sealed && rel[0] == SBX_SKILL_MARK) { S->why = "read-only /skills"; return SBX_UNSUPPORTED; }
+        if (S->C->V->sealed && SBX_SEALED(rel[0])) { S->why = "read-only /skills or /usr"; return SBX_UNSUPPORTED; }
         uint32_t mode = S->C->V->ino[e].mode;
         if (m.n && m.p[0] >= '0' && m.p[0] <= '7') { mode = 0; for (uint32_t k = 0; k < m.n; k++) { if (m.p[k] < '0' || m.p[k] > '7') return SBX_UNSUPPORTED; mode = mode * 8 + (m.p[k] - '0'); } }
         else {
@@ -1604,6 +1623,7 @@ SBX_HD static SBX_NOINLINE int sh_run_argv(SbxSh *S, int argc, SbxArg *av, SbxIO
         return 0;
     }
     if (is("xxd") && argc == 2 && sbx_eqs(av[1].p, av[1].n, "-v")) { sb_s(io->err, "xxd V1.10 27oct98 by Juergen Weigert\n"); return 0; }
+    { int r2 = sbx_tools2_run(S, argc, av, io); if (r2 != SBX_T2_NONE) return r2; }   // sbx_tools2.h
     if (is("echo")) return bi_echo(S, argc, av, io);
     if (is("printf")) return bi_printf(S, argc, av, io);
     if (is("cd")) return bi_cd(S, argc, av, io);
@@ -1644,7 +1664,7 @@ SBX_HD static SBX_NOINLINE int sh_run_argv(SbxSh *S, int argc, SbxArg *av, SbxIO
         for (int k = 0; k < 2; k++) {
             uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
             const SbxArg &a = av[ops[k]];
-            if (!(a.n == 10 && sbx_eq(a.p, 8, (const uint8_t *)"/dev/fd/", 8))) {
+            if (!(a.n == 10 && sbx_eq(a.p, 8, (const uint8_t *)"/dev/fd/", 8)) && !(a.n == 1 && a.p[0] == '-')) {
                 int r = sh_path(S, a, rel);
                 if (r < 0) return SBX_UNSUPPORTED;
                 int idx = r == 0 ? -2 : sbx_vfs_lookup(S->C->V, rel, (uint32_t)r);
@@ -1765,4 +1785,5 @@ SBX_HD static SBX_NOINLINE int sh_run_argv(SbxSh *S, int argc, SbxArg *av, SbxIO
 }
 
 #include "sbx_sh_run.h"
+#include "sbx_tools2b.h"   // time, timeout / env / nohup wrappers (need the executor)
 #include "sbx_make.h"   // make, install, the C toolchain names

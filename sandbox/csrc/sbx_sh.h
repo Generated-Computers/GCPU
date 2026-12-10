@@ -73,6 +73,11 @@ struct SbxSh {
     SbxArg fdfile[4]; int nfd;                   // <(command) outputs of the running command: /dev/fd/63, 62, ...
     uintptr_t sp0;                               // stack position at sbx_sh_run (sbx_stack_low)
     uint32_t stack_room;                         // stack bytes the recursive parts may use (set by the caller; 0: default)
+    // PIPESTATUS (sbx_tools2.h sh_pipestatus_sync): the last pipeline's statuses, valid while pst_seq == simple_seq
+    int pst[16]; int npst; uint32_t pst_seq, simple_seq; int simple_st;
+    const uint8_t *trap_exit; uint32_t ntrap_exit;   // trap ACTION EXIT of the running shell process (sbx_tools2b.h)
+    SbxBuf *xerr;               // set -x: the stderr of the [[ ]] being traced
+    uint64_t tmo_ns;            // `timeout DUR CMD` running: CMD's time budget in ns (0: none; python3 maps it to its budget)
 };
 
 SBX_HD static inline void sh_utoa(int64_t v, uint8_t *t, uint32_t *n) {
@@ -944,7 +949,7 @@ SBX_HD static SBX_NOINLINE int bi_touch(SbxSh *S, int argc, SbxArg *av, SbxIO *i
         int r = sh_path(S, av[i], rel);
         if (r <= 0) return SBX_UNSUPPORTED;
         int e = sbx_vfs_lookup(S->C->V, rel, (uint32_t)r);
-        if (e >= 0 && S->C->V->sealed && rel[0] == SBX_SKILL_MARK) { S->why = "read-only /skills"; return SBX_UNSUPPORTED; }
+        if (e >= 0 && S->C->V->sealed && SBX_SEALED(rel[0])) { S->why = "read-only /skills or /usr"; return SBX_UNSUPPORTED; }
         if (e >= 0) { S->C->V->ino[e].mtime = ++S->C->V->clock; continue; }
         uint32_t pl = (uint32_t)r; while (pl > 0 && rel[pl - 1] != '/') pl--;
         if (pl > 0 && sbx_vfs_lookup(S->C->V, rel, pl - 1) < 0) {
@@ -1022,7 +1027,27 @@ SBX_HD static SBX_NOINLINE int bi_cpmv(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     for (int k = 0; k < n - 1; k++) {
         uint8_t *srel = sbx_tmp(S->C->A, SBX_PATH_MAX);
         int sr = sh_path(S, av[ops[k]], srel);
-        if (sr <= 0) { S->why = "cp/mv source"; return SBX_UNSUPPORTED; }
+        if (sr < 0 || (sr == 0 && (mv || !rec || dr == 0 || !SBX_RESERVED(drel[0])))) { S->why = "cp/mv source"; return SBX_UNSUPPORTED; }
+        if (sr == 0) {                    // cp -r /workspace DIR (outside the workspace, e.g. /tmp): the whole tree
+            uint8_t *t = sbx_tmp(S->C->A, SBX_PATH_MAX); uint32_t tn = 0;
+            for (int q = 0; q < dr; q++) t[tn++] = drel[q];
+            if (dst_dir) { const char *w = "/workspace"; for (int q = 0; w[q]; q++) t[tn++] = (uint8_t)w[q]; }
+            if (!sbx_vfs_parents(V, t, tn) || sbx_vfs_get(V, t, tn, true) < 0) return SBX_UNSUPPORTED;
+            uint32_t nino = V->n_ino;
+            for (uint32_t q = 0; q < nino; q++) {
+                const SbxInode I = V->ino[q];
+                if ((I.flags & (SBX_I_USED | SBX_I_DEAD)) != SBX_I_USED || !I.path_len || SBX_RESERVED(V->paths[I.path_off])) continue;
+                uint8_t *np2 = sbx_tmp(S->C->A, SBX_PATH_MAX); uint32_t nn2 = 0;
+                for (uint32_t z = 0; z < tn; z++) np2[nn2++] = t[z];
+                np2[nn2++] = '/';
+                for (uint32_t z = 0; z < I.path_len && nn2 < SBX_PATH_MAX - 1; z++) np2[nn2++] = V->paths[I.path_off + z];
+                int ni;
+                if (I.flags & SBX_I_DIR) { if (!sbx_vfs_parents(V, np2, nn2) || (ni = sbx_vfs_get(V, np2, nn2, true)) < 0) return SBX_UNSUPPORTED; }
+                else if ((ni = sbx_vfs_write(V, np2, nn2, V->data + I.data_off, I.size)) < 0) return SBX_UNSUPPORTED;
+                V->ino[ni].mode = I.mode;
+            }
+            continue;
+        }
         int si = sbx_vfs_lookup(V, srel, (uint32_t)sr);
         if (si < 0) {
             sb_s(io->err, mv ? "mv: cannot stat " : "cp: cannot stat "); sb_quote_any(io->err, av[ops[k]].p, av[ops[k]].n, true);

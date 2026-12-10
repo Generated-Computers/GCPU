@@ -22,6 +22,10 @@
 #define SBX_SKILL_MARK 0x02
 // The shell's cwd after `cd /` (the host root): only absolute workspace / tmp paths resolve from it.
 #define SBX_ROOTDIR_MARK 0x03
+// The read-only system namespace (/usr, with /bin = /usr/bin): one entry per program the GPU provides (sbx_sysns.h),
+// filled at task start and sealed with /skills, so `which`, `ls /usr/bin`, `test -x /usr/bin/make` answer like Linux.
+#define SBX_SYS_MARK 0x04
+#define SBX_SEALED(c) ((uint8_t)(c) == SBX_SKILL_MARK || (uint8_t)(c) == SBX_SYS_MARK)
 #define SBX_RESERVED(c) ((uint8_t)(c) < 0x08)
 
 enum { SBX_I_USED = 1, SBX_I_DIR = 2, SBX_I_DEAD = 4 };
@@ -87,7 +91,13 @@ SBX_HD static inline uint64_t sbx_fnv(const uint8_t *s, uint32_t n) {
 // Normalize `in` (absolute /workspace/..., or relative to cwd, a normalized workspace path without the root
 // prefix) into `out` (relative, no leading/trailing '/', "" = root). Returns the length, or -1 if the path
 // leaves the workspace or is not a workspace path at all (another absolute path, ~, $VAR).
-SBX_HD static inline int sbx_path_norm(const uint8_t *cwd, uint32_t ncwd, const uint8_t *in, uint32_t nin,
+// Kept out of line on the GPU: inlined into the shell's executor steps it costs them stack frames (register spills)
+#ifdef __CUDA_ARCH__
+#define SBX_VFS_NOINLINE __noinline__
+#else
+#define SBX_VFS_NOINLINE inline
+#endif
+SBX_HD static SBX_VFS_NOINLINE int sbx_path_norm(const uint8_t *cwd, uint32_t ncwd, const uint8_t *in, uint32_t nin,
                                        uint8_t *out) {
     uint32_t o = 0, floor = 0;            // floor: '..' may not pop below it (the /tmp namespace)
     const uint8_t *p = in; uint32_t n = nin;
@@ -99,6 +109,13 @@ SBX_HD static inline int sbx_path_norm(const uint8_t *cwd, uint32_t ncwd, const 
         } else if (n >= 7 && sbx_eq(p + 1, 6, (const uint8_t *)"skills", 6) && (n == 7 || p[7] == '/')) {
             out[o++] = SBX_SKILL_MARK; for (int k = 0; k < 6; k++) out[o++] = "skills"[k]; floor = 7;
             p += 7; n -= 7;
+        } else if ((n >= 4 && p[1] == 'u' && p[2] == 's' && p[3] == 'r' && (n == 4 || p[4] == '/')) ||
+                   (n >= 4 && p[1] == 'b' && p[2] == 'i' && p[3] == 'n' && (n == 4 || p[4] == '/'))) {
+            // /usr/... and /bin/... (= /usr/bin/...): the system namespace
+            const bool bin = p[1] == 'b';
+            out[o++] = SBX_SYS_MARK; out[o++] = 'u'; out[o++] = 's'; out[o++] = 'r'; floor = 4;
+            if (bin) { out[o++] = '/'; out[o++] = 'b'; out[o++] = 'i'; out[o++] = 'n'; }
+            p += 4; n -= 4;
         } else {
             if (n < SBX_ROOT_LEN || !sbx_eq(p, SBX_ROOT_LEN, (const uint8_t *)SBX_ROOT, SBX_ROOT_LEN) ||
                 (n > SBX_ROOT_LEN && p[SBX_ROOT_LEN] != '/')) return -1;
@@ -109,6 +126,7 @@ SBX_HD static inline int sbx_path_norm(const uint8_t *cwd, uint32_t ncwd, const 
         for (uint32_t i = 0; i < ncwd && o < SBX_PATH_MAX; i++) out[o++] = cwd[i];
         if (ncwd >= 4 && cwd[0] == SBX_TMP_MARK) floor = 4;
         if (ncwd >= 7 && cwd[0] == SBX_SKILL_MARK) floor = 7;
+        if (ncwd >= 4 && cwd[0] == SBX_SYS_MARK) floor = 4;
     }
     uint32_t i = 0;
     while (i < n) {
@@ -157,7 +175,7 @@ SBX_HD static inline int sbx_vfs_lookup(const SbxVfs *V, const uint8_t *path, ui
 
 // Find or create the inode of `path` (dead inodes are revived). Returns its index or -1.
 SBX_HD static inline int sbx_vfs_get(SbxVfs *V, const uint8_t *path, uint32_t n, bool dir) {
-    if (V->sealed && n && path[0] == SBX_SKILL_MARK) return -1;     // /skills is read-only once sealed
+    if (V->sealed && n && SBX_SEALED(path[0])) return -1;     // /skills and /usr are read-only once sealed
     uint64_t h = sbx_fnv(path, n);
     uint32_t p = (uint32_t)(sbx_mix64(h) & (V->hcap - 1));
     for (uint32_t probe = 0; probe < V->hcap; probe++) {
@@ -209,7 +227,7 @@ SBX_HD static inline const uint8_t *sbx_vfs_data(const SbxVfs *V, int idx) { ret
 // Write a whole file (creating parents). Returns the inode or -1 (-2: a directory is in the way).
 SBX_HD static inline int sbx_vfs_write(SbxVfs *V, const uint8_t *path, uint32_t n, const uint8_t *d, uint32_t len) {
     if (n == 0) return -2;
-    if (V->sealed && path[0] == SBX_SKILL_MARK) return -2;
+    if (V->sealed && SBX_SEALED(path[0])) return -2;
     int e = sbx_vfs_lookup(V, path, n);
     if (e >= 0 && (V->ino[e].flags & SBX_I_DIR)) return -2;
     if (!sbx_vfs_parents(V, path, n)) return -2;
@@ -227,7 +245,7 @@ SBX_HD static inline int sbx_vfs_write(SbxVfs *V, const uint8_t *path, uint32_t 
 
 SBX_HD static inline void sbx_vfs_unlink(SbxVfs *V, int idx) {
     SbxInode *I = &V->ino[idx];
-    if (V->sealed && I->path_len && V->paths[I->path_off] == SBX_SKILL_MARK) return;
+    if (V->sealed && I->path_len && SBX_SEALED(V->paths[I->path_off])) return;
     if (!(I->flags & SBX_I_DIR)) V->data_live -= I->size;
     I->flags |= SBX_I_DEAD; I->size = 0;
 }

@@ -2311,11 +2311,30 @@ SBX_HD static SBX_NOINLINE int bi_awk(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
             continue;
         }
         if (a.p[1] == 'f') {
+            // -f FILE (several: their texts joined by newlines); - and /dev/stdin read the program from stdin
             SbxArg f = a.n > 2 ? SbxArg{a.p + 2, a.n - 2} : (i + 1 < argc ? av[++i] : SbxArg{0, 0});
-            if (!f.p || prog) { S->why = "awk -f"; return SBX_UNSUPPORTED; }
+            if (!f.p) { S->why = "awk -f"; return SBX_UNSUPPORTED; }
             const uint8_t *d; uint32_t n;
-            if (!sh_readfile(S, io, "awk", f, &d, &n)) { S->why = "awk -f file"; return SBX_UNSUPPORTED; }
-            prog = d; nprog = n;
+            if (sbx_eqs(f.p, f.n, "-") || sbx_eqs(f.p, f.n, "/dev/stdin")) { d = io->in; n = io->nin; io->took = 1; }
+            else if (sbx_eqs(f.p, f.n, "/dev/null")) { d = (const uint8_t *)""; n = 0; }
+            else {
+                uint8_t *rel = sbx_tmp(A, SBX_PATH_MAX);
+                int r = sbx_path_norm(S->cwd, S->ncwd, f.p, f.n, rel);
+                if (r < 0) { S->why = "awk -f outside the workspace"; return SBX_UNSUPPORTED; }
+                int idx = r == 0 ? -2 : sbx_vfs_lookup(S->C->V, rel, (uint32_t)r);
+                if (idx == -1) { sb_s(io->err, "awk: cannot open "); sb_put(io->err, f.p, f.n); sb_s(io->err, " (No such file or directory)\n"); return 2; }
+                if (idx == -2 || (S->C->V->ino[idx].flags & SBX_I_DIR)) { S->why = "awk -f of a directory"; return SBX_UNSUPPORTED; }
+                d = sbx_vfs_data(S->C->V, idx); n = S->C->V->ino[idx].size;
+            }
+            if (!prog) { prog = d; nprog = n; }
+            else {
+                uint8_t *j = (uint8_t *)sbx_alloc(A, (uint64_t)nprog + n + 2);
+                if (!j) { S->why = "out of memory"; return SBX_UNSUPPORTED; }
+                for (uint32_t k = 0; k < nprog; k++) j[k] = prog[k];
+                j[nprog] = '\n';
+                for (uint32_t k = 0; k < n; k++) j[nprog + 1 + k] = d[k];
+                prog = j; nprog = nprog + 1 + n;
+            }
             continue;
         }
         S->why = "awk option"; return SBX_UNSUPPORTED;

@@ -144,6 +144,14 @@ SBX_HD static SBX_NOINLINE int bi_xxd(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
     }
     const uint8_t *d; uint32_t n; int st = 0;
     if (nf && !sbx_eqs(files[0].p, files[0].n, "-")) {
+        {   // xxd's own message (the name unquoted), status 2
+            uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
+            int r = sbx_path_norm(S->cwd, S->ncwd, files[0].p, files[0].n, rel);
+            if (r > 0 && sbx_vfs_lookup(S->C->V, rel, (uint32_t)r) == -1) {
+                sb_s(io->err, "xxd: "); sb_put(io->err, files[0].p, files[0].n); sb_s(io->err, ": No such file or directory\n");
+                return 2;
+            }
+        }
         if (!sh_readfile(S, io, "xxd", files[0], &d, &n)) {
             if (S->unsup) return SBX_UNSUPPORTED;
             S->why = "xxd missing file"; return SBX_UNSUPPORTED;

@@ -6,6 +6,9 @@
 // Arguments that must be rewritten for linux.h go through a 4 KiB scratch page at the top of guest RAM.
 #pragma once
 #include "rv64.h"
+#ifdef RV_LX_HOST
+#include <cstdio>
+#endif
 
 namespace rv {
 namespace r64 {

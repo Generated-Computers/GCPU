@@ -7,6 +7,7 @@
 SBX_HD static SBX_NOINLINE int gcmd_diff(G *g, int argc, SbxArg *av) {
     GDiffOpt opt; gdiffopt_init(&opt);
     bool cached = false, no_index = false;
+    for (int i = 0; i < argc; i++) { if (gis(av[i], "--")) break; if (gis(av[i], "--no-index")) no_index = true; }
     SbxArg *revs = (SbxArg *)gal(g, sizeof(SbxArg) * (argc + 2)); int nrev = 0;
     SbxArg *spec = (SbxArg *)gal(g, sizeof(SbxArg) * (argc + 1)); int nspec = 0;
     if (!revs || !spec) return 128;
@@ -23,6 +24,7 @@ SBX_HD static SBX_NOINLINE int gcmd_diff(G *g, int argc, SbxArg *av) {
             return gunavail(g, "diff", &a);
         }
         if (dd) { spec[nspec++] = a; continue; }
+        if (no_index) { revs[nrev++] = a; continue; }
         // a revision, or (if it does not resolve) a path
         uint8_t t[20];
         bool range = false; for (uint32_t k = 0; k + 1 < a.n; k++) if (a.p[k] == '.' && a.p[k + 1] == '.') range = true;
@@ -36,7 +38,36 @@ SBX_HD static SBX_NOINLINE int gcmd_diff(G *g, int argc, SbxArg *av) {
         for (int k = i; k < argc; k++) { if (gis(av[k], "--")) continue; spec[nspec++] = av[k]; }
         break;
     }
-    if (no_index) return gunavail(g, "diff --no-index");
+    if (no_index) {
+        // two files (or /dev/null), compared with git's diff machinery; directories are not available here
+        SbxArg *pa = (SbxArg *)gal(g, sizeof(SbxArg) * 2); int np = 0;
+        if (!pa) return 128;
+        for (int k = 0; k < nrev && np < 2; k++) pa[np++] = revs[k];
+        for (int k = 0; k < nspec && np < 2; k++) pa[np++] = spec[k];
+        if (np != 2 || nrev + nspec != 2) return gunavail(g, "diff --no-index (not two paths)");
+        GFile f[2];
+        for (int k = 0; k < 2; k++) {
+            f[k] = gf_none();
+            if (sbx_eqs(pa[k].p, pa[k].n, "/dev/null")) continue;
+            uint8_t *rel = (uint8_t *)gal(g, SBX_PATH_MAX);
+            int r = rel ? sbx_path_norm(g->S->cwd, g->S->ncwd, pa[k].p, pa[k].n, rel) : -1;
+            int ino = r < 0 ? -1 : r == 0 ? -2 : sbx_vfs_lookup(g->V, rel, (uint32_t)r);
+            if (r < 0 || ino == -1) { sb_s(g->err, "error: Could not access '"); sb_put(g->err, pa[k].p, pa[k].n); sb_s(g->err, "'\n"); return 1; }
+            if (ino == -2 || (g->V->ino[ino].flags & SBX_I_DIR)) return gunavail(g, "diff --no-index of directories");
+            f[k] = gf_wt(g, pa[k].p, pa[k].n, ino);
+        }
+        if (!f[0].valid && !f[1].valid) return 0;
+        GPair x; x.a = f[0]; x.b = f[1]; x.score = 0;
+        x.st = !x.a.valid ? 'A' : !x.b.valid ? 'D' : 'M';
+        gf_sha(g, &x.a); gf_sha(g, &x.b);
+        bool same = x.a.valid && x.b.valid && gsheq(x.a.sha, x.b.sha) && x.a.mode == x.b.mode;
+        GQ q{0, 0, 0};
+        if (!same && !gq_push(g, &q, x)) return 128;
+        if (!opt.stat && !opt.numstat && !opt.shortstat && !opt.name_only && !opt.name_status && !opt.summary && !opt.quiet) opt.patch = true;
+        if (opt.quiet) { opt.patch = false; opt.stat = opt.numstat = opt.shortstat = opt.name_only = opt.name_status = opt.summary = false; }
+        if (!gemit_queue(g, &q, &opt, g->out, true)) return 128;
+        return q.n ? 1 : 0;
+    }
     if (!opt.stat && !opt.numstat && !opt.shortstat && !opt.name_only && !opt.name_status && !opt.summary && !opt.quiet) opt.patch = true;
     if (opt.quiet) { opt.patch = false; opt.stat = opt.numstat = opt.shortstat = opt.name_only = opt.name_status = opt.summary = false; }
     GSpecs ps{0, 0};
@@ -98,6 +129,7 @@ struct GLogOpt {
     int fmt;                 // 0 medium, 1 oneline, 2 short, 3 full, 4 fuller, 5 user (tformat), 6 user (format: separator), 7 raw
     GStr ufmt; bool abbrev_commit, decorate, reverse, first_parent, all;
     int64_t max; GDiffOpt d; bool show_diff; int datefmt; int64_t skip;
+    bool graph; GStr author, committer, grep; bool icase;
 };
 SBX_HD static SBX_NOINLINE bool gdecorations(G *g, const uint8_t *sha, SbxBuf *o, bool parens, bool with_head) {
     // " (HEAD -> master, tag: v1, other)"
@@ -350,6 +382,7 @@ SBX_HD static SBX_NOINLINE int glog_parse_fmt(G *g, GLogOpt *L, GStr v) {
 SBX_HD static SBX_NOINLINE int gcmd_log(G *g, int argc, SbxArg *av, bool show) {
     GLogOpt L; L.fmt = 0; L.ufmt = GStr{0, 0}; L.abbrev_commit = false; L.decorate = false; L.reverse = false; L.first_parent = false; L.all = false;
     L.max = -1; gdiffopt_init(&L.d); L.show_diff = false; L.datefmt = 0; L.skip = 0;
+    L.graph = false; L.author = L.committer = L.grep = GStr{0, 0}; L.icase = false;
     bool no_patch = false;
     SbxArg *revs = (SbxArg *)gal(g, sizeof(SbxArg) * (argc + 1)); int nrev = 0;
     SbxArg *spec = (SbxArg *)gal(g, sizeof(SbxArg) * (argc + 1)); int nspec = 0;
@@ -374,6 +407,12 @@ SBX_HD static SBX_NOINLINE int gcmd_log(G *g, int argc, SbxArg *av, bool show) {
             if (gis(a, "--decorate") || gis(a, "--decorate=short")) { L.decorate = true; continue; }
             if (gis(a, "--no-decorate") || gis(a, "--decorate=no")) { L.decorate = false; continue; }
             if (gis(a, "--reverse")) { L.reverse = true; continue; }
+            if (gis(a, "--graph")) { L.graph = true; continue; }
+            if (gargpre(a, "--author=")) { L.author = GStr{a.p + 9, a.n - 9}; continue; }
+            if (gargpre(a, "--committer=")) { L.committer = GStr{a.p + 12, a.n - 12}; continue; }
+            if (gargpre(a, "--grep=")) { L.grep = GStr{a.p + 7, a.n - 7}; continue; }
+            if ((gis(a, "--author") || gis(a, "--committer") || gis(a, "--grep")) && i + 1 < argc) { GStr v{av[i + 1].p, av[i + 1].n}; if (a.p[2] == 'a') L.author = v; else if (a.p[2] == 'c') L.committer = v; else L.grep = v; i++; continue; }
+            if (gis(a, "-i") || gis(a, "--regexp-ignore-case")) { L.icase = true; continue; }
             if (gis(a, "--first-parent")) { L.first_parent = true; continue; }
             if (gis(a, "--all")) { L.all = true; continue; }
             if (gis(a, "-s") || gis(a, "--no-patch")) { no_patch = true; continue; }
@@ -492,19 +531,67 @@ SBX_HD static SBX_NOINLINE int gcmd_log(G *g, int argc, SbxArg *av, bool show) {
         return 0;
     }
     uint8_t (*list)[20];
-    int64_t lim = L.max < 0 ? -1 : L.max + L.skip;
+    bool filt = L.author.p || L.committer.p || L.grep.p;
+    int64_t lim = L.max < 0 || filt ? -1 : L.max + L.skip;
     int n = gwalk(g, inc, ninc, exc, nexc, L.first_parent, L.reverse ? -1 : lim, &list, nspec ? &ps : 0);
     if (n < 0) return 128;
+    // pattern filters (git: regex; '.' matches any byte, everything else is literal; other metacharacters are not available)
+    auto pat_ok = [&](GStr p) { for (uint32_t k = 0; k < p.n; k++) { uint8_t c = p.p[k]; if (c == '*' || c == '^' || c == '$' || c == '[' || c == '\\' || c == '+' || c == '?' || c == '(' || c == '|' || c == '{') return false; } return true; };
+    if ((L.author.p && !pat_ok(L.author)) || (L.committer.p && !pat_ok(L.committer)) || (L.grep.p && !pat_ok(L.grep))) return gunavail(g, "log (regex pattern)");
+    auto contains = [&](GStr hay, GStr p, bool ic) {
+        if (!p.n) return true;
+        for (uint32_t i = 0; i + p.n <= hay.n; i++) {
+            uint32_t k = 0;
+            for (; k < p.n; k++) { uint8_t x = hay.p[i + k], y = p.p[k]; if (y == '.') continue; if (ic ? glower(x) != glower(y) : x != y) break; }
+            if (k == p.n) return true;
+        }
+        return false;
+    };
+    if (filt) {
+        int m = 0;
+        for (int k = 0; k < n; k++) {
+            GitCommit c; uint64_t mk = g->A->n;
+            if (!gread_commit(g, list[k], &c)) return 128;
+            GStr au = c.author; { uint32_t e2 = 0; while (e2 < au.n && au.p[e2] != '>') e2++; au.n = e2 < au.n ? e2 + 1 : au.n; }
+            GStr co = c.committer; { uint32_t e2 = 0; while (e2 < co.n && co.p[e2] != '>') e2++; co.n = e2 < co.n ? e2 + 1 : co.n; }
+            bool keep = (!L.author.p || contains(au, L.author, L.icase)) && (!L.committer.p || contains(co, L.committer, L.icase)) && (!L.grep.p || contains(c.msg, L.grep, L.icase));
+            g->A->n = mk;
+            if (keep) { if (m != k) gcpy(list[m], list[k], 20); m++; }
+        }
+        n = m;
+    }
     int s = (int)(L.skip < n ? L.skip : n);
     int e = n;
-    if (L.reverse && L.max >= 0 && s + L.max < e) e = (int)(s + L.max);
+    if (L.max >= 0 && s + L.max < e) e = (int)(s + L.max);
+    if (L.graph) {
+        // linear history only: "* " on a commit's first line, "| " below it ("  " under the last one)
+        for (int k = s; k < e; k++) { GitCommit c; uint64_t mk = g->A->n; if (!gread_commit(g, list[k], &c)) return 128; bool merge = c.npar > 1; g->A->n = mk; if (merge) return gunavail(g, "log --graph (merges)"); }
+        if (L.d.stat_width == 80) L.d.stat_width = 78;
+    }
     bool first = true;
     for (int k = 0; k < e - s; k++) {
         int idx = L.reverse ? e - 1 - k : s + k;
         GitCommit c;
         uint64_t mk = g->A->n;
         if (!gread_commit(g, list[idx], &c)) return 128;
-        if (!gshow_commit(g, list[idx], &c, &L, o, first)) return 128;
+        if (!L.graph) {
+            if (!gshow_commit(g, list[idx], &c, &L, o, first)) return 128;
+        } else {
+            SbxBuf t; t.cap = o->cap > o->n ? o->cap - o->n : 0; t.p = (uint8_t *)gal(g, t.cap + 1); t.n = 0; t.trunc = 0;
+            if (!t.p) return 128;
+            if (!gshow_commit(g, list[idx], &c, &L, &t, true)) return 128;
+            bool last = k == e - s - 1, root = c.npar == 0;
+            bool sep = L.fmt == 0 || L.fmt == 2 || L.fmt == 3 || L.fmt == 4 || L.fmt == 6;
+            if (!last && sep) sb_c(&t, '\n');
+            uint32_t i = 0; bool firstline = true;
+            while (i < t.n) {
+                uint32_t en = i; while (en < t.n && t.p[en] != '\n') en++;
+                sb_s(o, firstline ? "* " : root ? "  " : "| ");
+                sb_put(o, t.p + i, en - i);
+                if (en < t.n) sb_c(o, '\n');
+                i = en + 1; firstline = false;
+            }
+        }
         first = false;
         g->A->n = mk;
         if (o->trunc) break;
@@ -822,7 +909,7 @@ SBX_HD static SBX_NOINLINE bool gswitch_trees(G *g, const uint8_t *ta, const uin
             if (idx_dirty && pos >= 0 && x.b.valid && gsheq(g->ie[pos].sha, x.b.sha) && g->ie[pos].mode == x.b.mode) idx_dirty = false;
             if (idx_dirty && pos < 0 && !x.b.valid) idx_dirty = false;
             if (pos >= 0 && ino >= 0 && !gidx_stat_clean(g, g->ie[pos], ino)) { uint8_t s[20]; ghash_file(g, ino, s); wt_dirty = !gsheq(s, g->ie[pos].sha); }
-            if (pos >= 0 && ino < 0) wt_dirty = x.a.valid;
+            // a missing work-tree file is not a local change that checkout could lose (git's verify_uptodate: ENOENT is fine)
             if (pos < 0 && ino >= 0 && x.b.valid) {
                 // an untracked file would be overwritten
                 uint8_t s[20]; ghash_file(g, ino, s);
@@ -1301,7 +1388,7 @@ SBX_HD static SBX_NOINLINE int gcmd_branch(G *g, int argc, SbxArg *av) {
         if (cur) {
             if (!gset_head_sym(g, tref)) return 128;
             greflog_append(g, gs("HEAD"), s, 0, msg);
-            greflog_append(g, gs("HEAD"), 0, s, msg);
+            greflog_append(g, gs("HEAD"), sbx_eq(fref.p, fref.n, tref.p, tref.n) ? s : 0, s, msg);   // renamed onto itself: old = new
         }
         return 0;
     }
@@ -1453,7 +1540,7 @@ SBX_HD static SBX_NOINLINE int gcmd_reset(G *g, int argc, SbxArg *av) {
             for (int j = 0; j < 10; j++) e.st[j] = 0;
             e.st[6] = e.mode;
             int ino = gwt_ino(g, te[k].path, te[k].n);
-            if (ino >= 0) { uint8_t s[20]; ghash_file(g, ino, s); if (gsheq(s, te[k].sha)) { const SbxInode &I = g->V->ino[ino]; e.st[0] = e.st[2] = (uint32_t)gnow(g); e.st[3] = I.mtime; e.st[4] = GIT_DEV_MAGIC; e.st[5] = (uint32_t)ino; e.st[9] = I.size; } }
+            if (ino >= 0) { uint8_t s[20]; ghash_file(g, ino, s); if (gsheq(s, te[k].sha)) { const SbxInode &I = g->V->ino[ino]; e.st[0] = e.st[2] = I.mtime; e.st[3] = I.mtime; e.st[4] = GIT_DEV_MAGIC; e.st[5] = (uint32_t)ino; e.st[9] = I.size; } }
         }
         g->ie = ni; g->nie = nt; g->cap_ie = nt + 64;
         if (!gidx_write(g)) return 128;
@@ -1518,26 +1605,9 @@ SBX_HD static SBX_NOINLINE bool gstash_drop_entry(G *g, int idx) {
     (void)last;
     return true;
 }
-SBX_HD static SBX_NOINLINE int gcmd_stash(G *g, int argc, SbxArg *av) {
-    GStr sub = argc ? GStr{av[0].p, av[0].n} : gs("push");
-    int a0 = argc ? 1 : 0;
-    bool implicit = false;
-    if (argc && av[0].n && av[0].p[0] == '-') { sub = gs("push"); a0 = 0; implicit = true; }
-    (void)implicit;
-    SbxBuf *o = g->out;
-    if (geq(sub, "list")) {
-        const uint8_t *d; uint32_t len;
-        for (int i = a0; i < argc; i++) if (av[i].n && av[i].p[0] == '-' && !gis(av[i], "--no-color")) return gunavail(g, "stash list", &av[i]);
-        if (!gv_read(g, gpath(g, "logs/refs/stash"), &d, &len)) return 0;
-        int cnt = 0; for (uint32_t k = 0; k < len; k++) if (d[k] == '\n') cnt++;
-        for (int n = 0; n < cnt; n++) {
-            uint8_t s[20]; GStr m;
-            if (!greflog_entry(g, gs("refs/stash"), n, s, &m, 0)) break;
-            sb_s(o, "stash@{"); sb_u(o, (uint64_t)n); sb_s(o, "}: "); sb_gs(o, m); sb_c(o, '\n');
-        }
-        return 0;
-    }
-    if (geq(sub, "push") || geq(sub, "save")) {
+SBX_HD static SBX_NOINLINE int gstash_push(G *g, int argc, SbxArg *av, int a0, GStr sub) {
+    SbxBuf *o = g->out; (void)o; (void)sub;
+
         GStr msg{0, 0}; bool quiet = false, untracked = false, keep_index = false;
         SbxArg *spec = (SbxArg *)gal(g, sizeof(SbxArg) * (argc + 1)); int nspec = 0;
         if (!spec) return 128;
@@ -1565,15 +1635,23 @@ SBX_HD static SBX_NOINLINE int gcmd_stash(G *g, int argc, SbxArg *av) {
         if (!gidx_ents(g, &ie, &ni)) return 128;
         uint8_t itree[20];
         if (!gbuild_tree(g, ie, ni, itree)) return 128;
-        // work-tree tree: index entries with work-tree content (deleted files dropped)
-        GitEnt *we = (GitEnt *)gal(g, sizeof(GitEnt) * (ni + 1)); int nw = 0;
+        // work-tree tree (git: diff-index HEAD + update-index from the work tree): every path of the index or of
+        // HEAD, with its work-tree content when the file exists, dropped when it does not
+        uint8_t htree0[20]; GitEnt *he = 0; int nhe = 0;
+        if (!gcommit_tree_of(g, head, htree0) || !gflatten_tree(g, htree0, &he, &nhe)) return 128;
+        GitEnt *we = (GitEnt *)gal(g, sizeof(GitEnt) * (ni + nhe + 1)); int nw = 0;
         if (!we) return 128;
-        for (int k = 0; k < ni; k++) {
-            int ino = gwt_ino(g, ie[k].path, ie[k].n);
-            if (ino < 0) continue;
-            we[nw] = ie[k];
-            int pos = gidx_pos(g, ie[k].path, ie[k].n);
-            if (!(pos >= 0 && gidx_stat_clean(g, g->ie[pos], ino))) {
+        int wa_ = 0, wb_ = 0;
+        while (wa_ < ni || wb_ < nhe) {
+            int c = wa_ >= ni ? 1 : wb_ >= nhe ? -1 : sbx_cmp(ie[wa_].path, ie[wa_].n, he[wb_].path, he[wb_].n);
+            GitEnt src = c <= 0 ? ie[wa_] : he[wb_];
+            if (c <= 0) wa_++;
+            if (c >= 0) wb_++;
+            int ino = gwt_ino(g, src.path, src.n);
+            if (ino < 0) { if (c < 0) we[nw++] = src; continue; }   // new in the index, gone from disk: diff-index HEAD does not list it
+            we[nw] = src;
+            int pos = gidx_pos(g, src.path, src.n);
+            if (!(c <= 0 && pos >= 0 && gidx_stat_clean(g, g->ie[pos], ino))) {
                 if (!gwrite_obj(g, GOBJ_BLOB, sbx_vfs_data(g->V, ino), g->V->ino[ino].size, we[nw].sha)) return 128;
                 we[nw].mode = gmode_of(g, ino);
             }
@@ -1611,8 +1689,11 @@ SBX_HD static SBX_NOINLINE int gcmd_stash(G *g, int argc, SbxArg *av) {
         greflog_append(g, gs("HEAD"), head, head, gs("reset: moving to HEAD"));
         if (!quiet) { sb_s(o, "Saved working directory and index state "); sb_put(o, mb.p, mlen); sb_c(o, '\n'); }
         return 0;
-    }
-    if (geq(sub, "pop") || geq(sub, "apply") || geq(sub, "drop") || geq(sub, "show")) {
+        return 0;
+}
+SBX_HD static SBX_NOINLINE int gstash_apply(G *g, int argc, SbxArg *av, int a0, GStr sub) {
+    SbxBuf *o = g->out; (void)o; (void)sub;
+
         bool quiet = false, index = false, patch = false, stat_f = false, name_only = false;
         const SbxArg *which = 0;
         for (int i = a0; i < argc; i++) {
@@ -1713,7 +1794,29 @@ SBX_HD static SBX_NOINLINE int gcmd_stash(G *g, int argc, SbxArg *av) {
             if (!quiet) { sb_s(o, "Dropped refs/stash@{"); sb_u(o, (uint64_t)idx); sb_s(o, "} ("); ghex(o, w); sb_s(o, ")\n"); }
         }
         return 0;
+        return 0;
+}
+SBX_HD static SBX_NOINLINE int gcmd_stash(G *g, int argc, SbxArg *av) {
+    GStr sub = argc ? GStr{av[0].p, av[0].n} : gs("push");
+    int a0 = argc ? 1 : 0;
+    bool implicit = false;
+    if (argc && av[0].n && av[0].p[0] == '-') { sub = gs("push"); a0 = 0; implicit = true; }
+    (void)implicit;
+    SbxBuf *o = g->out;
+    if (geq(sub, "list")) {
+        const uint8_t *d; uint32_t len;
+        for (int i = a0; i < argc; i++) if (av[i].n && av[i].p[0] == '-' && !gis(av[i], "--no-color")) return gunavail(g, "stash list", &av[i]);
+        if (!gv_read(g, gpath(g, "logs/refs/stash"), &d, &len)) return 0;
+        int cnt = 0; for (uint32_t k = 0; k < len; k++) if (d[k] == '\n') cnt++;
+        for (int n = 0; n < cnt; n++) {
+            uint8_t s[20]; GStr m;
+            if (!greflog_entry(g, gs("refs/stash"), n, s, &m, 0)) break;
+            sb_s(o, "stash@{"); sb_u(o, (uint64_t)n); sb_s(o, "}: "); sb_gs(o, m); sb_c(o, '\n');
+        }
+        return 0;
     }
+    if (geq(sub, "push") || geq(sub, "save")) return gstash_push(g, argc, av, a0, sub);
+    if (geq(sub, "pop") || geq(sub, "apply") || geq(sub, "drop") || geq(sub, "show")) return gstash_apply(g, argc, av, a0, sub);
     if (geq(sub, "clear")) { gv_unlink(g, gpath(g, "logs/refs/stash")); gdelete_ref(g, gs("refs/stash")); return 0; }
     return gunavail(g, "stash", &av[0]);
 }
@@ -1960,6 +2063,151 @@ SBX_HD static SBX_NOINLINE int gcmd_config(G *g, int argc, SbxArg *av) {
     return gcfg_write(g, file, key, &val, add, false) ? 0 : 128;
 }
 
+// ------------------------------------------------------------------ grep (the GPU shell's GNU grep over the tracked files) and clean
+SBX_HD static int bi_grep(SbxSh *S, int argc, SbxArg *av, SbxIO *io, bool rg);
+SBX_HD static SBX_NOINLINE int gcmd_grep(G *g, int argc, SbxArg *av) {
+    SbxArg *gv = (SbxArg *)gal(g, sizeof(SbxArg) * (argc + g->nie + 8)); int ng = 0;
+    SbxArg *spec = (SbxArg *)gal(g, sizeof(SbxArg) * (argc + 1)); int nspec = 0;
+    if (!gv || !spec) return 128;
+    gv[ng++] = SbxArg{(const uint8_t *)"grep", 4};
+    gv[ng++] = SbxArg{(const uint8_t *)"-H", 2};
+    bool have_pat = false, dd = false, count = false;
+    for (int i = 0; i < argc; i++) {
+        const SbxArg &a = av[i];
+        if (!dd && gis(a, "--")) { dd = true; continue; }
+        if (!dd && a.n > 1 && a.p[0] == '-') {
+            if (gis(a, "-e")) { if (i + 1 >= argc) return 129; gv[ng++] = a; gv[ng++] = av[++i]; have_pat = true; continue; }
+            if (gis(a, "-c") || gis(a, "--count")) { count = true; gv[ng++] = a; continue; }
+            static const char *ok[] = {"-n", "--line-number", "-i", "--ignore-case", "-l", "--files-with-matches", "-L", "--files-without-match",
+                                       "-w", "--word-regexp", "-v", "--invert-match", "-E", "--extended-regexp", "-F", "--fixed-strings", "-G",
+                                       "--basic-regexp", "-q", "--quiet", "-o", "--only-matching", "-h", "-x", "--line-regexp", "-I", "-in", "-ni", "-il", "-li", "-nw", "-wn"};
+            bool k = false;
+            for (unsigned j = 0; j < sizeof(ok) / sizeof(ok[0]); j++) if (gis(a, ok[j])) k = true;
+            if (!k) return gunavail(g, "grep", &a);
+            if (gis(a, "-G") || gis(a, "--basic-regexp")) continue;
+            gv[ng++] = a; continue;
+        }
+        if (!have_pat) { gv[ng++] = SbxArg{(const uint8_t *)"-e", 2}; gv[ng++] = a; have_pat = true; continue; }
+        // a revision (git grep PAT REV) is not available; the rest are paths
+        uint8_t t[20];
+        if (!dd && !nspec && grev(g, a.p, a.n, t)) return gunavail(g, "grep <revision>");
+        spec[nspec++] = a;
+    }
+    if (!have_pat) { gfatal(g, "no pattern given"); return 128; }
+    GSpecs ps{0, 0};
+    if (nspec && !gspecs_build(g, nspec, spec, &ps)) return 128;
+    if (!gidx_load(g)) return 128;
+    gv[ng++] = SbxArg{(const uint8_t *)"--", 2};
+    int nfiles = 0;
+    for (int k = 0; k < g->nie; k++) {
+        GitIE &e = g->ie[k];
+        if (e.flags & 0x3000) continue;
+        if (g->npfx && !(e.n > g->npfx && sbx_eq(e.path, g->npfx, g->pfx, g->npfx))) continue;
+        if (nspec && !gspec_match(g, &ps, e.path, e.n)) continue;
+        if (gwt_ino(g, e.path, e.n) < 0 || (e.mode & 0170000) != 0100000) continue;
+        gv[ng++] = SbxArg{e.path + g->npfx, e.n - g->npfx};
+        nfiles++;
+    }
+    if (!nfiles) return 1;
+    // run grep with the work tree as cwd paths (git grep reads the work-tree files)
+    SbxBuf ob; ob.cap = g->out->cap > g->out->n ? g->out->cap - g->out->n : 0; ob.p = (uint8_t *)gal(g, ob.cap + 1); ob.n = 0; ob.trunc = 0;
+    if (!ob.p) return 128;
+    SbxIO gio{(const uint8_t *)"", 0, &ob, g->err, 0};
+    int st = bi_grep(g->S, ng, gv, &gio, false);
+    if (st == SBX_UNSUPPORTED) return gunavail(g, "grep (pattern form)");
+    if (count) {
+        // git grep -c lists only files with matches
+        uint32_t i = 0;
+        while (i < ob.n) {
+            uint32_t e = i; while (e < ob.n && ob.p[e] != '\n') e++;
+            if (!(e - i >= 2 && ob.p[e - 1] == '0' && ob.p[e - 2] == ':')) { sb_put(g->out, ob.p + i, e - i); sb_c(g->out, '\n'); }
+            i = e + 1;
+        }
+    } else sb_put(g->out, ob.p, ob.n);
+    if (ob.trunc) g->out->trunc = 1;
+    return st > 1 ? 2 : st;
+}
+SBX_HD static SBX_NOINLINE int gcmd_clean(G *g, int argc, SbxArg *av) {
+    bool dry = false, force = false, dirs = false, quiet = false, nox = false, onlyx = false;
+    SbxArg *spec = (SbxArg *)gal(g, sizeof(SbxArg) * (argc + 1)); int nspec = 0;
+    if (!spec) return 128;
+    bool dd = false;
+    for (int i = 0; i < argc; i++) {
+        const SbxArg &a = av[i];
+        if (!dd && gis(a, "--")) { dd = true; continue; }
+        if (!dd && a.n > 1 && a.p[0] == '-') {
+            if (gis(a, "--dry-run")) { dry = true; continue; }
+            if (gis(a, "--force")) { force = true; continue; }
+            if (gis(a, "--quiet")) { quiet = true; continue; }
+            bool ok = a.p[1] != '-';
+            for (uint32_t k = 1; ok && k < a.n; k++) {
+                char c = (char)a.p[k];
+                if (c == 'n') dry = true; else if (c == 'f') force = true; else if (c == 'd') dirs = true; else if (c == 'q') quiet = true;
+                else if (c == 'x') nox = true; else if (c == 'X') onlyx = true; else ok = false;
+            }
+            if (!ok) return gunavail(g, "clean", &a);
+            continue;
+        }
+        spec[nspec++] = a;
+    }
+    if (!force && !dry) { gfatal(g, "clean.requireForce is true and -f not given: refusing to clean"); return 128; }
+    GSpecs ps{0, 0};
+    if (nspec && !gspecs_build(g, nspec, spec, &ps)) return 128;
+    if (!gidx_load(g)) return 128;
+    GIgnSet ign{0, 0, 0, false}, none{0, 0, 0, true};
+    GUnt *u; int nu;
+    if (!guntracked(g, nox || onlyx ? &none : &ign, nspec ? &ps : 0, 1, &u, &nu)) return 128;
+    if (dirs) {
+        // -d: untracked directories holding no files at all (empty, or only empty directories) go too
+        uint32_t skip = g->nwt ? g->nwt + 1 : 0;
+        int cap = nu + 16; for (uint32_t k = 0; k < g->V->n_ino; k++) if (sbx_vfs_under(g->V, (int)k, g->wt, g->nwt, false)) cap++;
+        GUnt *u2 = (GUnt *)gal(g, sizeof(GUnt) * cap); int n2 = 0;
+        if (!u2) return 128;
+        for (int k = 0; k < nu; k++) u2[n2++] = u[k];
+        for (uint32_t k = 0; k < g->V->n_ino; k++) {
+            if (!sbx_vfs_under(g->V, (int)k, g->wt, g->nwt, false)) continue;
+            const SbxInode &I = g->V->ino[k];
+            if (!(I.flags & SBX_I_DIR)) continue;
+            const uint8_t *p = g->V->paths + I.path_off; uint32_t pn = I.path_len;
+            const uint8_t *rp = p + skip; uint32_t rn = pn - skip;
+            if ((rn >= 4 && sbx_eq(rp, 4, (const uint8_t *)".git", 4) && (rn == 4 || rp[4] == '/'))) continue;
+            bool hasfile = false;
+            for (uint32_t j = 0; j < g->V->n_ino && !hasfile; j++) if (sbx_vfs_under(g->V, (int)j, p, pn, false) && !(g->V->ino[j].flags & SBX_I_DIR)) hasfile = true;
+            if (hasfile || gidx_has_under(g, rp, rn)) continue;
+            // only the outermost such directory (its parent has files or tracked entries, or is the top)
+            uint32_t pb = rn; while (pb > 0 && rp[pb - 1] != '/') pb--;
+            bool outer = true;
+            if (pb > 0) {
+                const uint8_t *pp = p; uint32_t ppn = skip + pb - 1; bool pfile = false;
+                for (uint32_t j = 0; j < g->V->n_ino && !pfile; j++) if (sbx_vfs_under(g->V, (int)j, pp, ppn, false) && !(g->V->ino[j].flags & SBX_I_DIR)) pfile = true;
+                outer = pfile || gidx_has_under(g, rp, pb - 1);
+            }
+            if (!outer || (nspec && !gspec_match(g, &ps, rp, rn))) continue;
+            uint8_t *q = (uint8_t *)gal(g, rn + 1); if (!q) return 128;
+            gcpy(q, rp, rn); q[rn] = '/';
+            u2[n2++] = GUnt{q, rn + 1};
+        }
+        // keep the listing sorted
+        for (int x = 1; x < n2; x++) { GUnt t = u2[x]; int y = x - 1; while (y >= 0 && sbx_cmp(u2[y].p, u2[y].n, t.p, t.n) > 0) { u2[y + 1] = u2[y]; y--; } u2[y + 1] = t; }
+        u = u2; nu = n2;
+    }
+    for (int k = 0; k < nu; k++) {
+        GStr p{u[k].p, u[k].n};
+        bool isdir = p.n && p.p[p.n - 1] == '/';
+        if (isdir && !dirs) continue;
+        if (g->npfx && !(p.n > g->npfx && sbx_eq(p.p, g->npfx, g->pfx, g->npfx))) continue;
+        if (onlyx && !gignored(g, &ign, p.p, isdir ? p.n - 1 : p.n, isdir)) continue;
+        if (!quiet || dry) { sb_s(g->out, dry ? "Would remove " : "Removing "); grelpath(g, g->out, p.p, p.n, true); sb_c(g->out, '\n'); }
+        if (dry) continue;
+        GStr w = gwpath(g, p.p, isdir ? p.n - 1 : p.n);
+        if (isdir) {
+            for (uint32_t ii = 0; ii < g->V->n_ino; ii++) if (sbx_vfs_under(g->V, (int)ii, w.p, w.n, false)) sbx_vfs_unlink(g->V, (int)ii);
+            int di = gv_lookup(g, w); if (di >= 0) sbx_vfs_unlink(g->V, di);
+        } else gv_unlink(g, w);
+    }
+    return 0;
+}
+
 // ------------------------------------------------------------------ merge (fast-forward only), check-ignore, describe, remote, init
 SBX_HD static SBX_NOINLINE int gcmd_merge(G *g, int argc, SbxArg *av) {
     bool ff_only = false, no_ff = false, quiet = false, no_stat = false; SbxArg *rev = 0;
@@ -2039,15 +2287,13 @@ SBX_HD static SBX_NOINLINE int gcmd_check_ignore(G *g, int argc, SbxArg *av) {
             if (quiet) continue;
             if (verbose) {
                 const GIgn &r = ign.r[rule];
-                // source: the .gitignore path relative to the cwd, and the line number
-                (void)r;
-                sb_s(g->out, ".gitignore::"); if (r.neg) sb_c(g->out, '!'); sb_put(g->out, r.pat, r.n); if (r.dironly) sb_c(g->out, '/'); sb_c(g->out, '\t');
+                if (r.src.n) grelpath(g, g->out, r.src.p, r.src.n, true); sb_c(g->out, ':'); sb_u(g->out, r.line); sb_c(g->out, ':');
+                sb_put(g->out, r.raw, r.nraw); sb_c(g->out, '\t');
             }
             if (excl || verbose) { sb_put(g->out, a.p, a.n); sb_c(g->out, '\n'); }
         } else if (nonmatch && verbose && !quiet) { sb_s(g->out, "::\t"); sb_put(g->out, a.p, a.n); sb_c(g->out, '\n'); }
     }
     if (!n) { gfatal(g, "no path specified"); return 128; }
-    if (verbose) return gunavail(g, "check-ignore -v");
     return found ? 0 : 1;
 }
 SBX_HD static SBX_NOINLINE int gcmd_describe(G *g, int argc, SbxArg *av) {
@@ -2384,14 +2630,14 @@ SBX_HD static SBX_NOINLINE int bi_git(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
     // the network, and git programs this system does not have
     static const char *net[] = {"clone", "fetch", "pull", "push", "ls-remote", "submodule", "remote-https", "remote-http", "send-email", "request-pull", "fetch-pack", "send-pack", "archive", "bundle", "lfs", "svn", "p4", "daemon", "http-backend", "credential"};
     for (unsigned k = 0; k < sizeof(net) / sizeof(net[0]); k++) if (is(net[k])) return gunavail(g, net[k]);
-    static const char *other[] = {"rebase", "cherry-pick", "revert", "bisect", "am", "apply", "format-patch", "blame", "annotate", "grep", "gc", "fsck", "prune", "repack",
+    static const char *other[] = {"rebase", "cherry-pick", "revert", "bisect", "am", "apply", "format-patch", "blame", "annotate", "gc", "fsck", "prune", "repack",
         "worktree", "notes", "reflog", "filter-branch", "replace", "mergetool", "difftool", "gui", "gitk", "instaweb", "range-diff", "shortlog", "whatchanged", "citool",
         "sparse-checkout", "maintenance", "pack-objects", "index-pack", "unpack-objects", "update-index", "update-ref", "write-tree", "read-tree", "commit-tree", "symbolic-ref",
-        "for-each-ref", "show-ref", "merge-base", "name-rev", "cherry", "count-objects", "verify-pack", "var", "help", "clean", "diff-tree", "diff-index", "diff-files", "show-branch",
+        "for-each-ref", "show-ref", "merge-base", "name-rev", "cherry", "count-objects", "verify-pack", "var", "help", "diff-tree", "diff-index", "diff-files", "show-branch",
         "stage", "mktree", "mktag", "rerere", "scalar", "verify-commit", "verify-tag", "interpret-trailers", "column", "check-attr", "check-ref-format", "hook", "init-db"};
     for (unsigned k = 0; k < sizeof(other) / sizeof(other[0]); k++) if (is(other[k])) return gunavail(g, other[k]);
     static const char *known[] = {"init", "add", "rm", "mv", "commit", "status", "diff", "log", "show", "rev-parse", "rev-list", "ls-files", "ls-tree", "cat-file", "hash-object",
-        "checkout", "switch", "restore", "branch", "reset", "stash", "tag", "config", "merge", "check-ignore", "describe", "remote"};
+        "checkout", "switch", "restore", "branch", "reset", "stash", "tag", "config", "merge", "check-ignore", "describe", "remote", "grep", "clean"};
     bool kn = false;
     for (unsigned k = 0; k < sizeof(known) / sizeof(known[0]); k++) if (is(known[k])) kn = true;
     if (!kn) {
@@ -2412,7 +2658,7 @@ SBX_HD static SBX_NOINLINE int bi_git(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
         if (is("hash-object")) { st = gcmd_hash_object(g, sargc, sav); goto done; }
         if (is("diff")) {
             bool noidx = false; for (int k = 0; k < sargc; k++) if (gis(sav[k], "--no-index")) noidx = true;
-            if (noidx) { st = gunavail(g, "diff --no-index"); goto done; }
+            if (noidx) { if (!gz_ready(g)) { st = 128; goto done; } st = gcmd_diff(g, sargc, sav); goto done; }
             sb_s(io->err, "warning: Not a git repository. Use --no-index to compare two paths outside a working tree\n");
             sb_s(io->err, g_diff_noindex_usage());
             st = 129; goto done;
@@ -2453,6 +2699,8 @@ SBX_HD static SBX_NOINLINE int bi_git(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
     else if (is("check-ignore")) st = gcmd_check_ignore(g, sargc, sav);
     else if (is("describe")) st = gcmd_describe(g, sargc, sav);
     else if (is("remote")) st = gcmd_remote(g, sargc, sav);
+    else if (is("grep")) st = gcmd_grep(g, sargc, sav);
+    else if (is("clean")) st = gcmd_clean(g, sargc, sav);
     else st = gunavail(g, "", &sub);
 done:
     if (g->oom || A->oom) {

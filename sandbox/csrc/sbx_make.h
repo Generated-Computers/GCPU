@@ -21,6 +21,34 @@
 #define MK_MAXDEPTH 24
 #define MK_MAXINC 6
 
+// GPU stack: recipes run in nested GPU shells (make -> shell -> cc / make), so make needs more stack than the
+// shell's default guard room (SBX_SH_STACK). The host sets g_mk_stack_room (bytes usable past the shell's start)
+// after raising the stack limit (agentd: AGENTD_STACK); 0 keeps the shell's room, and a make whose recipes would
+// not fit declines ("not available") instead of overflowing. MK_SHELL_CHAIN: what one nested shell level takes
+// before its own guarded recursion (measured with cc_gpu_test).
+#ifdef __CUDACC__
+static __device__ uint32_t g_mk_stack_room;
+static __device__ unsigned long long g_mk_stack_max;    // deepest use seen (tests)
+#endif
+#define MK_SHELL_CHAIN 4096
+SBX_HD static inline uint32_t mk_room(const SbxSh *S) {
+#ifdef __CUDA_ARCH__
+    return g_mk_stack_room > (S->stack_room ? S->stack_room : (uint32_t)SBX_SH_STACK) ? g_mk_stack_room : (S->stack_room ? S->stack_room : (uint32_t)SBX_SH_STACK);
+#else
+    (void)S; return 0;
+#endif
+}
+SBX_HD static inline uint32_t mk_used(const SbxSh *S) {
+#ifdef __CUDA_ARCH__
+    const uintptr_t sp = sbx_sp();
+    const uint32_t u = S->sp0 > sp ? (uint32_t)(S->sp0 - sp) : 0;
+    atomicMax(&g_mk_stack_max, (unsigned long long)u);
+    return u;
+#else
+    (void)S; return 0;
+#endif
+}
+
 enum { MKO_DEFAULT = 0, MKO_ENV, MKO_FILE, MKO_CMDLINE, MKO_OVERRIDE, MKO_AUTO };
 
 struct MkVar { SbxArg name, val; uint8_t flavor /*0 recursive, 1 simple*/, origin, exported, append_ts; int tgt; };
@@ -252,12 +280,16 @@ SBX_HD static inline bool mk_tmatch(Mk *M, SbxArg pat, SbxArg name, SbxArg *stem
 }
 
 // ------------------------------------------------------------------ expansion
-SBX_HD static const char *mk_funcs[] = {"subst", "patsubst", "strip", "findstring", "filter", "filter-out", "sort", "word",
+// (function-local: a namespace-scope array would be host memory in device code)
+SBX_HD static inline const char *mk_func_name(int k) {
+    static const char *const mk_funcs[] = {"subst", "patsubst", "strip", "findstring", "filter", "filter-out", "sort", "word",
     "words", "wordlist", "firstword", "lastword", "dir", "notdir", "suffix", "basename", "addsuffix", "addprefix", "join",
     "wildcard", "realpath", "abspath", "if", "or", "and", "foreach", "call", "value", "origin", "flavor", "shell", "error",
     "warning", "info", "eval", "file", "guile"};
+    return k >= 0 && k < (int)(sizeof(mk_funcs) / sizeof(mk_funcs[0])) ? mk_funcs[k] : 0;
+}
 SBX_HD static int mk_func_id(const uint8_t *p, uint32_t n) {
-    for (int k = 0; k < (int)(sizeof(mk_funcs) / sizeof(mk_funcs[0])); k++) if (sbx_eqs(p, n, mk_funcs[k])) return k;
+    for (int k = 0; mk_func_name(k); k++) if (sbx_eqs(p, n, mk_func_name(k))) return k;
     return -1;
 }
 // end of a $( ... ) / ${ ... } reference starting at s[i] (the opening bracket); n if unterminated
@@ -284,7 +316,7 @@ SBX_HD static int mk_args(const uint8_t *s, uint32_t n, SbxArg *a, int maxa) {
 }
 
 SBX_HD static SBX_NOINLINE int mk_shell(Mk *M, const uint8_t *cmd, uint32_t n, SbxBuf *out, SbxBuf *err);
-SBX_HD static bool mk_read(Mk *M, const uint8_t *d, uint32_t n, const uint8_t *fname, uint32_t nfname, int line0);
+SBX_HD static SBX_NOINLINE bool mk_read(Mk *M, const uint8_t *d, uint32_t n, const uint8_t *fname, uint32_t nfname, int line0);
 
 // value of a variable reference (name already expanded) into o
 SBX_HD static SBX_NOINLINE bool mk_varval(Mk *M, SbxArg name, MkBuf *o) {
@@ -347,7 +379,7 @@ SBX_HD static SBX_NOINLINE bool mk_varval(Mk *M, SbxArg name, MkBuf *o) {
     }
     const MkVar &V = M->v[k];
     if (V.flavor == 1) return mb_put(M, o, V.val.p, V.val.n);
-    if (++M->exp_depth > MK_MAXDEPTH || sbx_stack_low(M->S->sp0, M->S->stack_room)) {
+    if (++M->exp_depth > MK_MAXDEPTH || sbx_stack_low(M->S->sp0, mk_room(M->S))) {
         M->exp_depth--;
         SbxBuf *e = M->io->err;
         if (M->fname) { sb_put(e, M->fname, M->nfname); sb_c(e, ':'); sb_i(e, M->lineno); sb_s(e, ": "); } else mk_pfx(M, e);
@@ -363,7 +395,7 @@ SBX_HD static SBX_NOINLINE bool mk_varval(Mk *M, SbxArg name, MkBuf *o) {
 // $(fn args): fid from mk_funcs
 SBX_HD static SBX_NOINLINE bool mk_func(Mk *M, int fid, const uint8_t *s, uint32_t n, MkBuf *o) {
     SbxArg a[8];
-    const char *fn = mk_funcs[fid];
+    const char *fn = mk_func_name(fid);
     // functions whose arguments are expanded lazily
     if (fid == 22 || fid == 23 || fid == 24 || fid == 25) {   // if or and foreach
         int na = mk_args(s, n, a, fid == 25 ? 3 : (fid == 22 ? 3 : 8));
@@ -414,8 +446,9 @@ SBX_HD static SBX_NOINLINE bool mk_func(Mk *M, int fid, const uint8_t *s, uint32
         if (!mk_exp(M, a[0].p, a[0].n, &vn)) return false;
         SbxArg name = mk_trim(mb_arg(vn));
         // $(1).. $(9) as simple variables for the duration
-        MkVar sv[9]; int had[9];
-        SbxArg vals[9];
+        MkVar *sv = (MkVar *)sbx_alloc(M->A, sizeof(MkVar) * 9); int *had = (int *)sbx_alloc(M->A, sizeof(int) * 9);
+        SbxArg *vals = (SbxArg *)sbx_alloc(M->A, sizeof(SbxArg) * 9);
+        if (!sv || !had || !vals) return false;
         for (int k = 1; k < 9; k++) {
             MkBuf b{0, 0, 0};
             if (k < na && !mk_exp(M, a[k].p, a[k].n, &b)) return false;
@@ -599,7 +632,7 @@ SBX_HD static SBX_NOINLINE bool mk_func(Mk *M, int fid, const uint8_t *s, uint32
             bool g = false; for (uint32_t k = 0; k < w.n; k++) if (w.p[k] == '*' || w.p[k] == '?' || w.p[k] == '[') g = true;
             if (!g) { if (mk_exists(M, w) && (!sep() || !mb_put(M, o, w.p, w.n))) return false; continue; }
             SbxSh *S = M->S;
-            uint8_t ocwd[SBX_PATH_MAX]; uint32_t oncwd = S->ncwd;
+            uint8_t *ocwd = sbx_tmp(M->A, SBX_PATH_MAX); uint32_t oncwd = S->ncwd;
             for (uint32_t k = 0; k < oncwd; k++) ocwd[k] = S->cwd[k];
             for (uint32_t k = 0; k < M->ncwd; k++) S->cwd[k] = M->cwd[k];
             S->ncwd = M->ncwd;
@@ -674,7 +707,7 @@ SBX_HD static SBX_NOINLINE bool mk_func(Mk *M, int fid, const uint8_t *s, uint32
 SBX_HD static SBX_NOINLINE bool mk_exp(Mk *M, const uint8_t *s, uint32_t n, MkBuf *o) {
     if (!mb_grow(M, o, 0)) return false;
     if (!o->p) { if (!mb_grow(M, o, 1)) return false; }
-    if (M->exp_depth > MK_MAXDEPTH + 8 || sbx_stack_low(M->S->sp0, M->S->stack_room)) { if (!M->why) M->why = "make: expansion nesting"; return false; }
+    if (M->exp_depth > MK_MAXDEPTH + 8 || sbx_stack_low(M->S->sp0, mk_room(M->S))) { if (!M->why) M->why = "make: expansion nesting"; return false; }
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t c = s[i];
         if (c != '$') { if (!mb_c(M, o, c)) return false; continue; }
@@ -792,7 +825,7 @@ SBX_HD static SbxArg mk_join(Mk *M, SbxArg s) {
 SBX_HD static bool mk_cond_taking(Mk *M) { for (int k = 0; k < M->ncond; k++) if (!M->cond[k].taking) return false; return true; }
 
 // evaluate ifeq/ifneq arguments: "(a,b)" or "'a' 'b'" / "\"a\" \"b\""
-SBX_HD static int mk_cond_eq(Mk *M, SbxArg rest) {
+SBX_HD static SBX_NOINLINE int mk_cond_eq(Mk *M, SbxArg rest) {
     rest = mk_trim(rest);
     SbxArg a, b;
     if (rest.n && rest.p[0] == '(') {
@@ -819,7 +852,7 @@ SBX_HD static int mk_cond_eq(Mk *M, SbxArg rest) {
 }
 
 // a conditional directive? returns 1 handled, 0 not a conditional, -1 error
-SBX_HD static int mk_conditional(Mk *M, SbxArg line) {
+SBX_HD static SBX_NOINLINE int mk_conditional(Mk *M, SbxArg line) {
     SbxArg t = mk_trim(line);
     uint32_t k = 0; while (k < t.n && !mk_sp(t.p[k]) && t.p[k] != '(') k++;
     SbxArg kw{t.p, k};
@@ -892,7 +925,7 @@ SBX_HD static int mk_conditional(Mk *M, SbxArg line) {
     return 0;
 }
 
-SBX_HD static bool mk_assign(Mk *M, SbxArg lhs, const char *op, SbxArg rhs, uint8_t origin, bool exp, int tgt) {
+SBX_HD static SBX_NOINLINE bool mk_assign(Mk *M, SbxArg lhs, const char *op, SbxArg rhs, uint8_t origin, bool exp, int tgt) {
     MkBuf nm{0, 0, 0};
     if (!mk_expa(M, mk_trim(lhs), &nm)) return false;
     SbxArg name = mk_trim(mb_arg(nm));
@@ -942,7 +975,7 @@ SBX_HD static bool mk_assign(Mk *M, SbxArg lhs, const char *op, SbxArg rhs, uint
     return true;
 }
 
-SBX_HD static bool mk_read_file(Mk *M, SbxArg name, bool must, bool *found);
+SBX_HD static SBX_NOINLINE bool mk_read_file(Mk *M, SbxArg name, bool must, bool *found);
 
 // The current rule (M->rule_seq) gives file f recipe lines: a recipe of an earlier rule is replaced (GNU warns).
 SBX_HD static bool mk_recipe_owner(Mk *M, int f, int line) {
@@ -960,7 +993,7 @@ SBX_HD static bool mk_recipe_owner(Mk *M, int f, int line) {
 }
 
 // One logical makefile line (not a recipe line). Returns false on error (M->why / M->fatal).
-SBX_HD static bool mk_line(Mk *M, SbxArg raw, int *cur_rule_files, int *ncur, MkPat **cur_pat, int line) {
+SBX_HD static SBX_NOINLINE bool mk_line(Mk *M, SbxArg raw, int *cur_rule_files, int *ncur, MkPat **cur_pat, int line) {
     SbxArg ln = mk_join(M, raw);
     uint32_t cut = mk_uncomment(ln.p, ln.n);
     SbxArg L{ln.p, cut};
@@ -1229,8 +1262,9 @@ SBX_HD static bool mk_line(Mk *M, SbxArg raw, int *cur_rule_files, int *ncur, Mk
 }
 
 // Read makefile text. Recipe lines (TAB-led after a rule) attach to the rule's targets.
-SBX_HD static bool mk_read(Mk *M, const uint8_t *d, uint32_t n, const uint8_t *fname, uint32_t nfname, int line0) {
-    int cur[64]; int ncur = 0; MkPat *curp = 0;
+SBX_HD static SBX_NOINLINE bool mk_read(Mk *M, const uint8_t *d, uint32_t n, const uint8_t *fname, uint32_t nfname, int line0) {
+    int *cur = (int *)sbx_alloc(M->A, sizeof(int) * 64); int ncur = 0; MkPat *curp = 0;
+    if (!cur) { if (!M->why) M->why = "make: out of memory"; return false; }
     const uint8_t *ofn = M->fname; uint32_t onf = M->nfname; int oline = M->lineno;
     M->fname = fname; M->nfname = nfname;
     int line = line0;
@@ -1344,7 +1378,7 @@ fail:
     return false;
 }
 
-SBX_HD static bool mk_read_file(Mk *M, SbxArg name, bool must, bool *found) {
+SBX_HD static SBX_NOINLINE bool mk_read_file(Mk *M, SbxArg name, bool must, bool *found) {
     *found = false;
     if (M->inc_depth >= MK_MAXINC) { M->why = "make: includes nested too deep"; return false; }
     uint8_t *rel = sbx_tmp(M->A, SBX_PATH_MAX);
@@ -1379,11 +1413,14 @@ SBX_HD static SBX_NOINLINE int mk_shell(Mk *M, const uint8_t *cmd, uint32_t n, S
     SbxCtx *C = P->C;
     SbxArena *A = C->A;
     if (!sh_flush_all(P)) { M->why = P->why ? P->why : "make: flush"; return SBX_UNSUPPORTED; }
+#ifdef __CUDA_ARCH__
+    if (mk_used(P) + MK_SHELL_CHAIN > mk_room(P)) { M->why = "make: recipes nested too deep for the GPU stack"; return SBX_UNSUPPORTED; }
+#endif
     const uint64_t mark = A->n;
     SbxSh *S = (SbxSh *)sbx_alloc(A, sizeof(SbxSh));
     if (!S) { M->why = "make: out of memory"; return SBX_UNSUPPORTED; }
     for (uint32_t b = 0; b < sizeof(SbxSh); b++) ((uint8_t *)S)[b] = 0;
-    S->C = C; S->gpu_only = P->gpu_only; S->stack_room = P->stack_room; S->sp0 = P->sp0;
+    S->C = C; S->gpu_only = P->gpu_only; S->stack_room = mk_room(P); S->sp0 = P->sp0;
     for (uint32_t k = 0; k < M->ncwd; k++) S->cwd[k] = M->cwd[k];
     S->ncwd = M->ncwd;
     S->heap = (uint8_t *)sbx_alloc(A, SH_HEAP); S->heap_n = 0; S->heap_cap = SH_HEAP;
@@ -1656,7 +1693,7 @@ SBX_HD static SBX_NOINLINE int mk_update(Mk *M, int goal, int parent_of_goal) {
 }
 
 // ------------------------------------------------------------------ database print (-p, reduced)
-SBX_HD static void mk_print_db(Mk *M) {
+SBX_HD static SBX_NOINLINE void mk_print_db(Mk *M) {
     SbxBuf *o = M->io->out;
     sb_s(o, "\n# Make data base, printed by the GCPU GPU make (a reduced GNU make database)\n\n# Variables\n\n");
     for (int k = 0; k < M->nv; k++) {
@@ -1697,7 +1734,7 @@ SBX_HD static void mk_print_db(Mk *M) {
 }
 
 // ------------------------------------------------------------------ main
-SBX_HD static void mk_builtins(Mk *M) {
+SBX_HD static SBX_NOINLINE void mk_builtins(Mk *M) {
     static const char *bv[][2] = {
         {"CC", "cc"}, {"CXX", "g++"}, {"CPP", "$(CC) -E"}, {"AR", "ar"}, {"ARFLAGS", "rv"}, {"AS", "as"}, {"RM", "rm -f"},
         {"LD", "ld"}, {"LEX", "lex"}, {"YACC", "yacc"}, {"MAKE", "make"}, {"MAKE_COMMAND", "make"}, {"SHELL", "/bin/sh"},
@@ -1729,7 +1766,7 @@ SBX_HD static void mk_builtins(Mk *M) {
     }
 }
 
-SBX_HD static void mk_dirmsg(Mk *M, bool enter) {
+SBX_HD static SBX_NOINLINE void mk_dirmsg(Mk *M, bool enter) {
     SbxBuf *o = M->io->out;
     mk_pfx(M, o); sb_s(o, enter ? "Entering directory '" : "Leaving directory '");
     sb_s(o, SBX_ROOT); if (M->ncwd) { sb_c(o, '/'); sb_put(o, M->cwd, M->ncwd); }
@@ -1761,9 +1798,10 @@ SBX_HD static SBX_NOINLINE int sbx_make_main(SbxSh *S, int argc, SbxArg *av, Sbx
         uint8_t t[12]; uint32_t tn; sh_utoa(M->level, t, &tn); for (uint32_t k = 0; k < tn; k++) M->pfx[n++] = t[k];
         M->pfx[n++] = ']'; M->npfx = n;
     }
-    SbxArg files[8]; int nfiles = 0;
-    SbxArg goals[64]; int ngoals = 0;
-    SbxArg dirs[8]; int ndirs = 0;
+    SbxArg *files = (SbxArg *)sbx_alloc(A, sizeof(SbxArg) * 8); int nfiles = 0;
+    SbxArg *goals = (SbxArg *)sbx_alloc(A, sizeof(SbxArg) * 64); int ngoals = 0;
+    SbxArg *dirs = (SbxArg *)sbx_alloc(A, sizeof(SbxArg) * 8); int ndirs = 0;
+    if (!files || !goals || !dirs) { S->why = "make: out of memory"; return SBX_UNSUPPORTED; }
     auto opt_letters = [&](const uint8_t *p, uint32_t n) -> bool {
         for (uint32_t k = 0; k < n; k++) {
             switch (p[k]) {
@@ -1794,8 +1832,8 @@ SBX_HD static SBX_NOINLINE int sbx_make_main(SbxSh *S, int argc, SbxArg *av, Sbx
     }
     for (int i = 1; i < argc; i++) {
         SbxArg a = av[i];
-        if (a.n >= 2 && a.p[0] == '-' && a.p[1] == '-') {
-            if (mk_eq(a, "--version")) {
+        if ((a.n >= 2 && a.p[0] == '-' && a.p[1] == '-') || mk_eq(a, "-v")) {
+            if (mk_eq(a, "--version") || mk_eq(a, "-v")) {
                 SbxBuf *o = io->out;
                 sb_s(o, "GNU Make 4.2.1\nBuilt for x86_64-pc-linux-gnu\nCopyright (C) 1988-2016 Free Software Foundation, Inc.\n"
                         "License GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>\n"
@@ -1982,7 +2020,8 @@ SBX_HD static SBX_NOINLINE int bi_install(SbxSh *S, int argc, SbxArg *av, SbxIO 
     SbxVfs *V = S->C->V;
     bool dmode = false, D = false, verbose = false;
     uint32_t mode = 0755; SbxArg tdir{0, 0};
-    SbxArg ops[64]; int nops = 0;
+    SbxArg *ops = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * 64); int nops = 0;   // arena: off the GPU stack
+    if (!ops) return SBX_UNSUPPORTED;
     for (int i = 1; i < argc; i++) {
         SbxArg a = av[i];
         if (a.n >= 2 && a.p[0] == '-' && !(a.n == 2 && a.p[1] == '-')) {

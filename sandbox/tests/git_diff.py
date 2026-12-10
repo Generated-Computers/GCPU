@@ -133,7 +133,11 @@ def gen_case(r, steps):
                                  "git rev-parse --short HEAD", "git rev-parse --abbrev-ref HEAD", "git ls-files", "git ls-files -s", "git ls-tree -r HEAD",
                                  "git ls-files -o --exclude-standard", "git rm -q --cached %s" % shquote(f), "git rm %s" % shquote(f),
                                  "git mv %s moved_%d.txt" % (shquote(f), r.randint(0, 9)), "git config user.name 'Bob B'", "git config --get user.name",
-                                 "git describe --tags --always", "git cat-file -p HEAD", "git check-ignore x.log build/out.log data.txt"]))
+                                 "git describe --tags --always", "git cat-file -p HEAD", "git check-ignore x.log build/out.log data.txt",
+                                 "git grep -n line", "git grep -c -i todo", "git grep -l def -- src", "git clean -n", "git clean -nd",
+                                 "git clean -fd", "git clean -ndx", "git log --graph --oneline", "git log --graph -3 --stat",
+                                 "git log --author=Ada --oneline -3", "git log --grep=change --oneline", "git commit -q -m 'paths' %s" % shquote(f),
+                                 "git diff --no-index README.md data.txt", "git check-ignore -v x.log build/out.log"]))
     script = "\n".join(s + "\necho \"[$?]\"" if i > 0 else s for i, s in enumerate(out))
     return script, {k: v.encode() for k, v in files.items()}
 
@@ -259,6 +263,8 @@ SURVEY_REPO = [
     "git diff --cached --stat; echo y > new.txt; git add --dry-run -A; git rm -q src/util.py; git status --short --; git log --oneline -10 --",
     "git config --global user.name 'G U'; git config user.email g@u; git config --get user.name; git config --list | sort; git status -s",
     "git stash list; echo z >> data.txt; git stash; git stash list; git stash show; git stash pop; git status -s; git diff --stat",
+    "cp data.txt d2.txt; echo more >> d2.txt; git diff --no-index data.txt d2.txt; echo \"[$?]\"; git diff --no-index --stat data.txt d2.txt; git diff --no-index data.txt nope; echo \"[$?]\"",
+    "git check-ignore -v x.log README.md; echo \"[$?]\"; git check-ignore x.log; git check-ignore -q README.md; echo \"[$?]\"",
 ]
 
 
@@ -403,7 +409,9 @@ def split_steps(out):
 
 def show_step(script, gout, jout):
     cmds = [c for c in script.split("\necho \"[$?]\"")]
-    gs, js = split_steps(gout), split_steps(jout)
+    import re
+    norm = lambda t: re.sub(r"(?m)^/bin/bash: line \d+: ", "/bin/bash: line N: ", t)
+    gs, js = split_steps(norm(gout)), split_steps(norm(jout))
     for k in range(max(len(gs), len(js))):
         a = gs[k] if k < len(gs) else "<none>"
         b = js[k] if k < len(js) else "<none>"

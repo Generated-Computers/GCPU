@@ -89,3 +89,51 @@
      ret = 0;
   the_end:
      tcc_free(data);
+--- a/riscv64-gen.c	2026-12-10 00:10:44.970677090 +0100
++++ b/riscv64-gen.c	2026-12-10 02:23:38.065642606 +0100
+@@ -28,7 +28,8 @@
+ 
+ #define MAX_ALIGN 16
+ 
+-#define CHAR_IS_UNSIGNED
++/* GCPU: char is signed, as on x86-64 (the programs agents write and test against gcc on x86-64) */
++/* #define CHAR_IS_UNSIGNED */
+ 
+ /* define if return values need to be extended explicitely
+    at caller side (for interfacing with non-TCC compilers) */
+@@ -237,14 +238,21 @@
+ 
+ static void load_large_constant(int rr, int fc, uint32_t pi)
+ {
+-    if (fc < 0)
+-	pi++;
+-    o(0x37 | (rr << 7) | UPPER(pi)); // lui RR, up(up(fc))
+-    EI(0x13, 0, rr, rr, SIGN11(pi));   // addi RR, RR, lo(up(fc))
++    /* GCPU fix: exact decomposition of the 64-bit value pi:fc (the stock code dropped the carry when the rounded
++       upper 12 bits of fc reached 0x800, e.g. 0x17ffffffd loaded as 0x7ffffffd). The caller adds SIGN7(fc). */
++    int64_t v = (int64_t)(((uint64_t)pi << 32) | (uint32_t)fc);
++    int64_t w = v - (int64_t)SIGN7(fc);
++    int64_t w8 = w >> 8;
++    int64_t c = ((w8 & 0xfff) ^ 0x800) - 0x800;
++    int64_t w20 = (w8 - c) >> 12;
++    int64_t b = ((w20 & 0xfff) ^ 0x800) - 0x800;
++    int a = (int)((w20 - b) >> 12);
++    o(0x37 | (rr << 7) | UPPER(a)); // lui RR, up(a)
++    EI(0x13, 0, rr, rr, SIGN11(a));  // addi RR, RR, lo(a)
+     EI(0x13, 1, rr, rr, 12); // slli RR, RR, 12
+-    EI(0x13, 0, rr, rr, SIGN11(((unsigned)fc + (1 << 19)) >> 20)); // addi RR, RR, up(lo(fc))
++    EI(0x13, 0, rr, rr, (int)b); // addi RR, RR, b
+     EI(0x13, 1, rr, rr, 12); // slli RR, RR, 12
+-    EI(0x13, 0, rr, rr, SIGN11(((unsigned)fc + (1 << 7)) >> 8));  // addi RR, RR, lo1(lo(fc))
++    EI(0x13, 0, rr, rr, (int)c);  // addi RR, RR, c
+     EI(0x13, 1, rr, rr, 8); // slli RR, RR, 8
+ }
+ 
+@@ -304,6 +312,7 @@
+             }
+             if (is_dbl) {
+                 load_large_constant(6, (int)val, (int)(val >> 32));
++                EI(0x13, 0, 6, 6, SIGN7((int)val)); // GCPU: addi t1, t1, the low bits
+             } else {
+                 if (LOW_OVERFLOW(fc))
+                     o(0x37 | (6 << 7) | UPPER(fc)); // lui t1, upper

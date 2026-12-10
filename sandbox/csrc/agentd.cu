@@ -632,7 +632,8 @@ __device__ __noinline__ int agd_init_t0(Agd *D, int k, const int32_t **ids) {
         if (r > 0) sbx_vfs_write(&S->ag->V, rel, (uint32_t)r, q, dl);
         q += dl;
     }
-    S->ag->V.sealed = 1;                     // /skills is read-only from here on
+    sbx_sys_populate(&S->ag->V);             // /usr/bin: the programs the GPU provides (sbx_sysns.h)
+    S->ag->V.sealed = 1;                     // /skills and /usr are read-only from here on
     S->clock0 = S->ag->V.clock; S->nino0 = S->ag->V.n_ino;
     const int32_t *pids = (const int32_t *)(slot + sizeof(AgdTask));
     S->prefix_len = tk->prefix_len <= S->prefix_cap && tk->prefix_len <= tk->n_prompt ? tk->prefix_len : 0;
@@ -1161,7 +1162,10 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
       fprintf(stderr, "agentd: kernel loaded (%zu B local per thread, %d regs)\n", fa.localSizeBytes, fa.numRegs); }
     HCK(cudaDeviceSynchronize());
     { size_t got = 0; cudaDeviceGetLimit(&got, cudaLimitStackSize);
-      fprintf(stderr, "agentd: stack limit %zu B per thread\n", got); }
+      fprintf(stderr, "agentd: stack limit %zu B per thread\n", got);
+      // make's recipes nest GPU shells (sbx_make.h): with a raised AGENTD_STACK they may use it (else make declines them)
+      uint32_t mk_room = got > 7168 ? (uint32_t)(got - 4800 - 576) : 0;
+      HCK(cudaMemcpyToSymbol(g_mk_stack_room, &mk_room, sizeof(mk_room))); }
     cudaStream_t s; HCK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     HCK(cudaDeviceSynchronize());
     AgdHost *h = new AgdHost{dD, ctl, bytes, s, dimg, 0, nworkers};

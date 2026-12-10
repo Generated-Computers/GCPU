@@ -265,44 +265,53 @@ SBX_HD static SBX_NOINLINE void jq_strtext(SbxBuf *o, const uint8_t *s, uint32_t
     }
     sb_c(o, '"');
 }
-// indent < 0: compact; sortk: -S
+// indent < 0: compact; sortk: -S. Iterative (an explicit stack in the arena): output depth costs no GPU stack.
+struct JqDFr { const Jv *v; uint32_t k; int *ix; };
 SBX_HD static SBX_NOINLINE bool jq_dump(JqCtx *J, const Jv *v, SbxBuf *o, int indent, int level, bool sortk, bool tab) {
-    if (level > 64 || sbx_stack_low(J->S->sp0, J->S->stack_room)) { JQ_FAIL(J, "jq: output nested too deep"); return false; }
+    const int MAXD = 512;
+    JqDFr *st = 0; int d = 0;
     auto nl = [&](int lv) { if (indent < 0) return; sb_c(o, '\n'); for (int q = 0; q < lv; q++) { if (tab) sb_c(o, '\t'); else for (int z = 0; z < indent; z++) sb_c(o, ' '); } };
-    switch (v->k) {
-        case JV_NULL: sb_s(o, "null"); return true;
-        case JV_FALSE: sb_s(o, "false"); return true;
-        case JV_TRUE: sb_s(o, "true"); return true;
-        case JV_NUM: return jq_numtext(J, v->d, o);
-        case JV_STR: jq_strtext(o, v->s, v->n); return true;
-        case JV_ARR:
-            if (!v->n) { sb_s(o, "[]"); return true; }
-            sb_c(o, '[');
-            for (uint32_t k = 0; k < v->n; k++) {
-                if (k) sb_c(o, ',');
-                nl(level + 1);
-                if (!jq_dump(J, v->a[k], o, indent, level + 1, sortk, tab)) return false;
+    const Jv *cur = v;
+    for (;;) {
+        // emit cur (a scalar, an empty container, or open a container)
+        bool opened = false;
+        switch (cur->k) {
+            case JV_NULL: sb_s(o, "null"); break;
+            case JV_FALSE: sb_s(o, "false"); break;
+            case JV_TRUE: sb_s(o, "true"); break;
+            case JV_NUM: if (!jq_numtext(J, cur->d, o)) return false; break;
+            case JV_STR: jq_strtext(o, cur->s, cur->n); break;
+            case JV_ARR: case JV_OBJ:
+                if (!cur->n) { sb_s(o, cur->k == JV_ARR ? "[]" : "{}"); break; }
+                if (!st) { st = (JqDFr *)sbx_alloc(J->A, sizeof(JqDFr) * (MAXD + 1)); if (!st) { JQ_FAIL(J, "out of memory"); return false; } }
+                if (d >= MAXD) { JQ_FAIL(J, "jq: output nested too deep"); return false; }
+                st[d].v = cur; st[d].k = 0; st[d].ix = 0;
+                if (cur->k == JV_OBJ && sortk) { st[d].ix = jq_sorted_keys(J, cur); if (!st[d].ix) return false; }
+                d++;
+                sb_c(o, cur->k == JV_ARR ? '[' : '{');
+                opened = true;
+                break;
+            default: return false;
+        }
+        (void)opened;
+        // next element of the innermost open container (closing finished ones)
+        for (;;) {
+            if (d == 0) return true;
+            JqDFr &f = st[d - 1];
+            const int lv = level + d;
+            if (f.k < f.v->n) {
+                uint32_t q = f.ix ? (uint32_t)f.ix[f.k] : f.k;
+                if (f.k) sb_c(o, ',');
+                nl(lv);
+                if (f.v->k == JV_OBJ) { jq_strtext(o, f.v->key[q].p, f.v->key[q].n); sb_c(o, ':'); if (indent >= 0) sb_c(o, ' '); }
+                f.k++;
+                cur = f.v->a[q];
+                break;
             }
-            nl(level); sb_c(o, ']');
-            return true;
-        case JV_OBJ: {
-            if (!v->n) { sb_s(o, "{}"); return true; }
-            int *ix = sortk ? jq_sorted_keys(J, v) : 0;
-            if (sortk && !ix) return false;
-            sb_c(o, '{');
-            for (uint32_t k = 0; k < v->n; k++) {
-                uint32_t q = ix ? (uint32_t)ix[k] : k;
-                if (k) sb_c(o, ',');
-                nl(level + 1);
-                jq_strtext(o, v->key[q].p, v->key[q].n);
-                sb_c(o, ':'); if (indent >= 0) sb_c(o, ' ');
-                if (!jq_dump(J, v->a[q], o, indent, level + 1, sortk, tab)) return false;
-            }
-            nl(level); sb_c(o, '}');
-            return true;
+            nl(lv - 1); sb_c(o, f.v->k == JV_ARR ? ']' : '}');
+            d--;
         }
     }
-    return false;
 }
 SBX_HD static SBX_NOINLINE Jv *jq_tojson(JqCtx *J, const Jv *v) {
     SbxBuf o; o.cap = 1 << 16; o.p = (uint8_t *)sbx_alloc(J->A, o.cap); o.n = 0; o.trunc = 0;
@@ -324,7 +333,8 @@ struct JqNode {
 };
 struct JqProg { JqNode *nd; int n, cap; };
 
-struct JqP { JqCtx *J; JqProg *P; const uint8_t *s; uint32_t n, i; int depth; };
+struct JqDefs { const uint8_t *nm[32]; uint32_t nn[32]; int node[32]; int n; };   // def NAME: BODY; (no parameters)
+struct JqP { JqCtx *J; JqProg *P; const uint8_t *s; uint32_t n, i; int depth; JqDefs *defs; };
 SBX_HD static inline void jp_ws(JqP *p) {
     for (;;) {
         while (p->i < p->n && jq_ws(p->s[p->i])) p->i++;
@@ -538,7 +548,7 @@ SBX_HD static SBX_NOINLINE int jp_term(JqP *p) {
         p->i++;
         const uint8_t *nm; uint32_t nn;
         if (!jp_ident(p, &nm, &nn)) { JQ_FAIL(J, "jq: variable"); return 0; }
-        if (sbx_eqs(nm, nn, "__loc__") || sbx_eqs(nm, nn, "ENV")) { JQ_FAIL(J, "jq: $ENV / $__loc__"); return 0; }
+        if (sbx_eqs(nm, nn, "__loc__")) { JQ_FAIL(J, "jq: $__loc__"); return 0; }
         t = jp_node(p, Q_VAR); p->P->nd[t].name = nm; p->P->nd[t].nn = nn;
     } else if (c == '@') {
         p->i++;
@@ -579,7 +589,10 @@ SBX_HD static SBX_NOINLINE int jp_term(JqP *p) {
         int upd = jp_pipe(p);
         if (!jp_eat(p, ")")) { JQ_FAIL(J, "jq: reduce syntax"); return 0; }
         t = jp_node(p, Q_REDUCE); JqNode &x = p->P->nd[t]; x.a = src; x.b = init; x.c = upd; x.name = nm; x.nn = nn;
-    } else if (jp_is(p, "def") || jp_is(p, "try") || jp_is(p, "label") || jp_is(p, "foreach") || jp_is(p, "import") || jp_is(p, "include")) {
+    } else if (jp_is(p, "def")) {
+        // a definition inside a term (e.g. after "(" ): parsed by jp_pipe
+        t = jp_pipe(p);
+    } else if (jp_is(p, "try") || jp_is(p, "label") || jp_is(p, "foreach") || jp_is(p, "import") || jp_is(p, "include")) {
         JQ_FAIL(J, "jq: def / try / label / foreach"); return 0;
     } else if (sh_isname0(c)) {
         const uint8_t *nm; uint32_t nn;
@@ -597,11 +610,18 @@ SBX_HD static SBX_NOINLINE int jp_term(JqP *p) {
                     break;
                 }
             }
-            t = jp_node(p, Q_CALL); JqNode &x = p->P->nd[t]; x.name = nm; x.nn = nn;
-            int *a = (int *)sbx_alloc(J->A, sizeof(int) * (na + 1));
-            if (!a) return 0;
-            for (int k = 0; k < na; k++) a[k] = args[k];
-            p->P->nd[t].args = a; p->P->nd[t].nargs = na;
+            int ud = -1;
+            if (na == 0 && p->defs) for (int k = p->defs->n - 1; k >= 0 && ud < 0; k--) if (sbx_eq(p->defs->nm[k], p->defs->nn[k], nm, nn)) ud = p->defs->node[k];
+            if (ud >= 0) t = ud;                              // a user definition: its body
+            else if (na == 0 && sbx_eqs(nm, nn, "env")) {          // def env: $ENV;
+                t = jp_node(p, Q_VAR); p->P->nd[t].name = (const uint8_t *)"ENV"; p->P->nd[t].nn = 3;
+            } else {
+                t = jp_node(p, Q_CALL); JqNode &x = p->P->nd[t]; x.name = nm; x.nn = nn;
+                int *a = (int *)sbx_alloc(J->A, sizeof(int) * (na + 1));
+                if (!a) return 0;
+                for (int k = 0; k < na; k++) a[k] = args[k];
+                p->P->nd[t].args = a; p->P->nd[t].nargs = na;
+            }
         }
     } else { JQ_FAIL(J, "jq: syntax"); return 0; }
     t = jp_suffix(p, t);
@@ -671,6 +691,28 @@ SBX_HD static SBX_NOINLINE int jp_comma(JqP *p) {
 }
 SBX_HD static SBX_NOINLINE int jp_pipe(JqP *p) {
     if (++p->depth > 40) { JQ_FAIL(p->J, "jq: filter nested too deep"); return 0; }
+    // def NAME: BODY; REST -- parameterless definitions; a call of NAME is BODY's node (shared subtree)
+    jp_ws(p);
+    if (jp_is(p, "def")) {
+        int nd0 = p->defs ? p->defs->n : 0;
+        while (!p->J->why && jp_is(p, "def")) {
+            p->i += 3;
+            jp_ws(p);
+            const uint8_t *nm; uint32_t nn;
+            if (!jp_ident(p, &nm, &nn)) { JQ_FAIL(p->J, "jq: def syntax"); return 0; }
+            if (!jp_eat(p, ":")) { JQ_FAIL(p->J, "jq: def with parameters"); return 0; }
+            int body = jp_pipe(p);
+            if (p->J->why || !jp_eat(p, ";")) { JQ_FAIL(p->J, "jq: def syntax"); return 0; }
+            if (!p->defs) { p->defs = (JqDefs *)sbx_alloc(p->J->A, sizeof(JqDefs)); if (!p->defs) { JQ_FAIL(p->J, "out of memory"); return 0; } p->defs->n = 0; }
+            if (p->defs->n >= 32) { JQ_FAIL(p->J, "jq: too many defs"); return 0; }
+            p->defs->nm[p->defs->n] = nm; p->defs->nn[p->defs->n] = nn; p->defs->node[p->defs->n] = body; p->defs->n++;
+            jp_ws(p);
+        }
+        int r = jp_pipe(p);
+        if (p->defs) p->defs->n = nd0;           // the definitions' scope ends with the expression after them
+        p->depth--;
+        return r;
+    }
     // term as $x | body
     uint32_t save = p->i;
     int src = jp_postfix(p);
@@ -1703,6 +1745,79 @@ SBX_HD static SBX_NOINLINE bool jq_call(JqCtx *J, const JqProg *P, const JqNode 
 }
 
 // ------------------------------------------------------------------ jq [-c -r -j -n -s -S -e --tab --indent n --arg k v --argjson k j] filter [files]
+// A file's text for jq (-f, --slurpfile, --rawfile, inputs); false: jq's error printed (*st = 2) or decline.
+SBX_HD static SBX_NOINLINE bool jq_readf(SbxSh *S, SbxIO *io, const SbxArg &f, const uint8_t **d, uint32_t *n, int *st) {
+    if (sbx_eqs(f.p, f.n, "-") || sbx_eqs(f.p, f.n, "/dev/stdin")) { *d = io->in; *n = io->nin; io->took = 1; return true; }
+    if (sbx_eqs(f.p, f.n, "/dev/null")) { *d = (const uint8_t *)""; *n = 0; return true; }
+    uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
+    int r = sbx_path_norm(S->cwd, S->ncwd, f.p, f.n, rel);
+    if (r < 0) { S->why = "path outside workspace"; return false; }
+    int idx = r == 0 ? -2 : sbx_vfs_lookup(S->C->V, rel, (uint32_t)r);
+    if (idx == -1) { sb_s(io->err, "jq: error: Could not open file "); sb_put(io->err, f.p, f.n); sb_s(io->err, ": No such file or directory\n"); *st = 2; return false; }
+    if (idx == -2 || (S->C->V->ino[idx].flags & SBX_I_DIR)) { S->why = "jq: a directory as a file"; return false; }
+    *d = sbx_vfs_data(S->C->V, idx); *n = S->C->V->ino[idx].size;
+    return true;
+}
+// Several input files as one text (jq's parser runs across them); missing ones are reported and skipped (*st = 2).
+SBX_HD static SBX_NOINLINE bool jq_cat_files(SbxSh *S, SbxIO *io, const SbxArg *files, int nf, const uint8_t **d, uint32_t *dn, int *st) {
+    const uint8_t **fdp = (const uint8_t **)sbx_alloc(S->C->A, sizeof(uint8_t *) * nf); uint32_t *fdn = (uint32_t *)sbx_alloc(S->C->A, 4ull * nf);
+    if (!fdp || !fdn) return false;
+    uint64_t tot = 0;
+    for (int k = 0; k < nf; k++) {
+        int fs = 0;
+        if (!jq_readf(S, io, files[k], &fdp[k], &fdn[k], &fs)) { if (!fs) return false; *st = fs; fdp[k] = 0; fdn[k] = 0; continue; }
+        tot += fdn[k];
+    }
+    uint8_t *b = (uint8_t *)sbx_alloc(S->C->A, tot + 1);
+    if (!b) return false;
+    uint64_t q = 0;
+    for (int k = 0; k < nf; k++) for (uint32_t z = 0; z < fdn[k]; z++) b[q++] = fdp[k][z];
+    *d = b; *dn = (uint32_t)tot;
+    return true;
+}
+
+// $ENV: the exported variables (in the order the shell made them; jq reads environ), bound in front of env
+SBX_HD static SBX_NOINLINE JqEnv *jq_env_bind(JqCtx *J, SbxSh *S, JqEnv *env) {
+    Jv *o = jq_new(J, JV_OBJ);
+    int ne = 0; for (int k = 0; k < S->nvar; k++) if ((S->var[k].flags & SHV_EXPORT) && !(S->var[k].flags & SHV_ARRAY)) ne++;
+    SbxArg *ks = (SbxArg *)sbx_alloc(J->A, sizeof(SbxArg) * (ne + 1)); Jv **vs = (Jv **)sbx_alloc(J->A, sizeof(Jv *) * (ne + 1));
+    JqEnv *e = (JqEnv *)sbx_alloc(J->A, sizeof(JqEnv));
+    if (!ks || !vs || !e) return 0;
+    int q = 0;
+    for (int k = 0; k < S->nvar; k++) {
+        const ShVar &v = S->var[k];
+        if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ARRAY)) continue;
+        if (!jq_utf8_ok(v.val, v.vlen)) { S->why = "jq: $ENV with invalid UTF-8"; return 0; }
+        ks[q] = SbxArg{v.name, v.nlen}; vs[q] = jq_str(J, v.val, v.vlen); q++;
+    }
+    o->key = ks; o->a = vs; o->n = (uint32_t)q;
+    e->name = (const uint8_t *)"ENV"; e->nn = 3; e->v = o; e->next = env;
+    return e;
+}
+// --slurpfile NAME FILE (raw: --rawfile): the variable, bound in front of env; 0: error printed (*st) or decline
+SBX_HD static SBX_NOINLINE JqEnv *jq_file_var(JqCtx *J, SbxSh *S, SbxIO *io, const SbxArg &name, const SbxArg &file, bool raw, JqEnv *env, int *st) {
+    const uint8_t *fd; uint32_t fdn;
+    if (!jq_readf(S, io, file, &fd, &fdn, st)) return 0;
+    JqEnv *e = (JqEnv *)sbx_alloc(J->A, sizeof(JqEnv));
+    if (!e) return 0;
+    e->name = name.p; e->nn = name.n; e->next = env;
+    if (raw) {
+        if (!jq_utf8_ok(fd, fdn)) { S->why = "jq: invalid UTF-8"; return 0; }
+        e->v = jq_str(J, fd, fdn);
+    } else {
+        JqList vs; vs.v = 0; vs.n = vs.cap = 0;
+        for (uint32_t q = 0;;) {
+            while (q < fdn && jq_ws(fd[q])) q++;
+            if (q >= fdn) break;
+            Jv *x = jq_parse_value(J, fd, fdn, &q);
+            if (!x) { S->why = J->why ? J->why : "jq input"; return 0; }
+            if (!jl_push(J, &vs, x)) return 0;
+        }
+        e->v = jq_arr(J, &vs);
+    }
+    return e;
+}
+
 SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
     JqCtx *J = (JqCtx *)sbx_alloc(S->C->A, sizeof(JqCtx));
     if (!J) return SBX_UNSUPPORTED;
@@ -1714,9 +1829,11 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
     J->vfalse = J->vnull + 1; J->vtrue = J->vnull + 2;
     memset(J->vnull, 0, 3 * sizeof(Jv)); J->vnull->k = JV_NULL; J->vfalse->k = JV_FALSE; J->vtrue->k = JV_TRUE;
     bool compact = false, raw = false, join = false, nullin = false, slurp = false, sortk = false, tab = false, estat = false;
+    bool rawin = false, ffile = false;
     int indent = 2;
     const uint8_t *filt = 0; uint32_t nfilt = 0;
     SbxArg files[16]; int nf = 0;
+    auto readf = [&](const SbxArg &f, const uint8_t **d, uint32_t *n, int *st) -> bool { return jq_readf(S, io, f, d, n, st); };
     JqEnv *env = 0;
     bool opts = true;
     for (int i = 1; i < argc; i++) {
@@ -1724,16 +1841,24 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
         if (opts && a.n > 1 && a.p[0] == '-') {
             if (sbx_eqs(a.p, a.n, "--")) { opts = false; continue; }
             if (a.p[1] == '-') {
-                if (sbx_eqs(a.p, a.n, "--compact-output")) compact = true;
+                if (sbx_eqs(a.p, a.n, "--compact-output")) { compact = true; tab = false; }
                 else if (sbx_eqs(a.p, a.n, "--raw-output")) raw = true;
                 else if (sbx_eqs(a.p, a.n, "--join-output")) raw = join = true;
                 else if (sbx_eqs(a.p, a.n, "--null-input")) nullin = true;
                 else if (sbx_eqs(a.p, a.n, "--slurp")) slurp = true;
                 else if (sbx_eqs(a.p, a.n, "--sort-keys")) sortk = true;
-                else if (sbx_eqs(a.p, a.n, "--tab")) tab = true;
+                else if (sbx_eqs(a.p, a.n, "--tab")) { tab = true; compact = false; }
+                else if (sbx_eqs(a.p, a.n, "--raw-input")) rawin = true;
+                else if (sbx_eqs(a.p, a.n, "--from-file")) ffile = true;
+                else if ((sbx_eqs(a.p, a.n, "--slurpfile") || sbx_eqs(a.p, a.n, "--rawfile")) && i + 2 < argc) {
+                    int fst = 0;
+                    JqEnv *e = jq_file_var(J, S, io, av[i + 1], av[i + 2], a.n == 9, env, &fst);
+                    if (!e) { if (fst) return fst; return SBX_UNSUPPORTED; }
+                    env = e; i += 2;
+                }
                 else if (sbx_eqs(a.p, a.n, "--exit-status")) estat = true;
                 else if (sbx_eqs(a.p, a.n, "--monochrome-output")) {}
-                else if (sbx_eqs(a.p, a.n, "--indent") && i + 1 < argc) { long v; if (!sh_num(av[++i], &v) || v < 0 || v > 7) return SBX_UNSUPPORTED; indent = (int)v; }
+                else if (sbx_eqs(a.p, a.n, "--indent") && i + 1 < argc) { long v; if (!sh_num(av[++i], &v) || v < 0 || v > 7) return SBX_UNSUPPORTED; indent = (int)v; tab = false; }
                 else if ((sbx_eqs(a.p, a.n, "--arg") || sbx_eqs(a.p, a.n, "--argjson")) && i + 2 < argc) {
                     JqEnv *e = (JqEnv *)sbx_alloc(J->A, sizeof(JqEnv));
                     if (!e) return SBX_UNSUPPORTED;
@@ -1746,9 +1871,9 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
             }
             for (uint32_t k = 1; k < a.n; k++) {
                 switch (a.p[k]) {
-                    case 'c': compact = true; break; case 'r': raw = true; break; case 'j': raw = join = true; break;
+                    case 'c': compact = true; tab = false; break; case 'r': raw = true; break; case 'j': raw = join = true; break;
                     case 'n': nullin = true; break; case 's': slurp = true; break; case 'S': sortk = true; break;
-                    case 'e': estat = true; break; case 'M': break;
+                    case 'e': estat = true; break; case 'M': break; case 'R': rawin = true; break; case 'f': ffile = true; break;
                     default: S->why = "jq option"; return SBX_UNSUPPORTED;
                 }
             }
@@ -1759,25 +1884,46 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
         files[nf++] = a;
     }
     if (!filt) { S->why = "jq without a filter"; return SBX_UNSUPPORTED; }
+    env = jq_env_bind(J, S, env);                     // $ENV
+    if (!env) return SBX_UNSUPPORTED;
+    if (ffile) {                 // -f FILE: the filter's text is in FILE (the first argument), the rest are inputs
+        const uint8_t *fd; uint32_t fdn; int fst = 0;
+        if (!readf(SbxArg{filt, nfilt}, &fd, &fdn, &fst)) { if (fst) { S->why = "jq -f of a missing file"; } return SBX_UNSUPPORTED; }
+        filt = fd; nfilt = fdn;
+        // jq: an empty program is the identity; comments run to the end of the line
+        bool blank = true; for (uint32_t q = 0; q < nfilt; q++) if (!jq_ws(filt[q])) blank = false;
+        if (blank) { filt = (const uint8_t *)"."; nfilt = 1; }
+    }
     // parse the filter
     JqProg *P = (JqProg *)sbx_alloc(J->A, sizeof(JqProg));
     if (!P) return SBX_UNSUPPORTED;
     P->cap = (int)(nfilt * 4 + 32); P->n = 0;
     P->nd = (JqNode *)sbx_alloc(J->A, sizeof(JqNode) * P->cap);
     if (!P->nd) return SBX_UNSUPPORTED;
-    JqP p; p.J = J; p.P = P; p.s = filt; p.n = nfilt; p.i = 0; p.depth = 0;
+    JqP p; p.J = J; p.P = P; p.s = filt; p.n = nfilt; p.i = 0; p.depth = 0; p.defs = 0;
     int root = jp_pipe(&p);
     jp_ws(&p);
     if (J->why || p.i != p.n) { S->why = J->why ? J->why : "jq filter syntax"; return SBX_UNSUPPORTED; }
-    // inputs
-    const uint8_t *d; uint32_t dn;
-    if (!nf) { d = io->in; dn = io->nin; if (!nullin || slurp) io->took = 1; }
-    else {
-        if (nf > 1) { S->why = "jq with several files"; return SBX_UNSUPPORTED; }
-        if (!sh_readfile(S, io, "jq", files[0], &d, &dn)) { S->why = S->unsup ? S->why : "jq: missing file (message differs)"; return SBX_UNSUPPORTED; }
+    // inputs (with -n jq does not open them: no input / inputs here)
+    const uint8_t *d = (const uint8_t *)""; uint32_t dn = 0;
+    int fstatus = 0;
+    if (nullin) {}
+    else if (!nf) { d = io->in; dn = io->nin; io->took = 1; }
+    else if (nf == 1 && !sbx_eqs(files[0].p, files[0].n, "-")) {
+        if (!readf(files[0], &d, &dn, &fstatus)) { if (fstatus) return fstatus; return SBX_UNSUPPORTED; }
+    } else {
+        if (!jq_cat_files(S, io, files, nf, &d, &dn, &fstatus)) return SBX_UNSUPPORTED;
     }
     JqList ins; ins.v = 0; ins.n = ins.cap = 0;
-    if (!nullin || slurp) {
+    if (!nullin && rawin) {
+        if (!jq_utf8_ok(d, dn)) { S->why = "jq: invalid UTF-8"; return SBX_UNSUPPORTED; }
+        if (slurp) { if (!jl_push(J, &ins, jq_str(J, d, dn))) return SBX_UNSUPPORTED; }
+        else for (uint32_t i = 0; i < dn;) {
+            uint32_t e = i; while (e < dn && d[e] != '\n') e++;
+            if (!jl_push(J, &ins, jq_str(J, d + i, e - i))) return SBX_UNSUPPORTED;
+            i = e + 1;
+        }
+    } else if (!nullin) {
         uint32_t i = 0;
         for (;;) {
             while (i < dn && jq_ws(d[i])) i++;
@@ -1787,12 +1933,12 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
             if (!jl_push(J, &ins, v)) return SBX_UNSUPPORTED;
         }
     }
-    if (nullin && !slurp) { ins.n = 0; if (!jl_push(J, &ins, J->vnull)) return SBX_UNSUPPORTED; }
-    else if (nullin && slurp) { S->why = "jq -n -s"; return SBX_UNSUPPORTED; }
-    if (slurp) { Jv *all = jq_arr(J, &ins); ins.v = 0; ins.n = ins.cap = 0; if (!jl_push(J, &ins, all)) return SBX_UNSUPPORTED; }
+    if (nullin) { ins.n = 0; if (!jl_push(J, &ins, J->vnull)) return SBX_UNSUPPORTED; }
+    else if (slurp && !rawin) { Jv *all = jq_arr(J, &ins); ins.v = 0; ins.n = ins.cap = 0; if (!jl_push(J, &ins, all)) return SBX_UNSUPPORTED; }
     if (nullin && dn && !slurp) { /* inputs unread: jq would not complain */ }
     Jv *last = 0; bool any = false;
     SbxBuf *o = io->out;
+    const uint64_t o0 = o->n;
     for (int k = 0; k < ins.n; k++) {
         JqList outs; outs.v = 0; outs.n = outs.cap = 0;
         if (!jq_eval(J, P, root, ins.v[k], env, &outs)) { S->why = J->why ? J->why : "jq"; return SBX_UNSUPPORTED; }
@@ -1804,6 +1950,8 @@ SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
             last = v; any = true;
         }
     }
+    // jq's stdout is block-buffered: its file errors come first unless the output passed a buffer (4 KiB)
+    if (fstatus && io->out == io->err && o->n - o0 > 4096) { S->why = "jq: error and output order"; return SBX_UNSUPPORTED; }
     if (estat) return !any ? 4 : (last->k == JV_NULL || last->k == JV_FALSE) ? 1 : 0;
-    return 0;
+    return fstatus;
 }

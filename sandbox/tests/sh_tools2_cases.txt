@@ -1,0 +1,201 @@
+sed -n l notes.txt
+printf 'a\x01b\tc\\d\xc3\xa9\xff' | sed -n l
+seq -s' ' 40 | sed -n l
+seq -s' ' 40 | sed -n 'l 20'
+seq -s' ' 40 | sed -n 'l 1'
+seq -s' ' 40 | sed -n 'l 0'
+seq -s' ' 40 | sed -l 30 -n 'l'
+seq -s' ' 40 | sed -l 1 -n 'l'
+seq 3 | sed 'n;d'
+seq 3 | sed '$!N;s/\n/-/'
+seq 3 | sed N
+seq 4 | sed N
+seq 3 | sed -n '$p;n'
+printf 'a\0b\0' | sed -z -n l | od -c
+printf './a/b.csv\0./c/d.csv\0' | sed -z 's|^\./||' | tr '\0' '\n'
+printf 'a\0b\0c\0' | sed -z 's|a|X|' | tr '\0' '\n'
+seq 3 | sed '2!c X'
+seq 3 | sed 'a hello'
+seq 3 | sed '$a\'
+seq 3 | sed -e 'a\' -e 'foo'
+seq 3 | sed '2q'
+seq 3 | sed '2Q'
+seq 3 | sed 2q5; echo $?
+sed 's/\(name\),\(age\)/\2,\1/' data.csv
+sed -E 's/([a-z]+),([0-9]+)/\2:\1/' data.csv
+sed -E 's/(.*)@(.*)/\U\1\E at \2/' <<< 'john@x.com'
+echo 'hello world' | sed 's/\w\+/[&]/g'
+echo 'hello world' | sed 's/\b\(.\)/\u\1/g'
+echo 'Hello World' | sed 's/.*/\L&/'
+echo abc | sed 's/x*/-/g'
+echo baaac | sed 's/a*/x/g'
+echo baaac | sed 's/a*/x/2'
+echo aaa | sed 's/a/b/2g'
+echo 'abcd' | sed 's/a\|ab/X/'
+echo 'a.b.c' | sed 's/\./,/g'
+echo 'path/to/file' | sed 's#/#\\#g'
+sed -n '/paris/p' data.csv
+sed -n '/paris/!p' data.csv
+sed '/^$/d' README.md
+sed -n '2,4p' notes.txt
+sed -n '2,+2p' notes.txt
+sed -n '3,~4p' notes.txt
+sed -n '0~3p' notes.txt
+sed -n '1~2p' notes.txt
+sed -n '0,/apple/p' notes.txt
+sed -n '1,/apple/p' notes.txt
+sed -n '/banana/,/cherry/p' notes.txt
+sed '5,$d' notes.txt
+sed '$d' notes.txt
+sed -n '$=' notes.txt
+sed = docs/guide.md
+sed -n '/Step/{p;=}' docs/guide.md
+sed '/Step/{s/Step/STEP/;s/1/one/}' docs/guide.md
+sed -e :a -e '$!N;s/\n/ /;ta' notes.txt
+sed ':a;N;$!ba;s/\n/,/g' notes.txt
+sed '1!G;h;$!d' notes.txt
+sed -n '1!G;h;$p' notes.txt
+sed 'N;P;D' notes.txt
+sed '$!N;/^\(.*\)\n\1$/!P;D' notes.txt
+sed 'y/abc/xyz/' notes.txt
+sed -n 'h;n;G;p' notes.txt
+sed 'x;$!d' notes.txt
+sed -s -n '$=' README.md notes.txt
+sed -n '$=' README.md notes.txt
+sed -s '1d' README.md docs/api.md
+sed 's/a/A/w out.txt' notes.txt; cat out.txt
+sed -n 's/a/A/gp' notes.txt
+sed -i 's/banana/BANANA/' notes.txt; cat notes.txt
+sed -i.bak 's/banana/BANANA/g' notes.txt; cat notes.txt notes.txt.bak
+sed -i -e '1d' -e '$d' notes.txt; cat notes.txt
+sed -i '/apple/d' notes.txt docs/api.md; cat notes.txt docs/api.md
+sed 's/x/y/' missing.txt; echo $?
+sed 's/x/y/' notes.txt missing.txt docs/api.md; echo $?
+sed p noeol.txt
+sed '$a end' noeol.txt
+sed -n p noeol.txt empty.txt docs/api.md
+sed 's/second/2nd/' noeol.txt | od -c | tail -2
+sed '1r docs/api.md' README.md
+sed '/TODO/r docs/api.md' README.md
+sed 'R docs/guide.md' README.md
+sed '2w out.txt' README.md > /dev/null; cat out.txt
+sed -n '/TODO/w /dev/stdout' README.md
+sed -E 's/^([^,]*),([^,]*),.*/\2 \1/' data.csv
+sed -E 's/[0-9]{2}/<&>/g' data.csv
+sed 's/[[:space:]]\+/ /g' words.txt
+sed -n '/^.\{20\}/p' words.txt
+sed 's/^[ \t]*//;s/[ \t]*$//' words.txt
+echo '  x  ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | od -c
+sed 's/\<the\>/THE/g' words.txt
+sed 's/\>/|/g' words.txt
+sed -n 's/.*\(quick\).*/\1/p' words.txt
+echo "key=value" | sed 's/\(.*\)=\(.*\)/\2=\1/'
+echo "a=b=c" | sed 's/\(.*\)=\(.*\)/[\1][\2]/'
+echo "aaa bbb" | sed -E 's/(a+) (b+)/\2 \1/'
+echo "foo123bar" | sed -E 's/[0-9]+/(&)/'
+echo "foo" | sed 's/o/\n/'
+echo 'a b' | sed 's/ /\t/' | od -c
+sed --version | head -1
+sed -n '/apple/{=;p}' notes.txt
+sed '2i\  indented' notes.txt | head -4
+sed '/apple/c\changed' notes.txt
+sed -n '/a/,+1p' notes.txt
+sed '1~3d' notes.txt
+sed -n -e '2{p;q}' notes.txt
+sed '3q' notes.txt
+sed -n '2{p;q}' notes.txt; echo st=$?
+sed '/apple/s//APPLE/' notes.txt
+sed 's/a/b/;T;s/b/c/' notes.txt
+sed -e 's/a/A/' -e 't' -e 's/$/!/' notes.txt
+sed '/^#/!s/foo/bar/' README.md
+sed -f /dev/null README.md
+printf 's/a/b/\n' > s.sed; sed -f s.sed notes.txt
+sed --expression='s/a/b/' notes.txt
+sed -E 's/(^|,)([a-z])/\1\u\2/g' data.csv
+sed 's/.*/"&"/' notes.txt
+sed '1~2{N;s/\n/ /}' notes.txt
+sed '$!s/$/,/' notes.txt
+sed -n '/^[0-9]/p' notes.txt
+sed 's/\s\+$//' words.txt
+sed 's/[^a-z]//g' words.txt
+sed -E 's/(\w+) (\w+)/\2 \1/' words.txt
+sed -n '/start/,/end/{//!p}' README.md
+seq 10 | sed -n '3,${p;n}'
+seq 10 | sed '0~4 a ---'
+printf 'x\ny\n' | sed '1h;2{x;p;x}'
+printf 'a\nb\n' | sed 'H;$!d;x;s/\n/,/g'
+printf 'l1\nl2\nl3\n' | sed -n '2{n;p}'
+printf 'a b c\n' | sed 's/ /\n/g' | sed -n '2p'
+stat -c '%n %s %a %A %F %U %G %h %b %B %o %u %g' README.md docs
+stat --format='%n %s' README.md
+stat missing; echo $?
+stat --printf='%n\n' README.md docs
+stat -c '%s' empty.txt
+stat -c '%-8s|%5a|' README.md
+file README.md data.csv empty.txt docs noeol.txt
+printf 'a\r\nb\r\n' > crlf.txt; file crlf.txt
+printf '\xc3\xa9t\xc3\xa9\n' > u.txt; file u.txt
+printf '\x00\x01\x02' > b.bin; file b.bin
+file -b README.md; file --mime-type README.md; file -i README.md
+printf '#!/bin/bash\necho\n' > s.sh; file s.sh
+file nope
+printf 'a\nb\nd\n' > x; printf 'b\nc\nd\n' > y; comm x y; comm -12 x y; comm -3 x y; comm -23 x y
+paste data.csv notes.txt | head -3; paste -d, README.md docs/api.md; paste -s -d+ notes.txt; paste -sd, docs/api.md docs/guide.md
+printf 'ab\xc3\xa9\nxy' | rev | od -c
+printf 'a\nb' | tac | od -c; tac notes.txt | head -2
+printf 'hello' | base64; head -c 100 README.md | base64 -w 20; echo aGVsbG8= | base64 -d; echo '!!' | base64 -d; echo $?
+fold -w 10 words.txt; fold -s -w 10 words.txt
+seq -s, 5; seq -s ' ' 3; seq -w 8 10
+zcat nope.gz; echo $?
+zcat README.md; echo $?
+gzip -d nope.gz; echo $?
+zcat x; echo $?
+tar -tf nope.tar; echo $?
+cat words.txt | rev | tac
+base64 README.md | base64 -d | diff - README.md && echo same
+awk -f nope.awk x; echo $?
+printf 'BEGIN{print 1}\n' > a.awk; printf 'END{print 2}\n' > b.awk; awk -f a.awk -f b.awk /dev/null
+echo '{print}' | awk -f - notes.txt | head -2
+jq -n --tab '{a:1}'
+jq --arg x 5 -n '$x'
+jq -n -s '.'
+jq . nofile.json; echo $?
+jq -s 'length' raw.json
+echo '1 2 3' | jq -s 'add'
+jq -n --tab '1' --arg y 2 '2'; echo $?
+jq -c --tab . raw.json | head -2
+jq --tab -c . raw.json | head -2
+jq --slurpfile f raw.json -n '$f|length'
+jq --rawfile f README.md -n '$f|length'
+jq -R . README.md
+jq -Rs . README.md
+printf '.[0].id\n' > f.jq; jq -f f.jq raw.json
+jq . raw.json raw.json | head -3
+jq . nope.json raw.json > /dev/null; echo $?
+false | true; echo ${PIPESTATUS[0]} ${PIPESTATUS[1]}
+false | true | (exit 3); echo "${PIPESTATUS[@]}"
+true; echo ${PIPESTATUS[@]}
+for f in a b; do false | true; done; echo ${PIPESTATUS[@]}
+base=access.log.12; if [[ "$base" =~ ^access\.log\.[0-9]+$ ]]; then echo yes; fi
+x="ab12cd"; [[ $x =~ ([a-z]+)([0-9]+) ]] && echo "${BASH_REMATCH[0]} ${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+[[ foo =~ ^(a|b)$ ]]; echo $?
+[[ "a+b" =~ "a+b" ]] && echo lit
+v="1.2.3"; [[ $v =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] && echo ${BASH_REMATCH[3]}${BASH_REMATCH[2]}${BASH_REMATCH[1]}
+timeout 1 sleep 3; echo $?
+timeout 5 cd /tmp; echo $?
+f(){ echo fn; }; timeout 3 f a; echo $?
+env X=1 bash -c 'echo $X'; echo "[$X]"
+trap 'echo bye' EXIT; echo hi
+trap 'echo bye; exit 5' EXIT; true; echo $?
+mapfile -t a < notes.txt; echo ${#a[@]} ${a[2]}
+readarray -t lines < <(grep a notes.txt); printf "[%s]\n" "${lines[@]}"
+echo $'a\x00b'c
+cd /workspace && rm -rf /tmp/backup && cp -a /workspace /tmp/backup && ls -R /tmp/backup | head -30
+xxd nope; echo $?
+diff - README.md < README.md; echo $?
+find docs -type f -exec stat --format='%n %s' {} \; | sort
+find . -name '*.md' -maxdepth 1
+echo '2+3*4' | bc; echo '7/2' | bc; printf 'x=5\nx*2\n' | bc
+tar --version | head -1; gzip --version | head -1; file --version
+bash -c 'set -x; echo on; set +x; echo off'
+bash -x -c 'f(){ echo "$@"; }; f "a b" c; v=$(f z); echo ~ "*" a=b "#x" x#y'

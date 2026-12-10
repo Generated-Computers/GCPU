@@ -1128,8 +1128,8 @@ SBX_HD static SBX_NOINLINE bool gidx_add(G *g, const uint8_t *p, uint32_t n, uin
     e->st[6] = mode;
     if (ino >= 0) {
         const SbxInode &I = g->V->ino[ino];
-        uint32_t now = (uint32_t)gnow(g);
-        e->st[0] = now; e->st[1] = 0; e->st[2] = now; e->st[3] = I.mtime;
+        // stat times: the VFS logical clock (deterministic; host git rehashes entries with our st_dev anyway)
+        e->st[0] = I.mtime; e->st[1] = 0; e->st[2] = I.mtime; e->st[3] = I.mtime;
         e->st[4] = GIT_DEV_MAGIC; e->st[5] = (uint32_t)ino; e->st[7] = 1000; e->st[8] = 1000; e->st[9] = I.size;
     }
     return true;

@@ -321,8 +321,9 @@ python.snap` writes the parked hart (pre-decoded code, 18 MiB of non-zero RAM pa
 `--from-snapshot python.snap --ws DIR --cwd /workspace -- python3 ARGS` forks harts from it: the request carries
 cwd, argv and environment, and the zygote then does what CPython's main does (-c, -m, a script, stdin, flags,
 sys.path[0], shadowed preloaded modules dropped, tracebacks without its own frames, exit status). Per call that
-leaves 0.8 M instructions for `python3 -c "print(1+1)"` (was 41 M) and 13 M for the 01_stats_median unittest run
-(was 202 M). `tests/py_diff.py` runs every bench/agentic repo's visible test command this way on the CPU tier and
+leaves 0.8 M instructions for `python3 -c "print(1+1)"` (was 41 M) and 7.9 M for the 01_stats_median unittest run
+(was 202 M; 13 M before the zygote pre-compiled unittest/argparse's regular expressions and cached unittest's argument
+parsers; median over the 74 benchmark repos 25 M, was 30 M). `tests/py_diff.py` runs every bench/agentic repo's visible test command this way on the CPU tier and
 against a native CPython 3.12: 68 / 74 identical (stdout, stderr, exit status); of the 6 differences, 3 are only
 random temp-file names or timing in warnings, 1 is ctypes (fails on both), 2 start subprocesses (ENOSYS).
 CPython is built with sqlite3 (SQLite 3.55 amalgamation); `guests/python/build.sh` has every build step.

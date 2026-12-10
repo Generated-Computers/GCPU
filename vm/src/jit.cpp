@@ -307,6 +307,8 @@ std::string jit_source(const Program& p, uint32_t prog_index, const GpuOptions& 
         if (!ended) c << "  " << jump(start + 4 * K) << "\n";
     }
     // ---- dispatch, fallback interpreter, scheduler, exit
+    // (the fallback keeps exec()/on_event(): gpu_rt.h's fast_exec/exec_cold there measured 2.5x slower in pyvm, since
+    // the inlined fast path cost the translated code its registers: 96 vs 72 regs, 2.4 vs 6.0 M instr/s)
     // harts that executed FENCE.I decode from RAM for good: never enter translated code again
     c << "dispatch:\n  if (s.flags & HF_SMC) goto slow;\n  switch (pc) {\n";
     for (uint32_t a : leaders) c << "  case " << hexs(a) << ": goto " << label(a) << ";\n";

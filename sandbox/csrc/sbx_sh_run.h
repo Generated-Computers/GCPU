@@ -7,6 +7,7 @@
 // buffer in the arena and are written to the VFS when their frame pops (and before any program touches the file
 // system, so a later read sees the data). break / continue / return / exit / errexit unwind the stack.
 #pragma once
+#include "sbx_sysns.h"   // the read-only /usr/bin namespace (sh_sys_rename)
 
 #define SH_MAXSTEPS 2000000ull
 
@@ -23,6 +24,7 @@ enum { CTL_NONE = 0, CTL_BREAK, CTL_CONT, CTL_RET, CTL_EXIT };
 struct ShSnap {
     ShVar *var; int nvar; ShFunc *fn; int nfn; SbxArg *pos; int npos; SbxArg arg0; ShOpts o; const uint8_t *srcname; uint32_t nsrcname;
     uint8_t *cwd; uint32_t ncwd; const uint8_t *pfx; uint32_t npfx; bool cmode; int fdepth; int status; int lineno;
+    const uint8_t *trap_exit; uint32_t ntrap_exit;
 };
 struct ShSave { ShVar v; bool had; };          // a variable to restore (locals, temporary assignments)
 #define SH_MAXSAVE 48
@@ -40,7 +42,24 @@ struct ShFrame {
     SbxArg *opos; int onpos; SbxArg oarg0; bool setpos;    // positional parameters restored at pop
     int nfd0;                   // <(command) files of the enclosing command (restored when a simple command pops)
     void *x;
+    uint64_t t0;                // list frames: start of a `time` pipeline (ns)
 };
+SBX_HD static void sh_time_report(SbxSh *S, ShFrame *F, int mode);   // sbx_tools2b.h
+SBX_HD static uint64_t sbx_now_ns();                                 // sbx_tools2b.h
+struct ShSim;
+SBX_HD static int sh_wrapper(SbxSh *S, ShFrame *F, ShSim *X);
+SBX_HD static bool sh_xt_simple(SbxSh *S, ShFrame *F, ShSim *X);
+SBX_HD static int sh_type_cmd(SbxSh *S, int argc, SbxArg *av, SbxBuf *out, SbxBuf *err);
+SBX_HD static void sh_xt_pfx(SbxSh *S, SbxBuf *e);
+SBX_HD static bool sh_xt_for(SbxSh *S, ShFrame *F, const ShWord &v, const SbxArg *it, int n, bool list);
+SBX_HD static int sh_trap_step(SbxSh *S, ShFrame *F);
+struct ShIO;
+SBX_HD static int sh_trap_top(SbxSh *S, int st, const ShIO &io);
+SBX_HD static int sh_trap(SbxSh *S, int argc, SbxArg *av, const ShIO &io);
+SBX_HD static int sh_mapfile(SbxSh *S, int argc, SbxArg *av, ShIO *io);
+SBX_HD static int sh_hash(SbxSh *S, int argc, SbxArg *av, SbxBuf *err);
+SBX_HD static bool sh_decl_arrays(SbxSh *S, ShFrame *F, ShSim *X);
+SBX_HD static int sh_env_print(SbxSh *S, int argc, SbxArg *av, SbxBuf *out, SbxBuf *err);       // sbx_tools2b.h: timeout / env / nohup / nice / command
 
 // ------------------------------------------------------------------ helpers
 
@@ -58,6 +77,7 @@ SBX_HD static SBX_NOINLINE ShSnap *sh_snap(SbxSh *S) {
     z->nvar = S->nvar; z->nfn = S->nfn; z->pos = S->pos; z->npos = S->npos; z->arg0 = S->arg0; z->o = S->o;
     z->ncwd = S->ncwd; z->pfx = S->pfx; z->npfx = S->npfx; z->cmode = S->cmode; z->fdepth = S->fdepth; z->status = S->status;
     z->lineno = S->lineno; z->srcname = S->srcname; z->nsrcname = S->nsrcname;
+    z->trap_exit = S->trap_exit; z->ntrap_exit = S->ntrap_exit;
     return z;
 }
 SBX_HD static SBX_NOINLINE void sh_restore(SbxSh *S, const ShSnap *z) {
@@ -67,6 +87,7 @@ SBX_HD static SBX_NOINLINE void sh_restore(SbxSh *S, const ShSnap *z) {
     S->nvar = z->nvar; S->nfn = z->nfn; S->pos = z->pos; S->npos = z->npos; S->arg0 = z->arg0; S->o = z->o;
     S->ncwd = z->ncwd; S->pfx = z->pfx; S->npfx = z->npfx; S->cmode = z->cmode; S->fdepth = z->fdepth;
     S->lineno = z->lineno; S->srcname = z->srcname; S->nsrcname = z->nsrcname;
+    S->trap_exit = z->trap_exit; S->ntrap_exit = z->ntrap_exit;
 }
 
 // Save a variable of the frame (once) so that pop restores it.
@@ -133,7 +154,7 @@ SBX_HD static SBX_NOINLINE void sh_pop(SbxSh *S, int st) {
     }
     if (F->setpos) { S->pos = F->opos; S->npos = F->onpos; S->arg0 = F->oarg0; }
     if (F->kind == F_FUNC) S->fdepth--;
-    if (F->kind == F_SIMPLE) S->nfd = F->nfd0;
+    if (F->kind == F_SIMPLE) { S->nfd = F->nfd0; S->simple_seq++; S->simple_st = st; }   // PIPESTATUS
     if (F->snap) sh_restore(S, F->snap);
     if (!F->keep_arena) S->C->A->n = F->amark;
     S->nfr--;
@@ -488,7 +509,7 @@ SBX_HD static SBX_NOINLINE int sh_set(SbxSh *S, int argc, SbxArg *av) {
         for (uint32_t k = 1; k < a.n; k++) {
             uint8_t c = a.p[k];
             if (c == 'e') S->o.e = on; else if (c == 'u') S->o.u = on; else if (c == 'f') S->o.noglob = on;
-            else if (c == 'x' && !on) S->o.x = 0;
+            else if (c == 'x') S->o.x = on;
             else if (c == 'h' || c == 'B' || c == 'H') {}
             else { S->why = "set option"; return SBX_UNSUPPORTED; }
         }
@@ -561,7 +582,10 @@ SBX_HD static SBX_NOINLINE bool sh_assign_word(SbxSh *S, const ShWord &w, ShCs *
     SbxArg v; int na = 0;
     if (sh_xword(S, w.p + vs, w.n - vs, EX_STR, cs, &v, 1, &na) < 0 || na != 1) return false;
     if (sbx_eqs(nm, nn, "IFS") || sbx_eqs(nm, nn, "PATH") || sbx_eqs(nm, nn, "HOME") || sbx_eqs(nm, nn, "PWD")) {
-        if (sbx_eqs(nm, nn, "PATH") || sbx_eqs(nm, nn, "PWD")) { S->why = "changing PATH / PWD"; return false; }
+        if (sbx_eqs(nm, nn, "PATH") || sbx_eqs(nm, nn, "PWD")) {
+            const ShVar *o = sh_getvar(S, nm, nn);            // PATH=$PATH cmd: unchanged, fine
+            if (app || !o || !sbx_eq(o->val, o->vlen, v.p, v.n)) { S->why = "changing PATH / PWD"; return false; }
+        }
     }
     const ShVar *x = sh_getvar(S, nm, nn);
     if (x && (x->flags & SHV_ARRAY)) {
@@ -673,7 +697,8 @@ SBX_HD static SBX_NOINLINE int sh_xj_step(SbxSh *S, ShFrame *F, ShXJ *J) {
         J->cs.i = 0;
         if (J->mode == XJ_FIELDS && J->decl && J->k > 0 && sh_is_asg(w)) {
             // local / declare / export NAME=value: expanded like an assignment (no splitting, no globbing)
-            if (w.f & W_ARR) { S->why = "declare with an array literal"; return -1; }
+            // NAME=( ... ): declared here as NAME=, the literal is assigned after the command (sh_decl_arrays)
+            if ((w.f & W_ARR) && sh_has_subst(w.arr, w.narr)) { S->why = "declare with an array literal with substitutions"; return -1; }
             SbxArg *bw = (SbxArg *)sbx_tmp(A, 256 * sizeof(SbxArg)); int nbw = 0;
             if (sh_brace(S, w.p, w.n, bw, 256, &nbw, 0) < 0) { S->why = "brace expansion"; return -1; }
             if (nbw > 1 && J->ncs) { S->why = "brace expansion with command substitution"; return -1; }
@@ -702,7 +727,7 @@ SBX_HD static SBX_NOINLINE int sh_xj_step(SbxSh *S, ShFrame *F, ShXJ *J) {
 }
 
 // ------------------------------------------------------------------ simple commands
-struct ShSim { ShXJ J; int nasg; SbxArg *av; int na; bool prepped; ShWord *rw; ShCs *rcs; };
+struct ShSim { ShXJ J; int nasg; SbxArg *av; int na; bool prepped; ShWord *rw; ShCs *rcs; SbxBuf *xerr; };
 
 SBX_HD static SBX_NOINLINE bool sh_is_asg(const ShWord &w) {
     if (w.f & W_ARR) return true;
@@ -745,7 +770,7 @@ SBX_HD static inline bool sh_set_pos(SbxSh *S, ShFrame *P, const SbxArg *a, int 
 // `bash [-euxn] [-o opt] (file | -c string [name]) [args]`. Returns the status or SH_PUSHED or SBX_UNSUPPORTED.
 #define SH_PUSHED 2000
 SBX_HD static SBX_NOINLINE int sh_bash(SbxSh *S, ShFrame *F, int argc, SbxArg *av, const ShIO &io) {
-    int i = 1; bool c = false, e = false, u = false, nflag = false, pf = false;
+    int i = 1; bool c = false, e = false, u = false, nflag = false, pf = false, xflag = false;
     if (argc >= 2 && sbx_eqs(av[1].p, av[1].n, "--version")) { sb_s(io.out, sbx_version_text((const uint8_t *)"bash", 4)); return 0; }
     for (; i < argc && av[i].n > 1 && (av[i].p[0] == '-' || av[i].p[0] == '+'); i++) {
         const SbxArg &a = av[i];
@@ -755,6 +780,7 @@ SBX_HD static SBX_NOINLINE int sh_bash(SbxSh *S, ShFrame *F, int argc, SbxArg *a
         for (uint32_t k = 1; k < a.n; k++) {
             uint8_t o = a.p[k];
             if (o == 'c') c = true; else if (o == 'e') e = true; else if (o == 'u') u = true; else if (o == 'n') nflag = true;
+            else if (o == 'x') xflag = true;
             else if (o == 'o') { if (k + 1 != a.n || i + 1 >= argc || !sbx_eqs(av[i + 1].p, av[i + 1].n, "pipefail")) { S->why = "bash -o"; return SBX_UNSUPPORTED; } pf = true; i++; }
             else { S->why = "bash option"; return SBX_UNSUPPORTED; }
         }
@@ -763,7 +789,7 @@ SBX_HD static SBX_NOINLINE int sh_bash(SbxSh *S, ShFrame *F, int argc, SbxArg *a
     const uint8_t *src; uint32_t sn; SbxArg name = av[i];
     if (c) {
         src = av[i].p; sn = av[i].n;
-        if (i + 1 < argc) { name = av[i + 1]; i += 2; } else { name = SbxArg{(const uint8_t *)"bash", 4}; i += 1; }
+        if (i + 1 < argc) { name = av[i + 1]; i += 2; } else { name = av[0]; i += 1; }   // $0: argv[0] (bash, /bin/bash, sh)
     } else {
         uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
         int r = sbx_path_norm(S->cwd, S->ncwd, av[i].p, av[i].n, rel);
@@ -792,7 +818,8 @@ SBX_HD static SBX_NOINLINE int sh_bash(SbxSh *S, ShFrame *F, int argc, SbxArg *a
     int nv = 0;
     for (int k = 0; k < S->nvar; k++) if (S->var[k].flags & SHV_EXPORT) S->var[nv++] = S->var[k];
     S->nvar = nv; S->nfn = 0;
-    S->o.e = e; S->o.u = u; S->o.pipefail = pf; S->o.nullglob = 0; S->o.noglob = 0; S->o.x = 0;
+    S->o.e = e; S->o.u = u; S->o.pipefail = pf; S->o.nullglob = 0; S->o.noglob = 0; S->o.x = xflag;
+    S->trap_exit = 0; S->ntrap_exit = 0;          // traps are not inherited by a new bash
     const uint8_t *pf0 = sh_hdup(S, name.p, name.n);
     if (!pf0) return SBX_UNSUPPORTED;
     S->arg0 = SbxArg{pf0, name.n};
@@ -822,10 +849,38 @@ SBX_HD static inline ShFrame *sh_find_frame(SbxSh *S, int k1, int k2) {
     return 0;
 }
 
+// /usr/bin/NAME or /bin/NAME of the read-only system namespace (sbx_sysns.h) names the GPU program NAME: av[0]
+// becomes NAME (no recursion, nothing on sh_command's frame).
+SBX_HD static SBX_NOINLINE void sh_sys_rename(SbxSh *S, SbxArg *av) {
+    const SbxArg c = av[0];
+    if (c.n < 6 || c.p[0] != '/') return;
+    uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
+    int r = sbx_path_norm(S->cwd, S->ncwd, c.p, c.n, rel);
+    SbxArg nm;
+    if (r > 0 && sbx_sys_prog(rel, (uint32_t)r, &nm) && sbx_vfs_lookup(S->C->V, rel, (uint32_t)r) >= 0) av[0] = nm;
+}
+
+// Run a workspace ELF (sbx_cc.h's SBX_CC_EXEC) with the command's stdin: kept out of sh_command (its stack frame is
+// on every command's path).
+SBX_HD static SBX_NOINLINE int sh_exec_elf(SbxSh *S, int idx, int argc, SbxArg *av, const ShIO *io) {
+#if defined(SBX_CC_EXEC) && defined(__CUDA_ARCH__)
+    ShIn *pin = io->in;
+    SbxIO pio{pin->p + pin->pos, pin->n - pin->pos, io->out, io->err};
+    if (pin->partial && pin->pos < pin->n) { pio.in = 0; pio.nin = 0; }
+    int pst = SBX_CC_EXEC(S, idx, argc, av, &pio);
+    if (pst != SBX_UNSUPPORTED && pio.took) pin->pos = pin->n;
+    return pst;
+#else
+    (void)idx; (void)argc; (void)io;
+    S->why = "running a program file"; S->why_arg = av[0]; return SBX_UNSUPPORTED;
+#endif
+}
+
 // Run the command av[0..na) of the simple-command frame F. Returns a status, SH_PUSHED (a frame now runs it) or
 // SBX_UNSUPPORTED.
 SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
     int argc = X->na; SbxArg *av = X->av;
+    if (argc) sh_sys_rename(S, av);   // /usr/bin/make, /bin/bash -> the GPU program
     const SbxArg &c = av[0];
     auto is = [&](const char *s) { return sbx_eqs(c.p, c.n, s); };
     ShIO &io = F->io;
@@ -841,6 +896,7 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
         S->fdepth++;
         return SH_PUSHED;
     }
+    { int wr = sh_wrapper(S, F, X); if (wr != -7777) return wr; }   // timeout / env / nohup / nice / command CMD
     if (is("exit")) {
         long v = S->status;
         if (argc > 1 && !sh_num(av[1], &v)) { S->why = "exit argument"; return SBX_UNSUPPORTED; }
@@ -885,9 +941,10 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
             return 1;
         }
         int i = 1;
-        bool fx = exp;
+        bool fx = exp, fa = false;
         for (; i < argc && av[i].n > 1 && av[i].p[0] == '-'; i++) {
             if (sbx_eqs(av[i].p, av[i].n, "-x") && !local) { fx = true; continue; }
+            if (sbx_eqs(av[i].p, av[i].n, "-a") && !exp) { fa = true; continue; }   // indexed array (an empty one if no value)
             if (sbx_eqs(av[i].p, av[i].n, "--")) { i++; break; }
             S->why = "declare / local / export option"; return SBX_UNSUPPORTED;
         }
@@ -904,6 +961,7 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
             if (local && !sh_save_var(S, FF, a.p, e)) return SBX_UNSUPPORTED;
             if (e < a.n) { if (!sh_setvar_f(S, a.p, e, a.p + e + 1, a.n - e - 1, fx ? SHV_EXPORT : 0)) return SBX_UNSUPPORTED; }
             else if (local) sh_unsetvar(S, a.p, e);
+            else if (fa) {}                                  // declare -a NAME: stays unset until assigned (set -u sees it so)
             else {
                 int k = sh_var_find(S, a.p, e);
                 if (k >= 0 && fx) S->var[k].flags |= SHV_EXPORT;
@@ -975,6 +1033,8 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
     if (is("bash")) return sh_bash(S, F, argc, av, io);
     // `sh script.sh args` (make recipes, test runners): the GPU shell runs POSIX sh scripts as bash would
     if ((is("sh") || is("/bin/sh")) && argc >= 2 && av[1].n && av[1].p[0] != '-') return sh_bash(S, F, argc, av, io);
+    // sh -c on a GPU-only system: its sh is the GPU bash (sbx_sysns.h lists sh)
+    if ((is("sh") || is("/bin/sh")) && argc >= 3 && sbx_eqs(av[1].p, av[1].n, "-c") && S->gpu_only) return sh_bash(S, F, argc, av, io);
     if (is("cd")) {
         if (!sh_flush_all(S)) return SBX_UNSUPPORTED;
         if (argc > 1 && sbx_eqs(av[1].p, av[1].n, "-")) { S->why = "cd -"; return SBX_UNSUPPORTED; }
@@ -1020,7 +1080,7 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
         uint32_t nx = 0; while (nx < tmpl.n && tmpl.p[tmpl.n - 1 - nx] == 'X') nx++;
         if (nx < 3 || nx > 20 || S->ntmp >= 4) { S->why = "mktemp template"; return SBX_UNSUPPORTED; }
         bool slash = false; for (uint32_t k = 0; k < tmpl.n; k++) if (tmpl.p[k] == '/') slash = true;
-        uint8_t path[SBX_PATH_MAX]; uint32_t np = 0;
+        uint8_t *path = sbx_tmp(S->C->A, SBX_PATH_MAX); uint32_t np = 0;   // arena: keeps sh_command's stack frame small
         if (!slash || tdir) {
             const uint8_t *d0 = tdir ? tdir : (const uint8_t *)"/tmp"; uint32_t nd0 = tdir ? ntdir : 4;
             if (nd0 + tmpl.n + 2 >= SBX_PATH_MAX) return SBX_UNSUPPORTED;
@@ -1076,6 +1136,12 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
         }
         return st;
     }
+    if (is("trap")) return sh_trap(S, argc, av, io);                  // sbx_tools2b.h
+    if ((is("hash") || is("command")) && argc == 1) return 0;
+    if (is("hash") && S->gpu_only) return sh_hash(S, argc, av, io.err);   // sbx_tools2b.h
+    if ((is("env") || is("printenv")) && S->gpu_only) return sh_env_print(S, argc, av, io.out, io.err);   // sbx_tools2b.h
+    if (is("mapfile") || is("readarray")) return sh_mapfile(S, argc, av, &io);   // sbx_tools2b.h
+    if (is("type")) return sh_type_cmd(S, argc, av, io.out, io.err);   // sbx_tools2b.h
     static const char *decl[] = {"trap", "getopts", "command", "builtin", "type", "hash", "alias", "unalias", "readarray",
         "mapfile", "pushd", "popd", "dirs", "umask", "ulimit", "times", "kill", "jobs", "fg", "bg", "disown", "enable",
         "help", "history", "fc", "compgen", "complete", "caller", "readonly", "sh", "dash", "zsh", "source", "exec",
@@ -1103,19 +1169,8 @@ SBX_HD static SBX_NOINLINE int sh_command(SbxSh *S, ShFrame *F, ShSim *X) {
             if (argc > 1 && av[1].n && av[1].p[0] == '-') { S->why = "script with an option-like argument"; return SBX_UNSUPPORTED; }
             return sh_bash(S, F, argc + 1, a2, io);
         }
-        // a C program the GPU toolchain built (static riscv64 ELF): a cvm job (sbx_cc.h)
-        if (I.size >= 4 && d[0] == 0x7f && d[1] == 'E' && d[2] == 'L' && d[3] == 'F') {
-#if defined(SBX_CC_EXEC) && defined(__CUDA_ARCH__)
-            ShIn *pin = io.in;
-            SbxIO pio{pin->p + pin->pos, pin->n - pin->pos, io.out, io.err};
-            if (pin->partial && pin->pos < pin->n) { pio.in = 0; pio.nin = 0; }
-            int pst = SBX_CC_EXEC(S, idx, argc, av, &pio);
-            if (pst != SBX_UNSUPPORTED && pio.took) pin->pos = pin->n;
-            return pst;
-#else
-            S->why = "running a program file"; S->why_arg = c; return SBX_UNSUPPORTED;
-#endif
-        }
+        // a C program the GPU toolchain built (static riscv64 ELF): a cvm job (sbx_cc.h), out of sh_command's frame
+        if (I.size >= 4 && d[0] == 0x7f && d[1] == 'E' && d[2] == 'L' && d[3] == 'F') return sh_exec_elf(S, idx, argc, av, &io);
         S->why = "running a program file"; return SBX_UNSUPPORTED;
     }
     // GPU programs (leaf builtins)
@@ -1200,6 +1255,7 @@ SBX_HD static SBX_NOINLINE int sh_step_simple(SbxSh *S, ShFrame *F) {
             if (r == 1) return 0;
         }
         S->lineno = F->T->line0 + x.line + (S->cmode ? 0 : 1);
+        X->xerr = F->io.err;                          // set -x traces go to the stderr before the redirections
         if (x.nr && !X->prepped) {
             int rr = sh_redirect(S, F, F->T, x.r0, x.nr, &F->io, X->rcs);
             if (rr < 0) return -1;
@@ -1218,10 +1274,12 @@ SBX_HD static SBX_NOINLINE int sh_step_simple(SbxSh *S, ShFrame *F) {
             if (r < 0) return -1;
             if (r == 1) return 0;
         }
+        if (S->o.x && !sh_xt_simple(S, F, X)) return -1;          // set -x (sbx_tools2b.h)
         if (X->na == 0) { sh_pop(S, S->csub_ran ? S->csub_st : 0); return 0; }
         S->lineno = F->T->line0 + x.line + (S->cmode ? 0 : 1);
         F->state = 3;
         int st = sh_command(S, F, X);
+        if (st == 0 && X->J.decl && !sh_decl_arrays(S, F, X)) return -1;   // declare NAME=( ... ) (sbx_tools2b.h)
         if (st == SBX_UNSUPPORTED) { if (!S->why) S->why = "unsupported"; return -1; }
         if (st == SH_PUSHED) return 0;
         sh_pop(S, st);
@@ -1241,6 +1299,7 @@ SBX_HD static SBX_NOINLINE int sh_step_list(SbxSh *S, ShFrame *F) {
     if (F->state == 2) {
         const ShNode &it = T->nd[F->i];
         int st = S->ret;
+        if (it.tim) sh_time_report(S, F, it.tim);
         if (it.neg) st = st ? 0 : 1;
         S->status = st; F->st = st;
         bool final = !(it.next >= 0 && T->nd[it.next].conn);
@@ -1257,6 +1316,7 @@ SBX_HD static SBX_NOINLINE int sh_step_list(SbxSh *S, ShFrame *F) {
         if (!run) { F->i = it.next; continue; }
         bool noerr = (F->flags & FF_NOERR) || it.neg || (it.next >= 0 && T->nd[it.next].conn);
         F->state = 2;
+        if (it.tim) F->t0 = sbx_now_ns();
         return sh_push_node(S, T, F->i, F->io, noerr ? FF_NOERR : 0) ? 0 : -1;
     }
 }
@@ -1282,7 +1342,10 @@ SBX_HD static SBX_NOINLINE int sh_step_pipe(SbxSh *S, ShFrame *F) {
         if (nx < 0) {
             int st = P->st[P->nst - 1];
             if (S->o.pipefail) { st = 0; for (int k = 0; k < P->nst; k++) if (P->st[k]) st = P->st[k]; }
+            S->npst = P->nst < 16 ? P->nst : -1;           // PIPESTATUS of this pipeline (-1: too long to keep)
+            for (int k = 0; k < P->nst && k < 16; k++) S->pst[k] = P->st[k];
             sh_pop(S, st);
+            S->pst_seq = S->simple_seq;
             return 0;
         }
         F->i = nx; F->n++;
@@ -1309,6 +1372,7 @@ SBX_HD static SBX_NOINLINE int sh_step_misc(SbxSh *S, ShFrame *F) {
         sh_pop(S, S->ret); return 0;
     case F_CSUB: case F_SCRIPT: case F_SOURCE: case F_EVAL:
         if (F->state == 0) { F->state = 1; return sh_push_node(S, T, F->nd, F->io, F->flags) ? 0 : -1; }
+        if (F->kind == F_SCRIPT) { int t = sh_trap_step(S, F); if (t != 1) return t; }   // EXIT trap (sbx_tools2b.h)
         sh_pop(S, S->ret); return 0;
     case F_PREP: {
         // run the < <(command) process substitutions, then the node with its redirections applied
@@ -1401,6 +1465,7 @@ SBX_HD static SBX_NOINLINE int sh_step_misc(SbxSh *S, ShFrame *F) {
         if (!b) return -1;
         for (uint32_t k = 0; k < X.n; k++) if (X.q[k] < 3) b[na++] = X.b[k];
         int64_t v;
+        if (S->o.x) { SbxBuf *e = F->io.err; sh_xt_pfx(S, e); sb_s(e, "(( "); sb_put(e, b, (uint32_t)na); sb_s(e, " ))\n"); }
         if (sh_arith(S, b, (uint32_t)na, &v, 0) < 0) return -1;
         sh_pop(S, v ? 0 : 1);
         return 0;
@@ -1438,6 +1503,7 @@ SBX_HD static SBX_NOINLINE int sh_step_loop(SbxSh *S, ShFrame *F) {
         } else if (F->state == 3) { F->st = S->ret; F->state = 2; }
         if (F->i >= L->n) { sh_pop(S, F->st); return 0; }
         const ShWord &v = T->w[x.w0];
+        if (S->o.x && !sh_xt_for(S, F, v, L->items, L->n, x.term != 0)) return -1;   // set -x
         if (!sh_setvar(S, v.p, v.n, L->items[F->i].p, L->items[F->i].n)) return -1;
         F->i++; F->state = 3;
         return sh_push_node(S, T, x.a, F->io, F->flags) ? 0 : -1;
@@ -1457,6 +1523,7 @@ SBX_HD static SBX_NOINLINE int sh_step_loop(SbxSh *S, ShFrame *F) {
             return sh_arith(S, b, o, v, 0) >= 0;
         };
         int64_t v; bool empty;
+        if (S->o.x) { S->why = "set -x of for (( ))"; return -1; }
         uint64_t mark = S->C->A->n;
         if (F->state == 0) { if (!ev(0, &v, &empty)) return -1; F->st = 0; }
         if (F->state == 2) { F->st = S->ret; if (!ev(2, &v, &empty)) return -1; }
@@ -1474,6 +1541,7 @@ SBX_HD static SBX_NOINLINE int sh_step_loop(SbxSh *S, ShFrame *F) {
             F->x = L;
             sh_xj_init(&L->J, T->w + x.w0, 1, XJ_STR, false, L->items, 2);
             F->state = 1;
+            if (S->o.x) { SbxBuf *e = F->io.err; sh_xt_pfx(S, e); sb_s(e, "case "); sb_put(e, T->w[x.w0].p, T->w[x.w0].n); sb_s(e, " in\n"); }
         }
         if (F->state == 1) {
             int r = sh_xj_step(S, F, &L->J);
@@ -1528,6 +1596,7 @@ SBX_HD static SBX_NOINLINE int sh_step_loop(SbxSh *S, ShFrame *F) {
         if (r == 1) return 0;
         S->lineno = T->line0 + x.line + (S->cmode ? 0 : 1);
         ShCond K; K.S = S; K.w = T->w + x.w0; K.n = x.nw; K.i = 0; K.cs = L->cs; K.err = false; K.noeval = false; K.depth = 0;
+        S->xerr = F->io.err;
         bool v = cd_or(&K);
         if (K.err || K.i != K.n) { if (!S->why) S->why = "[[ ]] syntax"; return -1; }
         sh_pop(S, v ? 0 : 1);
@@ -1543,6 +1612,7 @@ SBX_HD static SBX_NOINLINE int sh_unwind(SbxSh *S) {
     bool boundary = k == F_STAGE || k == F_SUB || k == F_CSUB || k == F_SCRIPT;
     switch (S->ctl) {
     case CTL_EXIT:
+        if (k == F_SCRIPT && S->trap_exit && F->state != 3) { S->ctl = 0; S->ret = S->ctl_st; F->state = 1; return 0; }   // run the EXIT trap
         sh_pop(S, S->ctl_st);
         if (boundary) S->ctl = 0;
         return 0;
@@ -1605,6 +1675,7 @@ SBX_HD static SBX_NOINLINE int sbx_sh_run(SbxSh *S, const uint8_t *cmd, uint32_t
     S->pfx = (const uint8_t *)"/bin/bash"; S->npfx = 9; S->cmode = true; S->fdepth = 0; S->lineno = 0;
     S->srcname = 0; S->nsrcname = 0; S->psub = 0; S->psub_i = 0; S->prepped_next = false;
     S->ntmp = 0; S->out0 = C->out->n; S->data0 = C->V->data_used; S->nfd = 0; S->sp0 = sbx_sp();
+    S->npst = 0; S->pst_seq = 0; S->simple_seq = 0; S->simple_st = 0; S->tmo_ns = 0; S->trap_exit = 0; S->ntrap_exit = 0;
     S->rng = 0x9E3779B97F4A7C15ull ^ (uint64_t)C->V->data_used * 0x100000001B3ull ^ (uint64_t)C->V->n_ino << 32 ^ (uint64_t)n;
     if (!S->rng) S->rng = 1;
     // the jail's environment (exported), then bash's own variables
@@ -1616,6 +1687,7 @@ SBX_HD static SBX_NOINLINE int sbx_sh_run(SbxSh *S, const uint8_t *cmd, uint32_t
                                   {"BASH_VERSION", "5.0.17(1)-release"}, {"OPTIND", "1"}};
     for (unsigned k = 0; k < sizeof(bv) / sizeof(bv[0]); k++)
         if (!sh_setvar(S, (const uint8_t *)bv[k][0], sbx_strlen(bv[k][0]), (const uint8_t *)bv[k][1], sbx_strlen(bv[k][1]))) return SBX_UNSUPPORTED;
+    if (S->gpu_only && !sh_setvar(S, (const uint8_t *)"SHELL", 5, (const uint8_t *)"/bin/bash", 9)) return SBX_UNSUPPORTED;   // GPU-only: bash is the login shell
     if (S->ncwd) {
         SbxBuf b; b.p = sbx_tmp(A, SBX_PATH_MAX + 16); b.n = 0; b.cap = SBX_PATH_MAX + 16; b.trunc = 0;
         sb_relpath(&b, S->cwd, S->ncwd);
@@ -1630,6 +1702,8 @@ SBX_HD static SBX_NOINLINE int sbx_sh_run(SbxSh *S, const uint8_t *cmd, uint32_t
     ShFrame *F = sh_push(S, F_LIST, T, T->root, io, 0);
     if (!F) return SBX_UNSUPPORTED;
     int st = sh_loop(S, 0);
+    if (st == SBX_UNSUPPORTED) return st;
+    st = sh_trap_top(S, st, io);                      // the top-level shell's EXIT trap (sbx_tools2b.h)
     if (st == SBX_UNSUPPORTED) return st;
     if (!sh_flush_all(S)) return SBX_UNSUPPORTED;
     // a mktemp name in the output or in a file written now would differ from the jail's random one

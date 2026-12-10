@@ -47,9 +47,10 @@ int main(int argc, char **argv) {
     SbxRe *re = (SbxRe *)calloc(1, sizeof(SbxRe)); int32_t *scr = (int32_t *)calloc(8 * SBX_RE_MAXI + 64, 4);
     SbxCtx C; C.V = &V; C.A = &A; C.out = &out; C.re = re; C.re_scratch = scr;
     load(&V, argv[1], "");
+    sbx_sys_populate(&V); V.sealed = 1;   // /usr/bin, as agentd sets it up
     for (int i = 3; i < argc; i++) {
         SbxSh *S = (SbxSh *)calloc(1, sizeof(SbxSh));
-        S->C = &C;
+        S->C = &C; S->gpu_only = true;
         A.n = 0; A.oom = 0; out.n = 0;
         SbxMark Mk; sbx_vfs_mark(&V, &A, &Mk);
         int st = sbx_sh_run(S, (const uint8_t *)argv[i], (uint32_t)strlen(argv[i]));

@@ -31,8 +31,10 @@ BIN = os.environ.get("CC_BIN", "/opt/gcpu-data/cc/bin")
 CASES = []
 
 
-def case(name, files, cmds, cc=False, loose=()):
-    CASES.append(dict(name=name, files=files, cmds=cmds, cc=cc, loose=set(loose)))
+def case(name, files, cmds, cc=False, loose=(), unordered=()):
+    """loose: commands compared by exit status only; unordered: output compared as a sorted list of lines
+    (GNU make 4.2.1's $(wildcard) is in directory order, which depends on the file system)."""
+    CASES.append(dict(name=name, files=files, cmds=cmds, cc=cc, loose=set(loose), unordered=set(unordered)))
 
 
 # ------------------------------------------------------------------ make-only cases
@@ -275,12 +277,12 @@ int main(int argc, char **argv) {
     printf("snprintf %d [%s]\n", n, buf);
     char *p = malloc(1 << 20); memset(p, 'q', 1 << 20); p = realloc(p, 3 << 20); p[(3 << 20) - 1] = 0;
     printf("big %zu %c\n", strlen(p), p[12345]); free(p);
-    const char *s = "Hello, World"; int up = 0; for (const char *q = s; *q; q++) up += isupper((unsigned char)*q);
+    const char *s = "Hello, World"; int up = 0; for (const char *q = s; *q; q++) up += !!isupper((unsigned char)*q);
     printf("upper %d cmp %d %d chr %s rchr %s str %s\n", up, strcmp("abc", "abd") < 0, strncmp("abc", "abd", 2), strchr(s, 'o'), strrchr(s, 'o'), strstr(s, "Wor"));
     uint64_t h = 1469598103934665603ull; for (const char *q = s; *q; q++) { h ^= (unsigned char)*q; h *= 1099511628211ull; }
     printf("fnv %016llx shift %lld %llu\n", (unsigned long long)h, -9LL >> 1, 1ULL << 63);
     printf("argc %d argv1 %s\n", argc, argc > 1 ? argv[1] : "-");
-    fprintf(stderr, "to stderr\n");
+    fflush(stdout); fprintf(stderr, "to stderr\n");   /* stdout buffer sizes differ: glibc 4 KiB, musl 1 KiB */
     return 3;
 }
 '''
@@ -302,7 +304,8 @@ case("c_hello", {"hello.c": HELLO}, ["gcc -O2 -o hello hello.c && ./hello", "cc 
 case("c_semantics", {"sem.c": SEMANTICS},
      ["gcc -std=c99 -O2 -o sem sem.c -lm 2>/dev/null; ./sem arg1; echo rc=$?"], cc=True)
 case("c_crash", {"crash.c": CRASH},
-     ["cc -o crash crash.c 2>/dev/null; ./crash; echo rc=$?", "./crash s >/dev/null 2>&1; echo rc=$?", "./crash x >/dev/null 2>&1; echo rc=$?"], cc=True)
+     ["cc -o crash crash.c 2>/dev/null; ./crash; echo rc=$?", "./crash s >/dev/null 2>&1; echo rc=$?", "./crash x >/dev/null 2>&1; echo rc=$?"], cc=True,
+     loose=("./crash s >/dev/null 2>&1; echo rc=$?", "./crash x >/dev/null 2>&1; echo rc=$?"))   # bash's own "PID Segmentation fault" line
 case("c_stdin", {"s.c": STDIN, "in.txt": "a\nbb\nccc\n"},
      ["cc -o s s.c && printf 'x\\ny\\n' | ./s && ./s < in.txt && cat in.txt | ./s"], cc=True)
 case("c_fileio", {"f.c": FILEIO, "out/.keep": ""}, ["cc -O2 -o f f.c && ./f && cat out/data.txt"], cc=True)
@@ -311,7 +314,7 @@ case("c_errors", {"bad.c": "int main(void) { return undefined_thing; }\n"},
 case("c_make_builtin", {"prog.c": HELLO}, ["make prog && ./prog", "make prog"], cc=True)
 
 
-def task_case(name, tdir, cmds, use_solution=True):
+def task_case(name, tdir, cmds, use_solution=True, unordered=()):
     files = {}
     for root in (os.path.join(TASKS, tdir, "repo"),) + ((os.path.join(TASKS, tdir, "solution"),) if use_solution else ()):
         for d, _, fs in os.walk(root):
@@ -322,7 +325,7 @@ def task_case(name, tdir, cmds, use_solution=True):
                     continue
                 with open(p, "rb") as fh:
                     files[rel] = fh.read()
-    case(name, files, cmds, cc=True)
+    case(name, files, cmds, cc=True, unordered=unordered)
 
 
 def load_tasks():
@@ -335,7 +338,8 @@ def load_tasks():
     task_case("t63_wrapln", "63_c_wrapln_width_option", ["make >/dev/null 2>&1; make test; echo rc=$?"])
     task_case("t64_geom", "64_c_makefile_libdeps",
               ["make 2>/dev/null | sed 's/ -W[a-z]*//g'", "printf '0,0\\n4,0\\n4,3\\n0,3\\n' | ./build/geomcalc", "make test 2>&1 | tail -2",
-               "make", "touch include/geom/util.h && make 2>/dev/null | sed 's/ -W[a-z]*//g'"])
+               "make", "touch include/geom/util.h && make 2>/dev/null | sed 's/ -W[a-z]*//g'"],
+              unordered=("make 2>/dev/null | sed 's/ -W[a-z]*//g'", "touch include/geom/util.h && make 2>/dev/null | sed 's/ -W[a-z]*//g'"))
     task_case("t66_strbuf", "66_c_strbuf_realloc", ["make >/dev/null 2>&1; make test 2>&1 | tail -3; echo rc=$?"])
 
 
@@ -391,7 +395,8 @@ def run_gcpu(c, gpu):
         materialise(c["files"], d)
         exe = os.path.join(BIN, "cc_gpu_test" if gpu else "make_host_test")
         t0 = time.time()
-        p = subprocess.run([exe, d, o] + c["cmds"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800)
+        p = subprocess.run([exe, d, o] + c["cmds"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800,
+                           env=dict(os.environ, CUDA_MODULE_LOADING="EAGER"))
         wall = time.time() - t0
         res = parse_runner(p.stdout.decode("utf-8", "replace"))
         return res, wall, p.stderr.decode("utf-8", "replace")[-2000:]
@@ -423,7 +428,11 @@ def main():
                 o_st, o_out = oracle[i]
                 g = got[i] if i < len(got) else [None, "(missing)", 0, "runner died: " + err[-300:]]
                 g_st, g_out, ms, why = g
-                same = g_st == o_st and (g_out.rstrip("\n") == o_out.rstrip("\n") or cmd in c["loose"])
+                if cmd in c["unordered"]:
+                    norm = lambda t: sorted(" ".join(sorted(x.split())) for x in t.rstrip("\n").split("\n"))
+                    same = g_st == o_st and norm(g_out) == norm(o_out)
+                else:
+                    same = g_st == o_st and (g_out.rstrip("\n") == o_out.rstrip("\n") or cmd in c["loose"])
                 ok += same
                 report.append(dict(case=c["name"], runner=kind, cmd=cmd, ok=same, oracle_status=o_st, status=g_st, ms=ms, why=why,
                                    oracle_out=o_out[-3000:], out=g_out[-3000:]))

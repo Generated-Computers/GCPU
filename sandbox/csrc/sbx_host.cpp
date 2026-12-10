@@ -32,6 +32,8 @@ extern "C" void sbx_ws_free(void *h) {
     Ws *w = (Ws *)h;
     free(w->V.ino); free(w->V.htab); free(w->V.paths); free(w->V.data); free(w->A.p); free(w->re); free(w->re_scratch); free(w->out.p); free(w);
 }
+// tests: fill the read-only /usr/bin namespace and seal it, as agentd does at task start
+extern "C" int sbx_ws_sysinit(void *h) { Ws *w = (Ws *)h; if (!sbx_sys_populate(&w->V)) return -1; w->V.sealed = 1; return 0; }
 extern "C" int sbx_ws_put(void *h, const uint8_t *path, uint32_t np, const uint8_t *d, uint32_t n) {
     Ws *w = (Ws *)h; uint8_t rel[SBX_PATH_MAX];
     int r = sbx_path_norm((const uint8_t *)"", 0, path, np, rel);
@@ -82,6 +84,7 @@ extern "C" int sbx_sh(void *h, const uint8_t *cmd, uint32_t n, char *why, int nw
     SbxSh *S = g_sh;
     memset(S, 0, sizeof(SbxSh));
     S->C = &C; S->ncwd = 0;
+    S->gpu_only = getenv("SBX_GPU_ONLY") != 0;     // tests: answer as a GPU-only system (which, type, stat times)
     sh_setvar(S, (const uint8_t *)"HOME", 4, (const uint8_t *)SBX_ROOT, SBX_ROOT_LEN);
     sh_setvar(S, (const uint8_t *)"PWD", 3, (const uint8_t *)SBX_ROOT, SBX_ROOT_LEN);
     sh_setvar(S, (const uint8_t *)"USER", 4, (const uint8_t *)"agent", 5);
@@ -91,7 +94,11 @@ extern "C" int sbx_sh(void *h, const uint8_t *cmd, uint32_t n, char *why, int nw
     if (st == SBX_UNSUPPORTED) {
         sbx_vfs_rollback(&w->V, &M);
         w->out.n = 0;
-        if (why && nwhy > 0) { const char *s = S->why ? S->why : "unsupported"; int k = 0; while (s[k] && k < nwhy - 1) { why[k] = s[k]; k++; } why[k] = 0; }
+        if (why && nwhy > 0) {
+            const char *s = S->why ? S->why : "unsupported"; int k = 0; while (s[k] && k < nwhy - 1) { why[k] = s[k]; k++; }
+            if (getenv("SBX_WHY_ARG") && S->why_arg.n) { const char *sep = ": "; for (int q = 0; sep[q] && k < nwhy - 1; q++) why[k++] = sep[q]; for (uint32_t q = 0; q < S->why_arg.n && k < nwhy - 1; q++) why[k++] = (char)S->why_arg.p[q]; }
+            why[k] = 0;
+        }
     }
     return st;
 }

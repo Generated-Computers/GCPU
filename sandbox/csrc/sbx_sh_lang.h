@@ -12,7 +12,8 @@ struct ShWord { const uint8_t *p; uint32_t n; uint32_t f; const uint8_t *arr; ui
 // op: '>' 'a'(>>) '<' 'h'(<<, body in t) 'H'(<<<) 'd'(n>&m, n<&m) 'b'(&>) 'B'(&>>) 'P'(< <(command in t))
 struct ShRedir { int fd; char op; bool quoted; ShWord t; };
 // kind, conn (to the previous list item: 0 ; / newline, 'A' &&, 'O' ||), neg (! pipeline), term (case item ;; ;& ;;&)
-struct ShNode { uint8_t kind, conn, neg, term; int line; int a, b, c, next; int w0, nw, r0, nr; };
+// tim: `time` (1) / `time -p` (2) before the pipeline
+struct ShNode { uint8_t kind, conn, neg, term, tim; int line; int a, b, c, next; int w0, nw, r0, nr; };
 struct ShAst {
     const uint8_t *src; uint32_t n; int line0;
     ShNode *nd; int nn, ncap;
@@ -249,7 +250,7 @@ SBX_HD static inline int sh_new_node(ShLex *L, int kind, uint32_t pos) {
     ShAst *T = L->T;
     if (T->nn >= T->ncap) { L->err = "script too large"; return -1; }
     ShNode &x = T->nd[T->nn];
-    x.kind = (uint8_t)kind; x.conn = 0; x.neg = 0; x.term = 0; x.line = sh_line_at(L, pos);
+    x.kind = (uint8_t)kind; x.conn = 0; x.neg = 0; x.term = 0; x.tim = 0; x.line = sh_line_at(L, pos);
     x.a = x.b = x.c = x.next = -1; x.w0 = T->nw; x.nw = 0; x.r0 = T->nr; x.nr = 0;
     return T->nn++;
 }
@@ -276,15 +277,20 @@ SBX_HD static SBX_NOINLINE bool sh_expect(ShLex *L, const char *kw) {
 
 // pipeline := [!] command (| command)*
 SBX_HD static SBX_NOINLINE int sh_parse_pipeline(ShLex *L) {
-    bool neg = false;
+    bool neg = false; uint8_t tim = 0;
+    if (sh_tok_is(L, "time")) {           // time [-p] pipeline (the report: sbx_tools2b.h sh_time_report)
+        sh_take(L); tim = 1;
+        if (sh_tok_is(L, "-p")) { sh_take(L); tim = 2; }
+        if (sh_list_end(L) || sh_peek(L) != T_WORD && sh_peek(L) != T_LP) { L->err = "time without a command"; return -1; }
+    }
     if (sh_tok_is(L, "!")) { neg = true; sh_take(L); }
     int first = sh_parse_command(L);
     if (first < 0) return -1;
-    if (sh_peek(L) != T_PIPE) { L->T->nd[first].neg = neg; return first; }
+    if (sh_peek(L) != T_PIPE) { L->T->nd[first].neg = neg; L->T->nd[first].tim = tim; return first; }
     int p = sh_new_node(L, N_PIPE, L->ts);
     if (p < 0) return -1;
     ShAst *T = L->T;
-    T->nd[p].a = first; T->nd[p].line = T->nd[first].line; T->nd[p].neg = neg;
+    T->nd[p].a = first; T->nd[p].line = T->nd[first].line; T->nd[p].neg = neg; T->nd[p].tim = tim;
     int last = first;
     while (sh_peek(L) == T_PIPE) {
         sh_take(L); sh_skip_nl(L);
@@ -342,6 +348,27 @@ SBX_HD static SBX_NOINLINE int sh_parse_cond(ShLex *L, uint32_t pos) {
         if (i >= n || s[i] == '\n') { L->err = "[[ across lines"; return -1; }
         if (s[i] == ']' && i + 1 < n && s[i + 1] == ']' && (i + 2 >= n || !sh_wordch(s[i + 2]) || s[i + 2] == ' ')) { i += 2; break; }
         uint32_t e;
+        if (T->nd[nd].nw > 0 && !(T->w[T->nw - 1].f & W_OP) && sbx_eqs(T->w[T->nw - 1].p, T->w[T->nw - 1].n, "=~")) {
+            // the regex after =~ is one word in which ( ) | are ordinary (bash); whitespace only inside parentheses
+            uint32_t st = i; int depth = 0;
+            while (i < n) {
+                uint8_t c = s[i];
+                if (c == '(') { depth++; i++; continue; }
+                if (c == ')') { if (depth == 0) break; depth--; i++; continue; }
+                if (c == '|') { i++; continue; }
+                if ((c == ' ' || c == '\t') && depth > 0) { i++; continue; }
+                if (c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&') break;
+                if (c == '<' || c == '>') { L->err = "[[ syntax"; return -1; }
+                bool bad = false; uint32_t e2 = sh_scan_word(s, n, i, &bad);
+                if (bad) { L->err = "[[ syntax"; return -1; }
+                if (e2 == i) { i++; continue; }
+                i = e2;
+            }
+            if (depth || i == st) { L->err = "[[ =~ regex word"; return -1; }
+            if (sh_new_word(L, s + st, i - st, 0) < 0) return -1;
+            T->nd[nd].nw++;
+            continue;
+        }
         if ((s[i] == '&' && i + 1 < n && s[i + 1] == '&') || (s[i] == '|' && i + 1 < n && s[i + 1] == '|')) e = i + 2;
         else if (s[i] == '(' || s[i] == ')' || s[i] == '<' || s[i] == '>') e = i + 1;
         else if (s[i] == ';' || s[i] == '&' || s[i] == '|') { L->err = "[[ syntax"; return -1; }
@@ -563,7 +590,7 @@ SBX_HD static SBX_NOINLINE int sh_parse_command(ShLex *L) {
     if (nd < 0) return -1;
     ShNode *x = &T->nd[nd];
     int w0 = T->nw, nw = 0, r0 = -1, nr = 0;
-    bool assign_phase = true;
+    bool assign_phase = true; int decl = 0;   // decl: 1 the command is declare / local / typeset / readonly / export
     for (;;) {
         t = sh_peek(L);
         if (t == T_REDIR) {
@@ -574,11 +601,11 @@ SBX_HD static SBX_NOINLINE int sh_parse_command(ShLex *L) {
         if (t != T_WORD) break;
         const uint8_t *ws = L->s + L->ts; uint32_t wl = L->te - L->ts;
         uint32_t f = 0; const uint8_t *arr = 0; uint32_t narr = 0;
-        if (assign_phase) {
+        if (assign_phase || decl == 1) {
             uint32_t e = 0;
             while (e < wl && sh_isname(ws[e]) && (e || sh_isname0(ws[e]))) e++;
             bool is_asg = e > 0 && ((e < wl && ws[e] == '=') || (e + 1 < wl && ws[e] == '+' && ws[e + 1] == '=') || (e < wl && ws[e] == '['));
-            if (is_asg && ws[wl - 1] == '=' && L->te < L->n && L->s[L->te] == '(') {
+            if (is_asg && ws[wl - 1] == '=' && L->te < L->n && L->s[L->te] == '(') {   // (declare NAME=( ...): run as declare NAME; NAME=( ... ))
                 // NAME=( words ): find the matching ')'
                 uint32_t k = L->te + 1; int dep = 0;
                 for (; k < L->n; k++) {
@@ -596,7 +623,11 @@ SBX_HD static SBX_NOINLINE int sh_parse_command(ShLex *L) {
                 T->w[wi].arr = arr; T->w[wi].narr = narr; nw++;
                 continue;
             }
-            if (!is_asg) assign_phase = false;
+            if (!is_asg && assign_phase) {
+                assign_phase = false;
+                decl = (sbx_eqs(ws, wl, "declare") || sbx_eqs(ws, wl, "local") || sbx_eqs(ws, wl, "typeset") ||
+                        sbx_eqs(ws, wl, "readonly") || sbx_eqs(ws, wl, "export")) ? 1 : 2;
+            }
         }
         if (sh_new_word(L, ws, wl, f) < 0) return -1;
         nw++; sh_take(L);
@@ -749,6 +780,7 @@ SBX_HD static inline const uint8_t *sh_ifs(SbxSh *S, uint32_t *n) {
 }
 
 // Bash's own variables the GPU shell does not model: reading one (unset here, set in bash) declines.
+SBX_HD static SBX_NOINLINE bool sh_pipestatus_sync(SbxSh *S);   // sbx_tools2.h
 SBX_HD static inline bool sh_unmodeled(const uint8_t *nm, uint32_t n) {
     static const char *v[] = {"BASH", "BASHOPTS", "BASHPID", "BASH_ALIASES", "BASH_ARGC", "BASH_ARGV", "BASH_ARGV0",
         "BASH_CMDS", "BASH_COMMAND", "BASH_EXECUTION_STRING", "BASH_LINENO", "BASH_REMATCH", "BASH_SOURCE",
@@ -778,6 +810,7 @@ SBX_HD static SBX_NOINLINE bool sh_value(SbxSh *S, const uint8_t *nm, uint32_t n
         v->p = S->srcname; v->n = S->nsrcname; *set = true; return true;
     }
     if (sbx_eqs(nm, n, "LINENO")) { uint32_t k; sh_utoa(S->lineno, tmp, &k); v->p = tmp; v->n = k; *set = true; return true; }
+    if (sbx_eqs(nm, n, "PIPESTATUS") && !sh_pipestatus_sync(S)) return false;
     const ShVar *x = sh_getvar(S, nm, n);
     if (!x) {
         if (sh_unmodeled(nm, n)) { S->why = "bash variable not modeled"; return false; }
@@ -990,6 +1023,7 @@ SBX_HD static SBX_NOINLINE int sh_brace_param(SbxSh *S, ShXB *X, const uint8_t *
         SbxArg *el = 0; int ne = 0;
         if (is_at) { el = S->pos; ne = S->npos; }
         else {
+            if (sbx_eqs(nm, nn, "PIPESTATUS") && !sh_pipestatus_sync(S)) return -1;
             const ShVar *x = sh_getvar(S, nm, nn);
             if (x && (x->flags & SHV_ARRAY)) {
                 ne = (int)sh_arr_len(x->val, x->vlen);
@@ -1134,7 +1168,11 @@ SBX_HD static SBX_NOINLINE int sh_ansi(SbxSh *S, ShXB *X, const uint8_t *s, uint
             case 'c': case 'u': case 'U': S->why = "$'\\c \\u'"; return -1;
             default: if (!xb_c(S, X, '\\', 1)) return -1; o = e;
         }
-        if (o == 0) { S->why = "NUL in $'...'"; return -1; }
+        if (o == 0) {                    // bash: the string ends at a NUL; the rest of this $'...' is dropped
+            while (i < n && s[i] != '\'') i += (s[i] == '\\' && i + 1 < n) ? 2 : 1;
+            if (i >= n) { S->why = "unterminated $'"; return -1; }
+            return (int)(i + 1);
+        }
         if (!xb_c(S, X, o, 1)) return -1;
     }
     return (int)(i + 1);
@@ -1221,6 +1259,12 @@ SBX_HD static SBX_NOINLINE int sh_glob(SbxSh *S, const uint8_t *w, const uint8_t
         } else if (np > 5 && sbx_eq(pat, 5, (const uint8_t *)"/tmp/", 5)) {
             base[0] = SBX_TMP_MARK; base[1] = 't'; base[2] = 'm'; base[3] = 'p'; nb = 4;
             pp = pat + 5; npp = np - 5; disp = "/tmp/";
+        } else if (np > 5 && (sbx_eq(pat, 5, (const uint8_t *)"/usr/", 5) || sbx_eq(pat, 5, (const uint8_t *)"/bin/", 5))) {
+            // the read-only system namespace (sbx_sysns.h): /usr/... and /bin/... (= /usr/bin/...)
+            const bool bin = pat[1] == 'b';
+            base[0] = SBX_SYS_MARK; base[1] = 'u'; base[2] = 's'; base[3] = 'r'; nb = 4;
+            if (bin) { base[4] = '/'; base[5] = 'b'; base[6] = 'i'; base[7] = 'n'; nb = 8; }
+            pp = pat + 5; npp = np - 5; disp = bin ? "/bin/" : "/usr/";
         } else { S->unsup = true; S->why = "glob outside the workspace"; return -1; }
     } else {
         if (S->ncwd && S->cwd[0] == SBX_ROOTDIR_MARK) { S->unsup = true; S->why = "glob relative to /"; return -1; }
@@ -1294,7 +1338,7 @@ SBX_HD static SBX_NOINLINE int sh_glob(SbxSh *S, const uint8_t *w, const uint8_t
     return m;
 }
 
-enum { EX_FIELDS = 0, EX_STR, EX_PAT, EX_HD };
+enum { EX_FIELDS = 0, EX_STR, EX_PAT, EX_HD, EX_RE };   // EX_RE: [[ =~ ]] regex (quoted ERE specials escaped)
 
 // Expand one word. EX_FIELDS: split + glob into 0..n fields; EX_STR: one string (assignments, case subject,
 // [[ ]] operands, here-strings); EX_PAT: one pattern (quoted metacharacters escaped); EX_HD: a heredoc body.
@@ -1319,6 +1363,8 @@ SBX_HD static SBX_NOINLINE int sh_xword(SbxSh *S, const uint8_t *s, uint32_t n, 
             if (q == 4) continue;
             if (q == 3) { b[o++] = ' '; continue; }
             if (mode == EX_PAT && q == 1 && (c == '*' || c == '?' || c == '[' || c == ']' || c == '\\')) b[o++] = '\\';
+            if (mode == EX_RE && q == 1 && (c == '.' || c == '[' || c == ']' || c == '(' || c == ')' || c == '*' || c == '+' || c == '?' ||
+                                            c == '{' || c == '}' || c == '|' || c == '^' || c == '$' || c == '\\')) b[o++] = '\\';
             b[o++] = c;
         }
         if (*nout >= cap) { S->why = "too many words"; return -1; }
@@ -1640,7 +1686,8 @@ SBX_HD static SBX_NOINLINE bool sh_file_test(SbxSh *S, uint8_t c, const SbxArg &
     uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
     if (a.n == 0) { *res = false; return true; }
     int pr = sbx_path_norm(S->cwd, S->ncwd, a.p, a.n, rel);
-    if (pr < 0) { if (sbx_eqs(a.p, a.n, "/dev/null")) { *res = c == 'e' || c == 'r' || c == 'w' || c == 'c'; return c == 'e' || c == 'r' || c == 'w' || c == 'f' || c == 'd' || c == 's' || c == 'c'; } S->why = "test on a path outside the workspace"; return false; }
+    if (pr < 0) { if (sbx_eqs(a.p, a.n, "/dev/null")) { *res = c == 'e' || c == 'r' || c == 'w' || c == 'c'; return c == 'e' || c == 'r' || c == 'w' || c == 'f' || c == 'd' || c == 's' || c == 'c'; } if (S->gpu_only) { bool root = a.n && a.p[0] == '/'; for (uint32_t k = 0; k < a.n && root; k++) if (a.p[k] != '/') root = false; *res = root && (c == 'e' || c == 'a' || c == 'd' || c == 'r' || c == 'x' || c == 's'); return true; }   // GPU-only: nothing else exists
+        S->why = "test on a path outside the workspace"; return false; }
     int idx = pr == 0 ? -2 : sbx_vfs_lookup(S->C->V, rel, (uint32_t)pr);
     bool ex = idx != -1, dir = idx == -2 || (idx >= 0 && (S->C->V->ino[idx].flags & SBX_I_DIR));
     switch (c) {
@@ -1656,6 +1703,8 @@ SBX_HD static SBX_NOINLINE bool sh_file_test(SbxSh *S, uint8_t c, const SbxArg &
     return false;
 }
 SBX_HD static bool cd_or(ShCond *K);
+SBX_HD static SBX_NOINLINE int sh_regex_match(SbxSh *S, const SbxArg &s, const SbxArg &re);   // sbx_tools2.h: [[ =~ ]]
+SBX_HD static SBX_NOINLINE void sh_xt_cond(SbxSh *S, const SbxArg *a, const uint8_t *op, uint32_t nop, const SbxArg *b);   // sbx_tools2b.h: set -x
 SBX_HD static SBX_NOINLINE bool cd_prim(ShCond *K) {
     if (++K->depth > 12 || K->i >= K->n || sbx_stack_low(K->S->sp0, K->S->stack_room)) { if (K->depth > 12 || K->i < K->n) K->S->why = "[[ ]] nesting"; K->err = true; return false; }
     bool r = false;
@@ -1678,6 +1727,7 @@ SBX_HD static SBX_NOINLINE bool cd_prim(ShCond *K) {
             else if (c == 'n') r = a.n != 0;
             else if (c == 'v' || c == 'o' || c == 't' || c == 'R' || c == 'N' || c == 'O' || c == 'G' || c == 'u' || c == 'g' || c == 'k') { K->S->why = "[[ -v/-o/-t ]]"; K->err = true; return false; }
             else if (!K->noeval && !sh_file_test(K->S, c, a, &r)) { K->err = true; return false; }
+            if (K->S->o.x && !K->noeval) sh_xt_cond(K->S, 0, w.p, w.n, &a);
             K->i += 2;
         } else {
             SbxArg a;
@@ -1708,10 +1758,23 @@ SBX_HD static SBX_NOINLINE bool cd_prim(ShCond *K) {
                     else if (sbx_eqs(op.p, op.n, "-lt")) r = x < y; else if (sbx_eqs(op.p, op.n, "-le")) r = x <= y;
                     else if (sbx_eqs(op.p, op.n, "-gt")) r = x > y; else if (sbx_eqs(op.p, op.n, "-ge")) r = x >= y;
                     else { K->S->why = "[[ operator ]]"; K->err = true; return false; }
+                } else if (!isop && sbx_eqs(op.p, op.n, "=~")) {
+                    SbxArg b; if (!cd_word(K, ri, EX_RE, &b)) return false;
+                    if (!K->noeval) {
+                        int m = sh_regex_match(K->S, a, b);
+                        if (m < 0 || m == 2) { if (!K->S->why) K->S->why = "[[ =~ ]] regex"; K->err = true; return false; }
+                        r = m == 0;
+                    }
                 } else { K->S->why = "[[ operator ]]"; K->err = true; return false; }
+                if (K->S->o.x && !K->noeval) {
+                    SbxArg b2; bool pat = !isop && (op.p[0] == '=' || op.p[0] == '!') && !sbx_eqs(op.p, op.n, "=~");
+                    if (!cd_word(K, ri, pat ? EX_PAT : EX_STR, &b2)) return false;
+                    sh_xt_cond(K->S, &a, op.p, op.n, &b2);
+                }
                 K->i = ri + 1;
             } else {
                 if (!cd_word(K, li, EX_STR, &a)) return false;
+                if (K->S->o.x) { K->S->why = "set -x of [[ WORD ]]"; K->err = true; return false; }
                 r = a.n != 0;
             }
         }

@@ -769,7 +769,12 @@ SBX_HD static SBX_NOINLINE int gcmd_mv(G *g, int argc, SbxArg *av) {
             else if (ti >= 0 && (g->V->ino[ti].flags & SBX_I_DIR)) err = "destination exists";
             else {
                 uint32_t pb = to.n; while (pb > 0 && to.p[pb - 1] != '/') pb--;
-                if (pb > 0 && !gv_isdir(g, gwpath(g, to.p, pb - 1))) err = "destination directory does not exist";
+                if (pb > 0 && !gv_isdir(g, gwpath(g, to.p, pb - 1))) {
+                    // rename(2) fails: git reports it after the checks
+                    if (skip) continue;
+                    sb_s(g->err, "fatal: renaming '"); sb_gs(g->err, src); sb_s(g->err, "' failed: No such file or directory\n");
+                    return 128;
+                }
             }
         }
         if (err) {
@@ -930,7 +935,6 @@ SBX_HD static SBX_NOINLINE int gcmd_commit(G *g, int argc, SbxArg *av) {
         }
         spec[nspec++] = a;
     }
-    if (nspec) return gunavail(g, "commit <pathspec>");
     if (!gidx_load(g)) return 128;
     uint8_t head[20]; GStr branch; bool detached;
     bool born = ghead(g, head, &branch, &detached);
@@ -960,7 +964,42 @@ SBX_HD static SBX_NOINLINE int gcmd_commit(G *g, int argc, SbxArg *av) {
         }
     }
     GitEnt *ie; int ni;
-    if (!gidx_ents(g, &ie, &ni)) return 128;
+    if (nspec) {
+        // git commit <paths> (--only): stage those tracked paths from the work tree; the commit is HEAD + them
+        if (all) { sb_s(g->err, "fatal: paths '"); for (int k = 0; k < nspec; k++) { if (k) sb_c(g->err, ' '); sb_put(g->err, spec[k].p, spec[k].n); } sb_s(g->err, " ...' with -a does not make sense\n"); return 128; }
+        GSpecs ps{0, 0};
+        if (!gspecs_build(g, nspec, spec, &ps)) return 128;
+        for (int k = 0; k < g->nie; k++) gspec_match(g, &ps, g->ie[k].path, g->ie[k].n);
+        for (int k = 0; k < ps.n; k++) if (!ps.s[k].used) { sb_s(g->err, "error: pathspec '"); sb_put(g->err, spec[k].p, spec[k].n); sb_s(g->err, "' did not match any file(s) known to git\n"); return 1; }
+        GitEnt *he = 0; int nhe = 0;
+        if (born) { uint8_t ht[20]; if (!gcommit_tree_of(g, head, ht) || !gflatten_tree(g, ht, &he, &nhe)) return 128; }
+        ie = (GitEnt *)gal(g, sizeof(GitEnt) * (nhe + g->nie + 1)); ni = 0;
+        if (!ie) return 128;
+        // update the index for the named paths
+        for (int k = 0; k < g->nie;) {
+            GitIE &e = g->ie[k];
+            if (!gspec_match(g, &ps, e.path, e.n)) { k++; continue; }
+            int ino = gwt_ino(g, e.path, e.n);
+            if (ino < 0) { gidx_remove_at(g, k); continue; }
+            uint32_t mode = gmode_of(g, ino);
+            if (!(gidx_stat_clean(g, e, ino) && e.mode == mode)) {
+                uint8_t sh[20];
+                if (!gwrite_obj(g, GOBJ_BLOB, sbx_vfs_data(g->V, ino), g->V->ino[ino].size, sh)) return 128;
+                GStr pp{e.path, e.n};
+                if (!gidx_add(g, pp.p, pp.n, mode, sh, ino)) return 128;
+            }
+            k++;
+        }
+        // HEAD entries outside the paths, plus the index entries inside them
+        int a = 0, b = 0;
+        while (a < nhe || b < g->nie) {
+            int c = a >= nhe ? 1 : b >= g->nie ? -1 : sbx_cmp(he[a].path, he[a].n, g->ie[b].path, g->ie[b].n);
+            if (c <= 0) { if (!gspec_match(g, &ps, he[a].path, he[a].n)) ie[ni++] = he[a]; a++; if (c == 0) { const GitIE &x = g->ie[b]; if (gspec_match(g, &ps, x.path, x.n)) { ie[ni] = he[a - 1]; gcpy(ie[ni].sha, x.sha, 20); ie[ni].mode = x.mode; ni++; } b++; } continue; }
+            const GitIE &x = g->ie[b];
+            if (gspec_match(g, &ps, x.path, x.n)) { GitEnt &y = ie[ni++]; y.path = x.path; y.n = x.n; y.mode = x.mode; gcpy(y.sha, x.sha, 20); y.ino = -1; y.has_sha = 1; }
+            b++;
+        }
+    } else if (!gidx_ents(g, &ie, &ni)) return 128;
     uint8_t tree[20];
     if (!gbuild_tree(g, ie, ni, tree)) return 128;
     uint8_t ptree[20]; bool same = false;

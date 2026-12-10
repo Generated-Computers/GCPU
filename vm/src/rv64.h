@@ -321,8 +321,9 @@ RV_HD uint32_t sflags(float r, bool exact) {
 }
 
 // ---------------------------------------------------------------- memory
+// the first page is never mapped (null-pointer accesses fault, like Linux's mmap_min_addr)
 template <class H> RV_HD bool ld(H& h, uint64_t a, uint32_t n, uint64_t& v) {
-    if (a > (uint64_t)h.ram_size - n) { h.cause = C_LOAD_FAULT; h.tval = (uint32_t)a; return false; }
+    if (a > (uint64_t)h.ram_size - n || a < 4096) { h.cause = C_LOAD_FAULT; h.tval = (uint32_t)a; return false; }
     const uint32_t x = (uint32_t)a;
     if ((x & (n - 1)) == 0) {
         v = n == 8 ? *(const uint64_t*)h.p(x) : n == 4 ? *(const uint32_t*)h.p(x) : n == 2 ? *(const uint16_t*)h.p(x) : *h.p(x);
@@ -333,7 +334,7 @@ template <class H> RV_HD bool ld(H& h, uint64_t a, uint32_t n, uint64_t& v) {
     return true;
 }
 template <class H> RV_HD bool st(H& h, uint64_t a, uint32_t n, uint64_t v) {
-    if (a > (uint64_t)h.ram_size - n) { h.cause = C_STORE_FAULT; h.tval = (uint32_t)a; return false; }
+    if (a > (uint64_t)h.ram_size - n || a < 4096) { h.cause = C_STORE_FAULT; h.tval = (uint32_t)a; return false; }
     const uint32_t x = (uint32_t)a;
     if ((x & (n - 1)) == 0) {
         if (n == 8) *(uint64_t*)h.p(x) = v; else if (n == 4) *(uint32_t*)h.p(x) = (uint32_t)v;
@@ -680,7 +681,7 @@ RV_HD int exec(const UOp u, H& h) {
     case FSD: if (!st(h, a + imm, 8, h.f(u.rs2))) return EV_FAULT; break;
     case AMO_W: case AMO_D: {
         const uint32_t n = u.op == AMO_W ? 4 : 8, f5 = u.imm;
-        if ((a & (n - 1)) || a > (uint64_t)h.ram_size - n) {
+        if ((a & (n - 1)) || a > (uint64_t)h.ram_size - n || a < 4096) {
             h.cause = (a & (n - 1)) ? (f5 == 2 ? C_LOAD_MISALIGNED : C_STORE_MISALIGNED) : (f5 == 2 ? C_LOAD_FAULT : C_STORE_FAULT);
             h.tval = (uint32_t)a; return EV_FAULT;
         }

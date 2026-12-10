@@ -3,6 +3,7 @@
 #   make tokenizer MODEL=DIR  GPU tokenizer tables from DIR/tokenizer-compat/tokenizer.json
 #   make gpu-tests            GPU shell / tokenizer differential tests
 #   make test                 CPU tests (scripts/test_cpu.sh)
+#   make stack-check          GPU stack budget of the shell (ptxas; ~20 min, or LOG=ptxas.log to reuse a build log)
 NVCC ?= $(shell command -v nvcc || echo /usr/local/cuda/bin/nvcc)
 ARCH ?= sm_80
 CXX ?= g++
@@ -55,7 +56,10 @@ tokenizer:
 test: sandbox
 	./scripts/test_cpu.sh
 
+stack-check:
+	cd sandbox && python3 tests/stack_budget.py $(if $(LOG),--log $(abspath $(LOG)),)
+
 clean:
 	rm -rf $(S)/obj; $(MAKE) -C vm clean; rm -f $(S)/*.so $(S)/sh_gpu_test $(S)/tok_gpu_test core/gcpu_core/*.so core/gcpu_core/gcpu-rdma
 
-.PHONY: all core sandbox vm gpu-tests tokenizer test clean
+.PHONY: all core sandbox vm stack-check gpu-tests tokenizer test clean

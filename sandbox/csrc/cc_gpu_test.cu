@@ -84,6 +84,10 @@ int main(int argc, char **argv) {
     void *ctl = cvm_prepare(getenv("CC_TEST_SLOTS") ? atoi(getenv("CC_TEST_SLOTS")) : 2, 2000000000ull);
     if (!ctl) fprintf(stderr, "cc_gpu_test: no C toolchain (AGENTD_CC_FS); cc will decline\n");
     CK(cudaMemcpyToSymbol(g_cvm, &ctl, sizeof(ctl)));
+    {   // make's stack room (sbx_make.h): CC_TEST_ROOM, default from the stack limit like agentd
+        uint32_t room = getenv("CC_TEST_ROOM") ? (uint32_t)atol(getenv("CC_TEST_ROOM")) : (stack > 7168 ? (uint32_t)(stack - 4800 - 576) : 0);
+        CK(cudaMemcpyToSymbol(g_mk_stack_room, &room, sizeof(room)));
+    }
     // host VFS image
     SbxVfs H; memset(&H, 0, sizeof H);
     H.ino_cap = INO; H.ino = (SbxInode *)calloc(INO, sizeof(SbxInode));
@@ -92,6 +96,7 @@ int main(int argc, char **argv) {
     H.data_cap = DATA; H.data = (uint8_t *)malloc(DATA);
     sbx_vfs_init(&H);
     load(&H, argv[1], "");
+    sbx_sys_populate(&H); H.sealed = 1;   // /usr/bin, as agentd sets it up
     Dev hd; memset(&hd, 0, sizeof hd);
     hd.V = H;
     CK(cudaMalloc(&hd.V.ino, INO * sizeof(SbxInode))); CK(cudaMemcpy(hd.V.ino, H.ino, INO * sizeof(SbxInode), cudaMemcpyHostToDevice));
@@ -113,6 +118,7 @@ int main(int argc, char **argv) {
     CK(cudaMalloc(&dst, 4 * nc)); CK(cudaMalloc(&doutn, 4 * nc)); CK(cudaMalloc(&dns, 8 * nc)); CK(cudaMalloc(&dwhy, 256 * nc));
     CK(cudaMemset(dwhy, 0, 256 * nc));
     CK(cudaMalloc(&douts, OUT * nc));
+    { cudaFuncAttributes fa; CK(cudaFuncGetAttributes(&fa, k_run)); }   // load now: lazy loading would wait behind the resident cvm kernel
     if (ctl) CK(cvm_launch(nullptr) == 0 ? cudaSuccess : cudaErrorLaunchFailure);
     cudaStream_t s; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     k_run<<<1, 32, 0, s>>>(dd, dc, doff, dlen, nc, dst, doutn, douts, dns, dwhy);
@@ -130,6 +136,7 @@ int main(int argc, char **argv) {
         fwrite(o.data(), 1, on[i], stdout);
     }
     fflush(stdout);
+    { unsigned long long mx = 0; CK(cudaMemcpyFromSymbol(&mx, g_mk_stack_max, sizeof(mx))); fprintf(stderr, "cc_gpu_test: deepest make/cc stack use %llu B\n", mx); }
     // final workspace
     Dev fin; CK(cudaMemcpy(&fin, dd, sizeof(Dev), cudaMemcpyDeviceToHost));
     std::vector<SbxInode> ino(fin.V.n_ino); std::vector<uint8_t> paths(fin.V.paths_used), data(fin.V.data_used);

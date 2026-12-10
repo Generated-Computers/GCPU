@@ -75,6 +75,8 @@ image)
   R=$CCR/root64
   rm -rf $R && mkdir -p $R/usr/lib/tcc $R/usr/bin
   cp -r $SR/include $R/usr/include
+  # tcc's preprocessor evaluates '\xff' as 255: decide CHAR_MIN/MAX by __CHAR_UNSIGNED__ (tcc defines it for -funsigned-char)
+  sed -i "s|^#if '\\\\xff' > 0|#if defined(__CHAR_UNSIGNED__)|" $R/usr/include/limits.h
   cp $SR/lib/crt1.o $SR/lib/crti.o $SR/lib/crtn.o $SR/lib/libc.a $SR/lib/libm.a $SR/lib/libpthread.a $SR/lib/librt.a $SR/lib/libdl.a $R/usr/lib/
   cp -r $CCR/src/tinycc-gcpu/include $R/usr/lib/tcc/include
   cp $CCR/build/tcc-host/riscv64-libtcc1.a $R/usr/lib/tcc/libtcc1.a

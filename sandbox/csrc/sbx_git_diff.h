@@ -57,7 +57,7 @@ SBX_HD static SBX_NOINLINE void grelpath(G *g, SbxBuf *b, const uint8_t *p, uint
 #define GWM_CASEFOLD 2
 SBX_HD static SBX_NOINLINE bool gwildmatch(const uint8_t *p, uint32_t np, const uint8_t *t, uint32_t nt, int flags, uint64_t *work) {
     struct Bt { uint32_t pi, ti; uint8_t ms; };
-    Bt bt[48]; int nbt = 0;
+    Bt bt[16]; int nbt = 0;     // backtrack points (one per pending star): 16 bounds the GPU stack frame
     uint32_t pi = 0, ti = 0;
     bool pathname = flags & GWM_PATHNAME;
     for (;;) {
@@ -72,7 +72,7 @@ SBX_HD static SBX_NOINLINE bool gwildmatch(const uint8_t *p, uint32_t np, const 
                 if (pathname && pi - ps >= 2) {
                     if ((ps == 0 || p[ps - 1] == '/') && (pi >= np || p[pi] == '/')) {
                         ms = true;
-                        if (pi < np && p[pi] == '/' && nbt < 48) bt[nbt++] = Bt{pi + 1, ti, 2};   // "**/" matches no directory
+                        if (pi < np && p[pi] == '/' && nbt < 16) bt[nbt++] = Bt{pi + 1, ti, 2};   // "**/" matches no directory
                     } else ms = false;
                 } else ms = !pathname;
                 if (pi >= np) {
@@ -80,7 +80,7 @@ SBX_HD static SBX_NOINLINE bool gwildmatch(const uint8_t *p, uint32_t np, const 
                     if (!fail) return true;
                 } else {
                     // try the star consuming 0 chars now; resume with one more char on failure
-                    if (ti < nt && (ms || t[ti] != '/') && nbt < 48) bt[nbt++] = Bt{ps, ti + 1, (uint8_t)(ms ? 1 : 0)};
+                    if (ti < nt && (ms || t[ti] != '/') && nbt < 16) bt[nbt++] = Bt{ps, ti + 1, (uint8_t)(ms ? 1 : 0)};
                     continue;
                 }
             } else if (ti >= nt) fail = true;
@@ -129,27 +129,27 @@ SBX_HD static SBX_NOINLINE bool gwildmatch(const uint8_t *p, uint32_t np, const 
             if (b.ms == 2) { pi = b.pi; ti = b.ti; continue; }
             // resume a star at pattern ps with text position ti: re-scan the stars and continue after them
             uint32_t ps = b.pi; uint32_t pe = ps; while (pe < np && p[pe] == '*') pe++;
-            if (b.ti < nt && (b.ms || t[b.ti] != '/') && nbt < 48) bt[nbt++] = Bt{ps, b.ti + 1, b.ms};
+            if (b.ti < nt && (b.ms || t[b.ti] != '/') && nbt < 16) bt[nbt++] = Bt{ps, b.ti + 1, b.ms};
             pi = pe; ti = b.ti;
         }
     }
 }
 
 // ------------------------------------------------------------------ ignore rules
-struct GIgn { const uint8_t *pat; uint32_t n; const uint8_t *base; uint32_t nbase; uint8_t neg, dironly, noslash; };
+struct GIgn { const uint8_t *pat; uint32_t n; const uint8_t *base; uint32_t nbase; uint8_t neg, dironly, noslash; GStr src; uint32_t line; const uint8_t *raw; uint32_t nraw; };
 struct GIgnSet { GIgn *r; int n, cap; bool loaded; };
-SBX_HD static SBX_NOINLINE void gign_parse(G *g, GIgnSet *s, const uint8_t *d, uint32_t n, const uint8_t *base, uint32_t nbase) {
-    uint32_t i = 0;
+SBX_HD static SBX_NOINLINE void gign_parse(G *g, GIgnSet *s, const uint8_t *d, uint32_t n, const uint8_t *base, uint32_t nbase, GStr src = GStr{0, 0}) {
+    uint32_t i = 0, lineno = 0;
     while (i < n) {
         uint32_t e = i; while (e < n && d[e] != '\n') e++;
         uint32_t a = i, b = e;
-        i = e + 1;
+        i = e + 1; lineno++;
         if (b > a && d[b - 1] == '\r') b--;
         if (a >= b || d[a] == '#') continue;
         // trailing spaces unless escaped
         while (b > a && d[b - 1] == ' ' && !(b - 1 > a && d[b - 2] == '\\')) b--;
         if (a >= b) continue;
-        GIgn r; r.neg = 0; r.dironly = 0; r.noslash = 1; r.base = base; r.nbase = nbase;
+        GIgn r; r.neg = 0; r.dironly = 0; r.noslash = 1; r.base = base; r.nbase = nbase; r.src = src; r.line = lineno; r.raw = d + a; r.nraw = b - a;
         if (d[a] == '!') { r.neg = 1; a++; }
         else if (d[a] == '\\' && a + 1 < b && (d[a + 1] == '!' || d[a + 1] == '#')) a++;
         if (a >= b) continue;
@@ -181,7 +181,7 @@ SBX_HD static SBX_NOINLINE void gign_load(G *g, GIgnSet *s) {
         GStr x = ghome_path(g, ".config/git/ignore");
         if (x.n && gv_read(g, x, &d, &n)) gign_parse(g, s, d, n, (const uint8_t *)"", 0);
     }
-    if (gv_read(g, gpath(g, "info/exclude"), &d, &n)) gign_parse(g, s, d, n, (const uint8_t *)"", 0);
+    if (gv_read(g, gpath(g, "info/exclude"), &d, &n)) gign_parse(g, s, d, n, (const uint8_t *)"", 0, gs(".git/info/exclude"));
     // .gitignore files of the work tree, shallow first
     int cnt = 0;
     for (uint32_t k = 0; k < g->V->n_ino; k++) if (sbx_vfs_under(g->V, (int)k, g->wt, g->nwt, false)) cnt++;
@@ -202,7 +202,7 @@ SBX_HD static SBX_NOINLINE void gign_load(G *g, GIgnSet *s) {
     for (int a = 0; a < m; a++) {
         const SbxInode &I = g->V->ino[ix[a]];
         const uint8_t *p = g->V->paths + I.path_off + skip; uint32_t pn = I.path_len - skip;
-        gign_parse(g, s, sbx_vfs_data(g->V, ix[a]), I.size, p, pn - 10);
+        gign_parse(g, s, sbx_vfs_data(g->V, ix[a]), I.size, p, pn - 10, GStr{p, pn});
     }
 }
 // is the repo path (a directory when isdir) excluded by one rule set? -1 no decision, 0 re-included, 1 excluded
@@ -709,7 +709,7 @@ SBX_HD static SBX_NOINLINE bool gshow_stats(G *g, GQ *q, const GDiffOpt *opt, Sb
         SbxBuf nb; nb.p = (uint8_t *)gal(g, 3 * (x.a.n + x.b.n) + 64); nb.n = 0; nb.cap = 3 * (x.a.n + x.b.n) + 64; nb.trunc = 0;
         if (!nb.p) return false;
         const GFile &nf = x.b.valid ? x.b : x.a;
-        if (x.st == 'R') gpprint_rename(&nb, x.a.path, x.a.n, x.b.path, x.b.n);
+        if (x.st == 'R' || (x.a.valid && x.b.valid && !sbx_eq(x.a.path, x.a.n, x.b.path, x.b.n))) gpprint_rename(&nb, x.a.path, x.a.n, x.b.path, x.b.n);
         else gquote_c(&nb, nf.path, nf.n);
         f[k].name = nb.p; f[k].nname = nb.n;
     }

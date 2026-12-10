@@ -49,6 +49,49 @@ _ZFILE = __file__ if "__file__" in globals() else "<zygote>"
 _USAGE = ("usage: python3 [option] ... [-c cmd | -m mod | file | -] [arg] ...\n"
           "Try `python -h' for more information.\n")
 
+# the regular expressions a `python3 -m unittest` call compiles (argparse, the discovery pattern): compiled now,
+# they are in re's cache for every call
+for _p, _f in (("^-\\d+$|^-\\d*\\.\\d+$", 0), ("\\s+", re.ASCII), ("\\n\\n\\n+", 0), ("([A])", 0),
+               ("(-*A?-*)(-*A?-*)(-*A?-*)", 0), (fnmatch.translate("test*.py"), 0), (fnmatch.translate("*.py"), 0),
+               ("(-*A-*)", 0), ("(-*A-*)(-*A-*)", 0), ("(-*A*-*)", 0)):
+    re.compile(_p, _f)
+
+# unittest's argument parsers (17 argparse actions, ~2 M instructions) built once here; a call that needs the same
+# ones (same program name and options) gets these objects. Each call is its own copy of the process, so a call
+# cannot change them for the next one.
+_TP = sys.modules["unittest.main"].TestProgram
+_tp_init_parsers = _TP._initArgParsers
+_tp_parsers = {}
+
+
+def _tp_key(self):
+    return (self.progName, self.failfast is None, self.catchbreak is None, self.buffer is None, self.testNamePatterns is None)
+
+
+def _tp_cached_init(self):
+    hit = _tp_parsers.get(_tp_key(self))
+    if hit is None:
+        return _tp_init_parsers(self)
+    if self.failfast is None:
+        self.failfast = False
+    if self.catchbreak is None:
+        self.catchbreak = False
+    if self.buffer is None:
+        self.buffer = False
+    if self.testNamePatterns is None:
+        self.testNamePatterns = []
+    self._main_parser, self._discovery_parser = hit
+    self._main_parser.print_help = self._print_help
+
+
+_tp = _TP.__new__(_TP)
+_tp.progName = os.path.basename(sys.executable or "python3") + " -m unittest"
+_k = _tp_key(_tp)
+_tp_init_parsers(_tp)
+_tp_parsers[_k] = (_tp._main_parser, _tp._discovery_parser)
+_TP._initArgParsers = _tp_cached_init
+del _tp, _k
+
 import gc  # noqa: E402
 gc.collect()
 gc.freeze()                       # the preloaded heap is never traversed again by the collector
