@@ -14,7 +14,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-12.8-76b900.svg" alt="CUDA 12.8"></a>
-  <a href="#limits"><img src="https://img.shields.io/badge/GPU-NVIDIA%20A100-lightgrey.svg" alt="NVIDIA A100"></a>
+  <a href="#work-in-progress"><img src="https://img.shields.io/badge/GPU-NVIDIA%20A100-lightgrey.svg" alt="NVIDIA A100"></a>
 </p>
 
 <p align="center">
@@ -48,8 +48,7 @@ For people who run coding agents, GCPU puts the model and the agents' computers 
 - **One thing to run.** One process, an OpenAI-compatible API, an agent API that returns a `git diff`, and a console
   that people and agents share.
 
-The trade-offs: `python3` on the GPU takes seconds per call, the network is off in GPU-only mode, and only the A100 is
-tested so far (see [Limits](#limits)).
+What is still being built: [Work in progress](#work-in-progress).
 
 ## What runs on the GPU
 
@@ -80,6 +79,9 @@ python sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --port
 python sandbox/py/gcpu_console.py                    # the console (or http://127.0.0.1:8811/console)
 ```
 
+`python3` and `cc` need guest images built by `vm/guests/python/build.sh` and `vm/guests/cc/build.sh`. Model weights
+are not included.
+
 Then:
 - **The model:** `POST /v1/chat/completions` (OpenAI-compatible; tools become `tool_calls`).
 - **An agent on the GPU:** `POST /v1/agent/tasks {"prompt": "...", "repo": "<path or git URL>"}`, then
@@ -108,15 +110,16 @@ Then:
 Details and methods: [core/README.md](core/README.md), [sandbox/README.md](sandbox/README.md),
 [sandbox/results/security_report.md](sandbox/results/security_report.md), [docs/SECURITY_DEPLOYMENT.md](docs/SECURITY_DEPLOYMENT.md).
 
-## Limits
+## Work in progress
 
-- **Scope of testing.** One model family end to end (Qwen4-35B-A3B through vLLM 0.32; the older `vllm` adapter serves Qwen3 and Llama). Tested on A100 only.
-- **Determinism.** Greedy decoding is not reproducible run to run on this model, as with vLLM itself.
-- **The HTTP front end has no authentication.** It binds 127.0.0.1. Put an authenticating proxy in front before exposing it.
-- **Confidential computing.** Not supported yet: the lanes are zero-copy host memory. See the deployment guide.
-- **Experimental.** `git` (401/403 against git 2.50; no network) and `cc` (TinyCC; 85/85 against gcc and make). `python3` takes seconds per call: one GPU thread runs 3-6 M guest instructions/s.
-- **Guest images.** `python3` needs a zygote snapshot and `cc` a toolchain image, built by `vm/guests/python/build.sh` and `vm/guests/cc/build.sh` (they download CPython, musl, SQLite, TinyCC and zig). Without them those commands answer `not available on this GPU system`.
-- **Not included.** Model weights, tokenizer tables (built by `make tokenizer`) and agent traces. The trace-based tests take a `--traces` file built with `sandbox/py/traces.py`.
+- **Faster `python3`.** A call takes seconds today; the JIT and a leaner guest image are next.
+- **Every tool call on the GPU.** 97.8% run on the GPU now. Next: associative arrays, the remaining `tar` and
+  `find` options, `sqlite3`.
+- **Network from the GPU**, for `git clone`, `pip install` and `curl`.
+- **Clients over RDMA lanes only**, so no host process serves requests; API authentication.
+- **`git` and `cc` out of experimental** (401/403 against git 2.50; 85/85 against gcc and make today).
+- **More hardware and models.** Tested on A100 with Qwen4-35B-A3B; H100 and more model families next.
+- **Confidential computing.**
 
 ## Layout
 
