@@ -205,7 +205,7 @@ SBX_HD static SBX_NOINLINE void ghash_obj(int type, const uint8_t *d, uint32_t n
 }
 SBX_HD static SBX_NOINLINE GStr gloose_path(G *g, const uint8_t *sha) {
     uint8_t h[41]; ghex_to(h, sha); h[40] = 0;
-    uint8_t rest[40]; rest[0] = h[0]; rest[1] = h[1]; rest[2] = '/'; gcpy(rest + 3, h + 2, 38);
+    uint8_t rest[41]; rest[0] = h[0]; rest[1] = h[1]; rest[2] = '/'; gcpy(rest + 3, h + 2, 38);
     return gpath(g, "objects/", rest, 41);
 }
 SBX_HD static SBX_NOINLINE bool gz_ready(G *g) {
