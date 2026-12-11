@@ -7,8 +7,8 @@
 
 <p align="center">
   <b>The operating system for AI agents, running entirely on the GPU.</b><br>
-  Today, agents think on the GPU but act on the CPU, crossing between the two on every turn.<br>
-  GCPU moves the whole computer onto the GPU, so they never have to cross.
+  Secure and fast infrastructure for running your AI-generated code.<br>
+  The model, the agent and its sandbox share one GPU, so the code never has to leave it.
 </p>
 
 <table width="100%">
