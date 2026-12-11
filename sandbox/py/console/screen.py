@@ -10,6 +10,8 @@ from .observe import short
 SPARK = " ▁▂▃▄▅▆▇█"
 FULL, LIGHT = "━", "─"
 THEMES = {   # web palette: bg, fg (normal), bright, dim, accent; curses: (fg, bg, accent) color numbers
+    "hacker": dict(bg="#040806", fg="#33f07a", b="#d6ffe6", d="#328758", a="#00f0ff", curses=(2, 0, 6)),
+    "cyber": dict(bg="#05060f", fg="#4ef2ff", b="#eefbff", d="#376591", a="#ffb703", curses=(6, 0, 3)),
     "mono": dict(bg="#0b0c0c", fg="#a9adaa", b="#e4e6e4", d="#4b4f4d", a="#86b38a", curses=(7, 0, 2)),
     "unix": dict(bg="#000000", fg="#b8b8b8", b="#ffffff", d="#5c5c5c", a="#ffffff", curses=(7, 0, 7)),
     "amber": dict(bg="#0b0800", fg="#ffb000", b="#ffd36b", d="#7a5400", a="#fff0c0", curses=(3, 0, 3)),
@@ -119,11 +121,12 @@ def _kv(g, x, y, items, w=None):
 
 
 def _section(g, x, y, w, name, right=""):
-    g.put(x, y, name, "b")
-    n = w - len(name) - 1 - (len(right) + 2 if right else 0)
-    g.put(x + len(name) + 1, y, "─" * max(0, n), "d")
+    tag = "[ %s ]" % name.upper()
+    g.put(x, y, tag, "b")
+    n = w - len(tag) - 1 - (len(right) + 2 if right else 0)
+    g.put(x + len(tag) + 1, y, "─" * max(0, n), "d")
     if right:
-        g.put(x + w - len(right), y, right, "d")
+        g.put(x + w - len(right), y, right, "a" if "resident" in right or "run" in right else "d")
 
 
 _PLACE = re.compile(r" (JAIL|NET|DENY|DEVICE|HOSTFS|INVALID|ASK) ")
@@ -141,29 +144,32 @@ def render(obs, ui, w=160, h=50):
     SX = LX + LW + 2
     RX = w - M - RW
     # ---- top line
-    g.put(M, 0, "gcpu", "b")
-    spec = "%s  ·  %s  ·  mtp %s" % (model_name(info).lower(), "40L 256-moe gdn+qsa" if "qwen4" in str(info.get("model", "")).lower()
-                                      else info.get("adapter", ""), info.get("spec_k") or "off")
-    g.put(M + 6, 0, spec[:w - 60], " ")
-    run = {1: "running", 2: "stopped"}.get(e["state"], "booting")
+    g.put(M, 0, "[GCPU://OS]", "a")
+    spec = "%s  ::  %s  ::  mtp %s" % (model_name(info).lower(), "40L 256-moe gdn+qsa" if "qwen4" in str(info.get("model", "")).lower()
+                                       else info.get("adapter", ""), info.get("spec_k") or "off")
+    if a and a.get("gpu_only"):
+        spec += "  ::  GPU-ONLY"
+    g.put(M + 13, 0, spec[:w - 68], " ")
+    run = {1: "ONLINE", 2: "HALTED"}.get(e["state"], "BOOTING")
     up = _dur(boot["age_s"]) if boot else "--:--:--"
-    right = "gpu %s  %s   %s  up %s" % (obs.gpu.index, gs["name"].replace("NVIDIA ", "").lower(), "  " + run, up)
+    right = "gpu%s %s   %s  up %s" % (obs.gpu.index, gs["name"].replace("NVIDIA ", "").lower(), "  " + run, up)
     rx = w - M - len(right)
     g.put(rx, 0, right, "d")
     dot = rx + right.index(run) - 2
-    g.put(dot, 0, "●" if run == "running" else "○", "a" if run == "running" else "d")
-    g.put(dot + 2, 0, run, "b" if run == "running" else "d")
+    g.put(dot, 0, "●" if run == "ONLINE" else "○", "a" if run == "ONLINE" else "d")
+    g.put(dot + 2, 0, run, "b" if run == "ONLINE" else "d")
     g.put(M, 1, "─" * (w - 2 * M), "d")
     # ---- left pane: tabs, body, prompt
     view = ui.get("view", "log")
     x = LX
     for key, name in (("F1", "log"), ("F2", "chat"), ("F3", "tasks")):
         on = view == name
-        g.put(x, 2, key.lower(), "d")
-        g.put(x + 3, 2, name, "b" if on else "d")
+        lbl = "[%s] %s" % (key, name.upper())
+        g.put(x, 2, "[%s]" % key, "a" if on else "d")
+        g.put(x + len(key) + 3, 2, name.upper(), "b" if on else "d")
         if on:
-            g.put(x + 3, 3, "━" * len(name), "a")
-        x += len(name) + 7
+            g.put(x, 3, "━" * len(lbl), "a")
+        x += len(lbl) + 4
     filt = []
     if view == "log" and ui.get("task_filter"):
         filt.append("task %s" % short(ui["task_filter"]))
@@ -255,9 +261,11 @@ def render(obs, ui, w=160, h=50):
                 g.put(LX + m.start(1), yy, m.group(1), "a")
     g.put(LX, h - 4, "─" * LW, "d")
     if ui.get("msg"):
-        g.put(LX, h - 4, " %s " % ui["msg"][:inner_w - 2], " ")
-    g.put(LX, h - 3, "gcpu>", "a")
-    g.put(LX + 6, h - 3, (ui.get("input", "") + "█")[-(inner_w - 6):], "b", inner_w - 6)
+        g.put(LX, h - 4, " %s " % ui["msg"][:inner_w - 2], "a")
+    prompt = "gcpu@gpu%s:/#" % obs.gpu.index
+    g.put(LX, h - 3, prompt, "a")
+    px = len(prompt) + 1
+    g.put(LX + px, h - 3, (ui.get("input", "") + "█")[-(inner_w - px):], "b", inner_w - px)
     for yy in range(2, h - 2):
         g.put(SX, yy, "│", "d")
     # ---- right column
@@ -277,7 +285,7 @@ def render(obs, ui, w=160, h=50):
     g.put(RX + 12, y + 1, "%3.0f%%" % r.get("busy", 0.0), "b")
     g.put(RX + 20, y + 1, "mem bw", "d")
     g.put(RX + 27, y + 1, "%3d%%" % gpu["mem_util"], " ")
-    g.chart(RX, y + 2, RW, 3, obs.hist["busy"], 100, "d")
+    g.chart(RX, y + 2, RW, 3, obs.hist["busy"], 100, " ")
     y += 6
     _section(g, RX, y, RW, "memory", "%s / %s" % (_fmt_bytes(gpu["mem_used"]), _fmt_bytes(gpu["mem_total"])))
     g.bar(RX, y + 1, RW, gpu["mem_used"] / max(1, gpu["mem_total"]))
@@ -296,7 +304,7 @@ def render(obs, ui, w=160, h=50):
     _section(g, RX, y, RW, "inference", "peak %.0f tok/s" % obs.peak_tps)
     g.put(RX, y + 1, "%.1f" % tps, "b")
     g.put(RX + len("%.1f" % tps) + 1, y + 1, "tok/s", "d")
-    g.chart(RX + 16, y + 1, RW - 16, 2, obs.hist["tok_s"], max(1.0, obs.peak_tps), "d")
+    g.chart(RX + 16, y + 1, RW - 16, 2, obs.hist["tok_s"], max(1.0, obs.peak_tps), " ")
     acc = r.get("accept")
     _kv(g, RX, y + 3, (("steps/s", "%.0f" % r.get("steps_s", 0)), ("rows/step", "%.1f" % r.get("rows_step", 0)),
                        ("mtp accept", "--" if acc is None else "%.0f%%" % (100 * acc))))
@@ -318,7 +326,7 @@ def render(obs, ui, w=160, h=50):
         tot = max(1, cg + cj + cn + cd)
         g.put(RX, y + 3, "on gpu", "d")
         g.put(RX + 7, y + 3, "%5.1f%%" % (100.0 * cg / tot), "b")
-        g.bar(RX + 16, y + 3, RW - 16, cg / tot)
+        g.bar(RX + 16, y + 3, RW - 16, cg / tot, "a")
         _kv(g, RX, y + 4, (("gpu", cg), ("jail", cj, "a" if cj else " "), ("net", cn, "a" if cn else " "),
                            ("denied", cd, "a" if cd else " ")))
         _kv(g, RX, y + 5, (("jail queue", a["jail_queue"]), ("asks", asks, "a" if asks else " ")) +
@@ -343,6 +351,6 @@ def render(obs, ui, w=160, h=50):
     g.put(M, h - 2, "─" * (w - 2 * M), "d")
     cmds = "help  status  submit  chat  tasks  task N  grep  approve  deny  cancel  json  theme"
     g.put(M, h - 1, cmds, "d")
-    tag = "generated computers · gcpu"
+    tag = "GENERATED COMPUTERS :: GCPU"
     g.put(w - M - len(tag), h - 1, tag, "d")
     return g

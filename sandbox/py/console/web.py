@@ -8,29 +8,78 @@ import time
 from .screen import THEMES, render
 
 PAGE = r"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>GCPU console</title>
+<html><head><meta charset="utf-8"><title>GCPU://CONSOLE</title>
 <style>
- html,body{margin:0;background:#000;height:100%}
- #wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100%}
+ *{box-sizing:border-box}
+ html,body{margin:0;background:#020504;color:#33f07a;height:100%;font-family:"DejaVu Sans Mono","Liberation Mono","Courier New",monospace}
+ #wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100%;padding:14px}
+ #hud{width:1284px;display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;font-size:12px;letter-spacing:0.6px}
+ .hud-l,.hud-r{display:flex;align-items:center;gap:8px}
+ .badge{padding:3px 8px;border:1px solid #2c754d;background:#040a07;color:#33f07a;cursor:pointer;user-select:none;transition:all .12s}
+ .badge:hover{border-color:#33f07a;color:#d6ffe6;box-shadow:0 0 10px rgba(51,240,122,0.22)}
+ .badge.on{border-color:#00f0ff;color:#00f0ff}
+ .pulse{display:inline-block;width:7px;height:7px;border-radius:50%;background:#00f0ff;box-shadow:0 0 8px #00f0ff;margin-right:4px;animation:p 1.8s infinite}
+ @keyframes p{0%,100%{opacity:1}50%{opacity:.25}}
+ #frame{position:relative;border:1px solid #2c754d;box-shadow:0 0 42px rgba(51,240,122,0.14),inset 0 0 24px rgba(0,0,0,0.65);background:#040806;padding:2px}
  #scr{margin:0;padding:0;font:13.34px/16px "DejaVu Sans Mono","Liberation Mono","Courier New",monospace;
-      white-space:pre;width:1280px;height:800px;overflow:hidden;font-variant-ligatures:none}
+      white-space:pre;width:1280px;height:800px;overflow:hidden;font-variant-ligatures:none;position:relative;z-index:1}
  #scr span{display:inline}
+ #frame.crt::after{content:"";position:absolute;inset:0;pointer-events:none;z-index:2;
+   background:repeating-linear-gradient(0deg,rgba(0,0,0,0.18) 0px,rgba(0,0,0,0.18) 1px,transparent 1px,transparent 3px)}
+ #drawer{display:none;position:absolute;left:24px;right:24px;bottom:48px;max-height:360px;overflow:auto;z-index:5;
+   background:rgba(4,10,7,0.96);border:1px solid #00f0ff;box-shadow:0 0 24px rgba(0,240,255,0.2);padding:12px 14px;color:#d6ffe6;font-size:12.5px;white-space:pre-wrap}
+ #drawer-hdr{display:flex;justify-content:space-between;color:#00f0ff;border-bottom:1px solid #185435;padding-bottom:6px;margin-bottom:8px;font-weight:bold}
+ #drawer-close{cursor:pointer;padding:0 6px;border:1px solid #185435}
+ #drawer-close:hover{border-color:#00f0ff}
  #cmd{position:absolute;left:-9999px}
- .hint{font:12px monospace;color:#3c3f3d;margin-top:8px}
-</style></head><body><div id="wrap"><pre id="scr">booting console...</pre>
-<input id="cmd" autocomplete="off"><div class="hint">type to command &middot; enter runs &middot; f1 log &middot; f2 chat &middot; f3 tasks &middot; pgup/pgdn scroll &middot; esc clears &middot; agents: GET /console/screen.txt, POST /console/cmd</div></div>
+ .hint{width:1284px;display:flex;justify-content:space-between;font:11.5px monospace;color:#459668;margin-top:8px}
+</style></head><body><div id="wrap">
+<div id="hud">
+  <div class="hud-l">
+    <span class="badge on" id="b-link"><span class="pulse"></span>LINK:LIVE</span>
+    <span class="badge" id="v-log" onclick="run('log')">[F1] LOG</span>
+    <span class="badge" id="v-chat" onclick="run('chat')">[F2] CHAT</span>
+    <span class="badge" id="v-tasks" onclick="run('tasks')">[F3] TASKS</span>
+    <span class="badge" onclick="run('status')">STATUS</span>
+  </div>
+  <div class="hud-r">
+    <span class="badge on" id="b-crt" onclick="toggleCrt()">[F4] CRT:ON</span>
+    <span class="badge" id="b-theme" onclick="cycleTheme()">THEME:HACKER</span>
+    <span class="badge" onclick="run('help')">HELP</span>
+  </div>
+</div>
+<div id="frame" class="crt">
+  <pre id="scr">booting gcpu console...</pre>
+  <div id="drawer"><div id="drawer-hdr"><span>// COMMAND OUTPUT</span><span id="drawer-close" onclick="closeDrawer()">[ESC] CLOSE</span></div><div id="drawer-body"></div></div>
+</div>
+<input id="cmd" autocomplete="off">
+<div class="hint"><span>TYPE COMMAND + ENTER &middot; PGUP/PGDN SCROLL &middot; ESC CLEAR &middot; F4 CRT</span><span>AGENTS: GET /console/screen.txt &middot; POST /console/cmd</span></div>
+</div>
 <script>
-let buf = "", busy = false, pal = null;
+let buf = "", busy = false, pal = null, curTheme = "hacker";
+const ORDER = ["hacker","cyber","green","amber","mono","unix","bios"];
 const B = location.pathname.endsWith("/console") ? location.pathname + "/" : location.pathname.replace(/[^/]*$/, "");
 const scr = document.getElementById("scr");
+const frame = document.getElementById("frame");
+const drawer = document.getElementById("drawer");
+const drawerBody = document.getElementById("drawer-body");
 function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function toggleCrt(){const on=frame.classList.toggle("crt");const b=document.getElementById("b-crt");b.textContent="[F4] CRT:"+(on?"ON":"OFF");b.classList.toggle("on",on);}
+function showDrawer(t){drawerBody.textContent=t;drawer.style.display="block";}
+function closeDrawer(){drawer.style.display="none";}
+function cycleTheme(){const nxt=ORDER[(ORDER.indexOf(curTheme)+1)%ORDER.length];run("theme "+nxt);}
 async function tick(){
   if (busy) return; busy = true;
   try {
     const r = await fetch(B + "screen?input=" + encodeURIComponent(buf)); const d = await r.json();
-    pal = d.palette; document.body.style.background = pal.bg;
-    const css = {" ": `color:${pal.fg}`, "b": `color:${pal.b};font-weight:bold`, "d": `color:${pal.d}`,
-                 "a": `color:${pal.a};font-weight:bold`, "i": `color:${pal.bg};background:${pal.fg}`};
+    pal = d.palette; curTheme = d.theme || "hacker";
+    document.getElementById("b-theme").textContent = "THEME:" + curTheme.toUpperCase();
+    for (const v of ["log","chat","tasks"]) document.getElementById("v-"+v).classList.toggle("on", (d.view||"log") === v);
+    document.body.style.background = pal.bg;
+    frame.style.borderColor = pal.d;
+    const glow = (curTheme === "hacker" || curTheme === "green" || curTheme === "cyber") ? `text-shadow:0 0 6px ${pal.a}55;` : "";
+    const css = {" ": `color:${pal.fg}`, "b": `color:${pal.b};font-weight:bold;${glow}`, "d": `color:${pal.d}`,
+                 "a": `color:${pal.a};font-weight:bold;${glow}`, "i": `color:${pal.bg};background:${pal.fg}`};
     let html = "";
     for (let y = 0; y < d.rows.length; y++) {
       const row = d.rows[y], st = d.styles[y];
@@ -44,17 +93,18 @@ async function tick(){
 }
 async function run(c){
   const r = await fetch(B + "cmd", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({cmd:c})});
-  const d = await r.json(); if (d.out && d.out.split("\n").length > 1) alert(d.out); tick();
+  const d = await r.json(); if (d.out && d.out.split("\n").length > 1) showDrawer(d.out); tick();
 }
 document.addEventListener("keydown", e => {
   if (e.key === "F1") { e.preventDefault(); run("log"); return; }
   if (e.key === "F2") { e.preventDefault(); run("chat"); return; }
   if (e.key === "F3") { e.preventDefault(); run("tasks"); return; }
+  if (e.key === "F4") { e.preventDefault(); toggleCrt(); return; }
   const nav = {PageUp: "up", PageDown: "down", Home: "top", End: "end"}[e.key];
   if (nav) { e.preventDefault(); run(nav); return; }
   if (e.key === "Enter") { const c = buf; buf = ""; run(c); return; }
   if (e.key === "Backspace") { buf = buf.slice(0, -1); e.preventDefault(); tick(); return; }
-  if (e.key === "Escape") { buf = ""; tick(); return; }
+  if (e.key === "Escape") { if (drawer.style.display === "block") closeDrawer(); else { buf = ""; tick(); } return; }
   if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) { buf += e.key; e.preventDefault(); tick(); }
 });
 setInterval(tick, 250); tick();
@@ -83,7 +133,8 @@ def screen_json(console, input_=""):
         ui = dict(console.ui, input=input_ if input_ is not None else console.ui.get("input", ""))
         g = render(console.obs, ui)
     rows, styles = g.rows()
-    return dict(w=g.w, h=g.h, rows=rows, styles=styles, theme=ui["theme"], palette=THEMES[ui["theme"]])
+    return dict(w=g.w, h=g.h, rows=rows, styles=styles, theme=ui["theme"], view=ui.get("view", "log"),
+                palette=THEMES[ui["theme"]])
 
 
 def screen_text(console):

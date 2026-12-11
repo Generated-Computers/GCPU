@@ -5,7 +5,7 @@ cells, 1280 x 800 with an 8 x 16 font) drives every front end:
 
 - **Terminal:** `python sandbox/py/gcpu_console.py` (curses; F1 log, F2 chat, F3 tasks, PgUp / PgDn / Home / End
   scroll).
-- **Browser:** `gcpu_serve.py` mounts it at `http://127.0.0.1:<port>/console`. Standalone: `gcpu_console.py --web`.
+- **Browser:** `gcpu_serve.py` mounts it at `http://127.0.0.1:<port>/console` (hacker-mode HUD, `F1`–`F3` panes, `F4` CRT scanlines, theme cycler, inline command drawer). Standalone: `gcpu_console.py --web`.
 - **Agents:** text and commands, with no screen scraping needed:
   - `gcpu_console.py --snapshot` prints the screen;
   - `gcpu_console.py --cmd status --cmd "submit ..."` runs commands;
@@ -40,7 +40,7 @@ up [n] | down [n] | top | end                   scroll ('end' = back to the live
 submit [--repo PATH|URL] [--profile P] <prompt>
 chat <message>                                  (in the chat pane, plain text is a message)
 approve <id> <call> | deny <id> <call>
-cancel <task> | theme mono|unix|amber|green|bios | clear | quit
+cancel <task> | theme hacker|cyber|mono|unix|amber|green|bios | clear | quit
 json status | json tasks | json log [n]         machine-readable state for agents
 ```
 

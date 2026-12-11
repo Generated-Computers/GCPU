@@ -27,7 +27,7 @@ HELP = """commands (also usable by agents: --cmd "..." or POST /console/cmd):
   approve <id> <call> | deny <id> <call>
                                 answer an ASK of an attended task (ids as shown in the log)
   cancel <task>                 end a task (its workspace is still exported)
-  theme mono|unix|amber|green|bios   screen colors
+  theme hacker|cyber|mono|unix|amber|green|bios   screen colors
   clear                         clear the log or the chat
   quit                          leave the console (the system keeps running)"""
 
@@ -38,10 +38,10 @@ TASK_STATES = ("all", "run", "gen", "host", "sub", "ask", "done", "error")
 
 
 class Console:
-    def __init__(self, obs, api=None, theme="mono"):
+    def __init__(self, obs, api=None, theme="hacker"):
         self.obs = obs
         self.api = (api or obs.front.get("url") or "").rstrip("/")
-        self.ui = dict(view="log", theme=theme if theme in THEMES else "mono", input="", msg="", task_filter=None, grep=None,
+        self.ui = dict(view="log", theme=theme if theme in THEMES else "hacker", input="", msg="", task_filter=None, grep=None,
                        tfilter="all", scroll=0, page=40, api=self.api)
         self.lock = threading.Lock()
         self.history = []                 # chat messages for the model

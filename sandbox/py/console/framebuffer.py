@@ -22,7 +22,7 @@ def _load(size, bold=False):
     return _font[key]
 
 
-def png(grid, theme="mono", cw=8, ch=16):
+def png(grid, theme="hacker", cw=8, ch=16):
     from PIL import Image, ImageDraw
     pal = THEMES[theme]
     img = Image.new("RGB", (grid.w * cw, grid.h * ch), pal["bg"])
