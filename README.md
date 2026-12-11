@@ -1,9 +1,34 @@
 <p align="center">
-  <img src="docs/assets/logo.png#gh-light-mode-only" alt="Generated Computers" width="80%">
-  <img src="docs/assets/logo-dark.png#gh-dark-mode-only" alt="Generated Computers" width="80%">
+  <img src="docs/assets/logo.png#gh-light-mode-only" alt="Generated Computers" width="34%">
+  <img src="docs/assets/logo-dark.png#gh-dark-mode-only" alt="Generated Computers" width="34%">
 </p>
 
-<h3 align="center">GCPU: the computer for AI agents lives on the GPU.<br>After boot, the CPU goes to sleep.</h3>
+<h1 align="center">GCPU</h1>
+
+<p align="center">
+  <b>The operating system for AI agents, running entirely on the GPU.</b><br>
+  The model, the sandbox and the encryption run in one CUDA graph, so an agent never leaves the GPU.<br>
+  As a result, agents get their first token sooner, run tools in instant sandboxes and keep their data on the chip.
+</p>
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="25%"><h3>2.4×</h3>faster first token<br><sub>80 ms vs. 193 ms for vLLM,<br>16 users on one A100</sub></td>
+    <td align="center" width="25%"><h3>130×</h3>faster sandboxed tool calls<br><sub>1,000 isolated turns: 0.72 s<br>vs. 94 s with <code>bwrap</code></sub></td>
+    <td align="center" width="25%"><h3>0 bytes</h3>of plaintext in host RAM<br><sub>prompts, files and code are<br>decrypted only on the GPU</sub></td>
+    <td align="center" width="25%"><h3>0.00</h3>CPU cores after boot<br><sub>at 2,471 tok/s;<br>vLLM needs 1.49</sub></td>
+  </tr>
+</table>
+</div>
+
+<p align="center">
+  <a href="#try-it-in-30-seconds"><b>Quick start</b></a> ·
+  <a href="#plug-it-into-your-agent"><b>Use with Claude Code or Cursor</b></a> ·
+  <a href="#what-you-can-build"><b>What you can build</b></a> ·
+  <a href="#proof"><b>Benchmarks</b></a> ·
+  <a href="docs/CONFIDENTIAL_AGENTS.md"><b>Security</b></a>
+</p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
@@ -11,115 +36,112 @@
   <a href="#proof"><img src="https://img.shields.io/badge/tested%20on-NVIDIA%20A100-lightgrey.svg" alt="Tested on NVIDIA A100"></a>
 </p>
 
-<p align="center">
-  <a href="#three-ideas"><b>Three ideas</b></a> ·
-  <a href="#try-it-in-30-seconds"><b>Try it</b></a> ·
-  <a href="#plug-it-into-your-agent"><b>Plug it into your agent</b></a> ·
-  <a href="#proof"><b>Proof</b></a> ·
-  <a href="#how-it-works"><b>How it works</b></a> ·
-  <a href="#where-its-going"><b>Roadmap</b></a>
-</p>
-
-<!-- TODO: replace this screenshot with a real 20-second recording (no sample data):
-     left, the agent log fixing a bug; right, `htop` showing the boot process in state T at 0.0% CPU. -->
-![The GCPU console](docs/img/console_live_log.png)
-<sub>The GCPU console. Bottom right, the host process: <code>state T frozen</code>, <code>cpu since ready 0.00 s</code>.
-On the left, agents are still reading files, running tests and forking branches, all on the GPU. (This screenshot uses sample data.)</sub>
-
 ---
 
-## The CPU has run every computer you've used
+## Three things change when an agent stays on the GPU
 
-The GPU was the coprocessor. The CPU told it what to do, waited, copied the results back and decided what came next.
+### 1. It gets its first token sooner, even under load
 
-AI agents turned this around. An agent thinks on the GPU, but each time it acts (runs a test, edits a file, calls
-`git`), the work goes back to the host:
+An agent waits for a first token on every turn, hundreds of times in a single task. That makes time to first token the speed an agent
+feels most. With GCPU, that wait stays short as more users arrive:
 
 ```text
-HTTP → Python serving loop → CUDA launch → orchestrator → container fleet → disk → HTTP
+Time to first token, p50 · Llama-3.1-8B · one A100 · lower is better
+
+ 4 users  GCPU  ███▊                        74 ms
+          vLLM  ████▋                       92 ms
+
+16 users  GCPU  ████                        80 ms
+          vLLM  █████████▋                 193 ms
+
+64 users  GCPU  ████████████▉              257 ms
+          vLLM  ████████████████████████▌  491 ms
 ```
 
-That happens on every turn, for every agent, thousands of times per task. Each GPU burns 1–2 CPU cores on the round trip, each
-sandbox fork costs 10–200 ms, and your customers' data sits in plaintext in host RAM and third-party sandboxes.
+There are three reasons:
 
-**GCPU asks what happens if the agent never leaves the GPU.**
+- **The agent's memory stays on the GPU.** Between turns, the agent's KV cache stays parked in VRAM. To resume, GCPU sends only the
+  new tool result, not the whole history over HTTP. A turn resumes in **37.5 ms**; vLLM takes 58.0 ms (**−35%**).
+- **The scheduler is a GPU kernel, not a Python loop.** It runs in 56 µs and starts new prompts as soon as the GPU has room.
+- **Shared prompts are cached on the GPU.** A warm 1.3k-token system and tools prompt starts in **54–58 ms**, compared with
+  186–214 ms from a cold start (**−71%**).
+
+Generating tokens is faster too: **+34.8%** tok/s for a single stream (Qwen4-35B-A3B with MTP), and **+50.2%** on copy-and-edit
+work with n-gram drafting.
+
+*The cost:* under heavy load, the gaps between later tokens vary more (p95 38 ms vs. 13 ms at 16 users). The median gap is the same.
+
+### 2. Every agent gets its own computer, and copying it is free
+
+Each agent gets a full workspace on the GPU: `bash` with about 50 coreutils, `git`, `make`, `cc`, `sqlite3` and `python3`.
+You don't need containers or a fleet of CPU machines. Workspaces are copy-on-write in VRAM, so a fork takes **~15 µs** and
+copies nothing.
+
+- **1,000 isolated tool turns:** **0.72 s**, compared with 94.0 s with `bwrap` (**130×**)
+- **128 branches, each forked, patched, tested and diffed:** **0.33 s**, compared with 24.4 s with `bwrap` (**73.5×**)
+- **256 forks of a 128 MiB repo:** **0.008 ms**
+- **100-task coding benchmark, same model:** **72/100**, compared with 66.3 for vLLM with a host agent loop
+
+Try it without model weights: `python3 examples/01_backtracking_coding_agent.py --gpu 0`
+
+### 3. Its data never leaves the chip
+
+- **Sealed inside GPU memory:** in encrypted mode, prompts, files, SQL and Python are decrypted only inside GPU
+  memory (X25519 + ChaCha20-Poly1305 over explicit DMA). Host RAM only holds ciphertext. Tampered or replayed messages are
+  rejected inside GPU kernels. This costs **58 µs** per turn.
+- **Text can't fake a tool call:** tool calls are recognised from the model's token IDs, not by matching text, so a
+  file or web page can't produce one. A capability policy also limits what each tool call can do. **72/72** red-team attacks were blocked
+  with **0** escapes, and **36.6 M** fuzz runs found 36 bugs, all fixed.
+- **Tenants are kept apart:** each tenant gets its own prefix cache, and Python runs with hardware memory separation (CUDA MPS). Tenants
+  also get their own API keys and quotas, and usage is exported as Prometheus metrics for billing.
+
+Try it: `python3 examples/03_confidential_enclave_agent.py --gpu 0`
 
 ---
 
-## Three ideas
+## What you can build
 
-### 1. The CPU sleeps
+| Build this | Uses | Start from |
+|---|---|---|
+| **A coding agent that can't wreck your repo.** It saves a checkpoint before every command, rolls back in microseconds and returns only a tested diff. | Sandbox | [example 01](examples/01_backtracking_coding_agent.py) |
+| **Best-of-N bug fixing.** It tests 32 or 128 candidate patches at once on one GPU and keeps the one that passes. | Sandbox + speed | [example 02](examples/02_parallel_patch_search.py) |
+| **Agents that stay responsive with many users.** Their memory is parked on the GPU, so each turn resumes in 37 ms, and at 16 users the first token arrives in 80 ms. | Speed | [docs/RUNNING.md](docs/RUNNING.md) |
+| **A private agent for regulated data.** It works on bank or patient records in a sealed enclave, and the server operator only ever sees ciphertext. | Security + sandbox | [example 03](examples/03_confidential_enclave_agent.py) |
+| **An agent cloud in one box.** Many tenants share one GPU, with keys, quotas and billing, and there is no fleet of CPU sandbox machines to run. | All three | [example 04](examples/04_multitenant_cloud_node.py) |
+| **A GPU sandbox for the agent you already use.** It plugs into Claude Code, Cursor or Antigravity in 60 seconds. | Sandbox + security | [MCP setup](examples/06_mcp_configs/README.md) |
 
-The whole agent computer runs as **one CUDA graph that never exits**: the model, the scheduler, the KV cache, the
-shell, `git`, `sqlite3` and `python3`. The CPU loads the weights, launches the graph, and is then put to sleep with
-`SIGSTOP`.
+---
 
-> **0.00 CPU cores** while streaming **2,471 tok/s** to 64 clients. vLLM uses 1.49 cores at the same load.
+## Why it works: one decision
 
-**See it:** start `gcpu_serve.py` ([below](#run-the-whole-computer)) and watch the console's HOST panel. Start it again with
-`--no-freeze` to compare.
+In a normal agent stack, every turn makes a round trip through the host:
 
-### 2. Time is free
-
-A workspace forks in **~15 µs** because nothing is copied: forks are copy-on-write in VRAM. An agent can save a
-checkpoint before every risky edit, try 128 patches at once, keep the one that passes and drop the rest.
-
-> **256 forks** of a 128 MiB repo in **0.008 ms**. Forking, patching, testing and diffing 128 branches takes **0.33 s**;
-> with `bwrap` it takes **24.4 s** (**73.5×**).
-
-**See it** (no model weights needed):
-
-```bash
-python3 examples/01_backtracking_coding_agent.py --gpu 0
+```text
+GPU → HTTP → Python serving loop → orchestrator → container fleet → disk → HTTP → GPU
 ```
 
-The agent breaks the repo, then runs `rm -rf src`. It rolls back in 0.0 ms and delivers a verified diff in 34 ms.
+Each GPU costs 1–2 CPU cores, each sandbox fork takes 10–200 ms, and your data sits in plaintext in host RAM.
 
-### 3. Nothing leaves the chip
+GCPU puts the whole loop inside **one CUDA graph that never exits**. The CPU loads the weights, launches the graph and is then
+put to sleep with `SIGSTOP`. Speed, sandboxing and security all follow from that one decision.
 
-Prompts, files, SQL and Python are decrypted **only inside GPU memory** (X25519 + ChaCha20-Poly1305 over explicit
-DMA), so host RAM only ever holds ciphertext. Tool calls are recognised from the model's token IDs, not by matching text, so text in a
-file or web page can't pose as a tool call.
-
-> **0** plaintext buffers mapped to the host, **58 µs** overhead per turn, **72/72** red-team attacks blocked, **0** escapes.
-
-**See it:**
-
-```bash
-python3 examples/03_confidential_enclave_agent.py --gpu 0
-```
-
-The example runs a financial-audit agent in a sealed enclave. If you tamper with a message, the GPU rejects it (`403`).
-If you replay a message, it is rejected again (`400`).
-
-### All three at once
-
-> Your agent tries 128 futures at once, keeps the one that passes, and none of it touches the CPU or leaves the chip.
+![The GCPU console](docs/img/console_live_log.png)
+<sub>The GCPU console. Bottom right, the host process: <code>state T frozen</code>, <code>cpu since ready 0.00 s</code>.
+On the left, the agents are still running tests and forking branches on the GPU. (This screenshot uses sample data.)</sub>
+<!-- TODO: replace with a real 20-second recording: the agent log next to `htop` showing the boot process in state T at 0.0% CPU. -->
 
 ---
 
 ## Try it in 30 seconds
 
-**Needs:** Linux x86-64, an NVIDIA GPU, CUDA toolkit 12.8 (`nvcc`) and `g++`. Tested on A100 with driver 570. The
-build targets `sm_80` by default, so set `ARCH=` for other GPUs. You don't need model weights for this step.
+**Needs:** Linux x86-64, an NVIDIA GPU, CUDA toolkit 12.8 (`nvcc`) and `g++`. Tested on A100 with driver 570. The build
+targets `sm_80` by default, so set `ARCH=` for other GPUs. You don't need model weights for this step.
 
 ```bash
 git clone https://github.com/Generated-Computers/GCPU && cd GCPU
-make demo GPU=0          # CoW forks, GPU sandbox and encrypted enclave
+make demo GPU=0          # copy-on-write forks, GPU sandbox and encrypted enclave
 make bench-scale GPU=0   # 128 branches × 500 files and 1,000 isolated turns, vs. bwrap and git worktree
 ```
-
-More runnable examples, none of which need model weights:
-
-| Example | What you'll see |
-|---|---|
-| [01 Backtracking agent](examples/01_backtracking_coding_agent.py) | A checkpoint before every edit; rollback from `rm -rf src` in 0.0 ms |
-| [02 Parallel patch search](examples/02_parallel_patch_search.py) | Best-of-32 patches across 32 isolated VRAM branches (8.9 ms to fork) |
-| [03 Confidential enclave](examples/03_confidential_enclave_agent.py) | A sealed Python 3.12 + SQLite audit, with live tamper and replay rejection |
-| [04 Multi-tenant node](examples/04_multitenant_cloud_node.py) | 8 tenants on 1 GPU: auth, isolation, quotas, Prometheus billing |
-| [05 Tool-calling agent](examples/05_openai_tool_agent.py) | A drop-in coding agent for any OpenAI-compatible LLM (`--mock`, `--encrypted`) |
-
----
 
 ## Plug it into your agent
 
@@ -132,23 +154,21 @@ make -j4 sandbox-gpu
 python3 sandbox/py/gcpu_mcp_server.py --local-gpu 0 --encrypted
 ```
 
-**Python SDK:**
+**Python SDK** (start the server first: `python3 sandbox/py/frontend/gcpu_sandbox_serve.py --gpu 0 --port 8820 --api-keys "acme:sk-acme"`):
 
 ```python
 from sandbox.py.gcpu_sdk import GcpuSandbox
 with GcpuSandbox("http://127.0.0.1:8820", api_key="sk-acme", encrypted=True) as sbx:
     sbx.put_file("calc.py", "print(sum(range(100)))\n")
-    print(sbx.run_python("import calc").output)   # decrypted and run inside GPU HBM
+    print(sbx.run_python("import calc").output)   # decrypted and run inside GPU memory
     with sbx.fork() as branch:                    # ~15 µs copy-on-write fork
         branch.exec("sed -i 's/100/200/' calc.py")
         print(branch.diff())                      # diff without host git
 ```
 
-The SDK needs the sandbox server (`python3 sandbox/py/frontend/gcpu_sandbox_serve.py --gpu 0 --port 8820 --api-keys "acme:sk-acme"`).
-
 ## Run the whole computer
 
-The full setup runs the model and the agent OS together on the GPU. See [docs/QWEN4_SETUP.md](docs/QWEN4_SETUP.md) and
+To run the model and the agent OS together on the GPU, see [docs/QWEN4_SETUP.md](docs/QWEN4_SETUP.md) and
 [docs/RUNNING.md](docs/RUNNING.md). Standard Hugging Face models (`Qwen/Qwen3-8B`, `meta-llama/Llama-3.1-8B-Instruct`, …)
 work with `--adapter auto`, which is the default.
 
@@ -165,20 +185,39 @@ python3 sandbox/py/gcpu_console.py      # or open http://127.0.0.1:8811/console
 
 All numbers were measured on an NVIDIA A100-SXM4-80GB with the GCPU boot process stopped. Each row names the script or report it comes from.
 
-| Claim | Number | vs. | Source |
+| Claim | GCPU | Baseline | Source |
 |---|---|---|---|
+| Time to first token, 16 users | **80 ms** | vLLM: 193 ms | `core/tests/cpu_flat.py` |
+| Resuming a multi-turn agent | **37.5 ms** | vLLM: 58.0 ms | `core/tests/agents.py` |
+| First token with a warm prompt cache | **54–58 ms** | GCPU cold: 186–214 ms | `core/tests/prompt_cache.py` |
 | CPU used while serving | **0.00 cores** at 2,471 tok/s | vLLM: 1.49 cores | `core/tests/cpu_flat.py` |
-| Time to first token, 16 concurrent chats | **80 ms** | vLLM: 193 ms (−58%) | `core/tests/cpu_flat.py` |
-| Resuming a multi-turn agent | **37.5 ms** | vLLM: 58.0 ms (−35%) | `core/tests/agents.py` |
-| 128-branch patch-and-verify | **0.33 s** | `bwrap`: 24.4 s (73.5×) | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
-| 1,000 isolated tool turns | **0.72 s** | `bwrap`: 94.0 s (130.5×) | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
-| 100-task coding benchmark, same model | **72 / 100** | vLLM + host agent loop: 66.3 | [bench/agentic/REPORT.md](bench/agentic/REPORT.md) |
-| Same answers as vLLM | **64/64** token-identical | across 4 models | `core/tests/acceptance.py` |
+| 1,000 isolated tool turns | **0.72 s** | `bwrap`: 94.0 s | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
+| 128-branch patch and verify | **0.33 s** | `bwrap`: 24.4 s | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
+| 100-task coding benchmark | **72 / 100** | vLLM + host loop: 66.3 | [bench/agentic/REPORT.md](bench/agentic/REPORT.md) |
+| Output matches vLLM | **64/64** token-identical | 4 models | `core/tests/acceptance.py` |
 | Red-team attacks | **72/72** blocked, 0 escapes | | [security_report.md](sandbox/results/security_report.md) |
 
 <!-- TODO before publishing: reconcile these numbers with docs/STATUS.md (2026-12-10):
      README "566/566 bash cases" vs STATUS "553 of 573, 20 skipped";
      README "0/165 declines, 100% GPU placement" vs STATUS "96.5% / 97.8% on GPU, shell round 3 not merged". -->
+
+<details>
+<summary><b>Time to first token and server CPU under load (full table)</b></summary>
+
+| Workload (1× A100) | GCPU TTFT p50 | vLLM TTFT p50 | Change | TPS (GCPU / vLLM) | Server CPU (GCPU / vLLM) |
+|---|---:|---:|---:|---|---|
+| RDMA streaming chat, c=4 (Llama-3.1-8B) | **74 ms** | 92 ms | −20% | 342 / 340 | **0.00** / 1.26 cores |
+| RDMA streaming chat, c=16 (Llama-3.1-8B) | **80 ms** | 193 ms | −58% | 1,127 / 1,127 | **0.00** / 1.37 cores |
+| RDMA streaming chat, c=64 (Llama-3.1-8B) | **257 ms** | 491 ms | −48% | 2,471 / 2,417 | **0.00** / 1.49 cores |
+| Multi-turn agent resume (Llama-3.1-8B, RDMA) | **37.5 ms** | 58.0 ms | −35% | 295.2 / 294.4 | **0.0 s** / 93.8 s |
+| Multi-turn agent resume (Qwen3-8B, RDMA) | **37.4 ms** | 60.1 ms | −38% | 285.6 / 285.0 | **0.0 s** / 93.5 s |
+
+Hybrid prompt cache (Qwen4-35B-A3B, 1.3k-token prefix): **54–58 ms** warm vs. 186–214 ms cold, both on GCPU (−71%).
+
+**Trade-off:** GCPU starts prefills earlier to cut time to first token. Under heavy load, this raises the p95 gap between tokens (38 vs.
+13 ms at c=16; 76 vs. 49 ms at c=64). The p50 gap is the same, and the p99 gap is equal at c=64. With 64-token KV pages
+(`--kv-block 64`), the same VRAM holds 4× more context (187k → 747k tokens), and one A100 completes all 128 of 128 concurrent agents.
+</details>
 
 <details>
 <summary><b>Throughput (tok/s) vs. vLLM</b></summary>
@@ -194,22 +233,6 @@ All numbers were measured on an NVIDIA A100-SXM4-80GB with the GCPU boot process
 
 On plain decoding with Llama-3.1-8B, Qwen3-8B, OLMoE-1B-7B and Qwen3-32B, GCPU is within about 1% of vLLM while using 0.0 s
 of server CPU.
-</details>
-
-<details>
-<summary><b>Time to first token and server CPU under load</b></summary>
-
-| Workload (1× A100) | GCPU TTFT p50 | vLLM TTFT p50 | Change | TPS (GCPU / vLLM) | Server CPU (GCPU / vLLM) |
-|---|---:|---:|---:|---|---|
-| RDMA streaming chat, c=4 (Llama-3.1-8B) | **74 ms** | 92 ms | −20% | 342 / 340 | **0.00** / 1.26 cores |
-| RDMA streaming chat, c=16 (Llama-3.1-8B) | **80 ms** | 193 ms | −58% | 1,127 / 1,127 | **0.00** / 1.37 cores |
-| RDMA streaming chat, c=64 (Llama-3.1-8B) | **257 ms** | 491 ms | −48% | 2,471 / 2,417 | **0.00** / 1.49 cores |
-| Multi-turn agent resume (Llama-3.1-8B, RDMA) | **37.5 ms** | 58.0 ms | −35% | 295.2 / 294.4 | **0.0 s** / 93.8 s |
-| Multi-turn agent resume (Qwen3-8B, RDMA) | **37.4 ms** | 60.1 ms | −38% | 285.6 / 285.0 | **0.0 s** / 93.5 s |
-| Hybrid prompt cache (Qwen4-35B-A3B, 1.3k tokens) | **54–58 ms** | 186–214 ms (cold) | −71% | 124.7 | **0.0 s** |
-
-**Trade-off:** GCPU starts prefills earlier to cut time to first token. Under heavy load, this raises the p95 gap between tokens (38 vs. 13 ms at
-c=16; 76 vs. 49 ms at c=64). The p50 gap is the same, and the p99 gap is equal at c=64.
 </details>
 
 <details>
