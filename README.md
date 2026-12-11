@@ -3,10 +3,8 @@
   <img src="docs/assets/logo-dark.png#gh-dark-mode-only" alt="Generated Computers" width="80%">
 </p>
 
-<h1 align="center">GCPU</h1>
-
 <p align="center">
-  <b>The GPU-resident operating system and confidential sandbox for AI agents.</b><br>
+  <b>GCPU: An operating system for agents that lives on the GPU.</b><br>
   One persistent CUDA graph runs LLM inference, continuous-batching scheduling, paged KV / hybrid prefix caching,
   token-ID tool parsing, capability policy, Copy-on-Write VRAM workspaces, shell, <code>git</code>, <code>sqlite3</code>,
   and native <code>python3</code>—with <b>0.00 server CPU cores</b> after boot and an optional
