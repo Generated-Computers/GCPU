@@ -11,8 +11,7 @@
   GCPU moves the whole computer onto the GPU, so they never have to cross.
 </p>
 
-<div align="center">
-<table>
+<table width="100%">
   <tr>
     <td align="center" valign="top" width="25%"><h3>2.4×</h3>faster first token<br><sub>80 ms vs. 193 ms for vLLM,<br>16 users on one A100</sub></td>
     <td align="center" valign="top" width="25%"><h3>130×</h3>faster sandboxes<br><sub>1,000 isolated tool turns: 0.72 s<br>vs. 94 s with <code>bwrap</code></sub></td>
@@ -20,7 +19,6 @@
     <td align="center" valign="top" width="25%"><h3>0.00</h3>CPU cores after boot<br><sub>at 2,471 tok/s;<br>vLLM needs 1.49</sub></td>
   </tr>
 </table>
-</div>
 
 <p align="center">
   <a href="#how-it-works"><b>How it works</b></a> ·
