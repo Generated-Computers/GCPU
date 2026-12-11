@@ -7,7 +7,7 @@
 
 <p align="center">
   <b>The operating system for AI agents, running entirely on the GPU.</b><br>
-  Secure and fast infrastructure for running your AI-generated code.<br>
+  A secure and fast computer for your AI-generated code.<br>
   The model, the agent and its sandbox share one GPU, so the code never has to leave it.
 </p>
 
