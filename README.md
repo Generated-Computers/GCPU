@@ -114,11 +114,19 @@ Details and methods: [core/README.md](core/README.md), [sandbox/README.md](sandb
 
 Current state, results and next steps: [docs/STATUS.md](docs/STATUS.md).
 
-- **Faster `python3`.** A call takes seconds today; the JIT and a leaner guest image are next.
-- **Every tool call on the GPU.** 97.8% run on the GPU now. Next: associative arrays, the remaining `tar` and
-  `find` options, `sqlite3`.
-- **Network from the GPU**, for `git clone`, `pip install` and `curl`.
-- **Clients over RDMA lanes only**, so no host process serves requests; API authentication.
+- **Native `python3` on the GPU.** CPython 3.12.16 + SQLite 3.55.0 compiled natively to `nvptx64` (no emulator) now runs
+  15x–28x faster than `rvvm` (`unittest` in 0.14 s vs 2.1 s), passes 70/74 benchmark repos (beating `rvvm`'s 68/74), and
+  passes `agentd_py` 7/7 in 0.75 s. Next: CUDA MPS per-slot address-space isolation and swapping `pyvm` to `npyvm` in
+  `agentd`.
+- **Every tool call on the GPU.** Shell round 3, associative arrays (`declare -A`, `${!a[@]}`), `tar --mtime=@EPOCH` /
+  `--transform`, and `sh -c` inside `xargs` / `find -exec` are now on `main` (566/566 differential cases, 0 failures;
+  12x–14x faster GPU builds via parallel `-dc` units). Next: `ln -s`, `sqlite3` CLI, and retiring the host jail so
+  `--gpu-only` is the only mode.
+- **Network from the GPU.** The GPU TCP/IP, TLS 1.3, HTTP/1.1, `curl` and `git clone` stack is built and tested over a
+  test link. Next: wire `python3` sockets/`ssl` for `pip install` and enable DOCA GPUNetIO + `nvidia-peermem` (needs
+  admin setup) so CUDA kernels drive the NIC directly.
+- **Clients over RDMA lanes only**, eliminating `gcpu_serve.py` from the host CPU (moving `git diff` export onto native
+  GPU `git`); API authentication.
 - **`git` and `cc` out of experimental** (401/403 against git 2.50; 85/85 against gcc and make today).
 - **More hardware and models.** Tested on A100 with Qwen4-35B-A3B; H100 and more model families next.
 - **Confidential computing.**
