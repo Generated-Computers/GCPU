@@ -58,6 +58,11 @@ $(S)/obj/sh_gpu_test.o: $(S)/sh_gpu_test.cu $(HDR)
 	$(NVDC) -o $@.tmp $< && mv -f $@.tmp $@
 $(S)/sh_gpu_test: $(S)/obj/sh_gpu_test.o $(RDC_OBJS)
 	$(NVCC) -arch=$(ARCH) -o $@.tmp $^ && mv -f $@.tmp $@
+$(S)/obj/vfs_fork_bench.o: $(S)/vfs_fork_bench.cu $(HDR)
+	@mkdir -p $(S)/obj
+	$(NVDC) -o $@.tmp $< && mv -f $@.tmp $@
+$(S)/vfs_fork_bench: $(S)/obj/vfs_fork_bench.o $(RDC_OBJS)
+	$(NVCC) -arch=$(ARCH) -o $@.tmp $^ && mv -f $@.tmp $@
 $(S)/tok_gpu_test: $(S)/tok_gpu_test.cu $(HDR)
 	$(NVCC) -O2 -std=c++17 -arch=$(ARCH) -diag-suppress 1650 -o $@ $<
 

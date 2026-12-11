@@ -197,10 +197,19 @@ today.
 
 ### Next
 
-1. **Isolation, required before shipping.** Native code shares an address space with whatever is loaded in the
-   same CUDA context. Each Python slot will get a GPU-enforced boundary, either its own CUDA context or an MPS client
-   with a separate address space, and the cost will be measured.
-2. Swap `pyvm.cu` → `npyvm.cu` in `agentd` once per-slot isolation is verified.
+1. **Isolation, measured on A100 (2026-12-11):**
+   - Full-device separate `CUcontext` at 64 KiB stack costs **13.6 GiB VRAM per context** (108 SMs × 2,048 threads × 64 KiB).
+   - CUDA 12.8 Green Contexts share the primary context's address space and stack limit (not isolated).
+   - **User-mode CUDA MPS (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=2–5`, no root required)** drops the 64 KiB stack VRAM cost
+     by **27×–54×** (**252 MiB** at 2 SMs, **504 MiB** at 4 SMs) with **0.143 s** `unittest` (no latency penalty) and
+     hardware MMU blocking of cross-process VRAM reads (`cudaErrorIllegalAddress`). Note: on Ampere (`sm_80`), a fatal
+     MMU fault in one MPS client still propagates to other clients on the same MPS server, so full fault containment
+     requires MIG.
+2. Wire MPS-isolated `npyvm` slots into `agentd` (native `agentd_py` already passes **7/7 in 0.75 s** vs. 4.84 s on `rvvm`).
+3. **VRAM workspace branching (`sbx_vfs_clone_block`, `sandbox/csrc/vfs_fork_bench.cu`):** measured on A100 (512 KiB,
+   64-file repo): **1 → 64 forks in 0.258 ms** (4.0 µs/branch, 130 GB/s), **1 → 128 in 0.281 ms** (2.2 µs/branch,
+   239 GB/s), **1 → 256 in 0.315 ms** (1.2 µs/branch, 426 GB/s); 256 concurrent `sed`/`grep`/`awk` edit+verify runs
+   finish in **24.4 ms total** (95 µs/branch) with 0 cross-branch leakage and parent workspace untouched.
 
 ## Other work in progress
 

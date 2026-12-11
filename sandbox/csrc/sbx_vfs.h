@@ -299,3 +299,41 @@ SBX_HD static inline uint64_t sbx_vfs_compact(SbxVfs *V, uint32_t *idx) {
     V->data_used = dst; V->data_live = dst;
     return freed;
 }
+
+// ------------------------------------------------------------------ workspace fork / clone (VRAM-to-VRAM)
+// Clone all live VFS state (inodes, hash table, path arena, data arena) into dst.
+// Single-thread form (host or device) and block-parallel GPU form (call with all threads in a block).
+SBX_HD static inline bool sbx_vfs_clone(SbxVfs *dst, const SbxVfs *src) {
+    if (dst->ino_cap < src->n_ino || dst->hcap != src->hcap ||
+        dst->paths_cap < src->paths_used || dst->data_cap < src->data_used) return false;
+    for (uint32_t i = 0; i < src->n_ino; i++) dst->ino[i] = src->ino[i];
+    for (uint32_t i = 0; i < src->hcap; i++) dst->htab[i] = src->htab[i];
+    for (uint32_t i = 0; i < src->paths_used; i++) dst->paths[i] = src->paths[i];
+    for (uint64_t i = 0; i < src->data_used; i++) dst->data[i] = src->data[i];
+    dst->n_ino = src->n_ino; dst->paths_used = src->paths_used;
+    dst->data_used = src->data_used; dst->data_live = src->data_live;
+    dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed;
+    return true;
+}
+#ifdef __CUDACC__
+__device__ static inline bool sbx_vfs_clone_block(SbxVfs *dst, const SbxVfs *src) {
+    if (dst->ino_cap < src->n_ino || dst->hcap != src->hcap ||
+        dst->paths_cap < src->paths_used || dst->data_cap < src->data_used) return false;
+    const uint32_t tid = threadIdx.x, nt = blockDim.x;
+    for (uint32_t i = tid; i < src->n_ino; i += nt) dst->ino[i] = src->ino[i];
+    for (uint32_t i = tid; i < src->hcap; i += nt) dst->htab[i] = src->htab[i];
+    const uint32_t p4 = src->paths_used >> 2;
+    for (uint32_t i = tid; i < p4; i += nt) ((uint32_t *)dst->paths)[i] = ((const uint32_t *)src->paths)[i];
+    for (uint32_t i = (p4 << 2) + tid; i < src->paths_used; i += nt) dst->paths[i] = src->paths[i];
+    const uint64_t d8 = src->data_used >> 3;
+    for (uint64_t i = tid; i < d8; i += nt) ((uint64_t *)dst->data)[i] = ((const uint64_t *)src->data)[i];
+    for (uint64_t i = (d8 << 3) + tid; i < src->data_used; i += nt) dst->data[i] = src->data[i];
+    if (tid == 0) {
+        dst->n_ino = src->n_ino; dst->paths_used = src->paths_used;
+        dst->data_used = src->data_used; dst->data_live = src->data_live;
+        dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed;
+    }
+    __syncthreads();
+    return true;
+}
+#endif
