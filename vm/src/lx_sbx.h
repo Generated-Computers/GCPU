@@ -23,7 +23,13 @@ struct WsVfs {
     uint8_t *paths; uint32_t paths_cap, paths_used;
     uint8_t *data; uint64_t data_cap, data_used, data_live;
     uint32_t clock, err, sealed;
+    const uint8_t *base_data;
+    uint64_t base_data_len;
 };
+RV_HD const uint8_t *ws_data(const WsVfs *V, uint32_t idx) {
+    const uint64_t off = V->ino[idx].data_off;
+    return off < V->base_data_len ? V->base_data + off : V->data + (off - V->base_data_len);
+}
 
 RV_HD uint64_t ws_fnv(const uint8_t *s, uint32_t n) {
     uint64_t h = 0xcbf29ce484222325ull;

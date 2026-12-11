@@ -413,7 +413,7 @@ SBX_HD static SBX_NOINLINE int tar_create(SbxSh *S, SbxIO *io, SbxArg file, SbxA
         if (!grow(512 + (uint64_t)(I.size + 511) / 512 * 512)) { S->why = "tar: archive too large"; return false; }
         sb_put(&ar, h, 512);
         if (!dir && I.size) {
-            sb_put(&ar, V->data + I.data_off, I.size);
+            sb_put(&ar, sbx_vfs_data(V, idx), I.size);
             for (uint32_t k = I.size; k % 512; k++) sb_c(&ar, 0);
         }
         if (verbose) { sb_put(vo, nm, nn); if (dir) sb_c(vo, '/'); sb_c(vo, '\n'); }

@@ -1787,7 +1787,7 @@ SBX_HD static SBX_NOINLINE int sbx_sh_run(SbxSh *S, const uint8_t *cmd, uint32_t
         for (uint32_t k = 0; k < V->n_ino; k++) {
             const SbxInode &I = V->ino[k];
             if ((I.flags & (SBX_I_USED | SBX_I_DEAD)) != SBX_I_USED || (I.flags & SBX_I_DIR)) continue;
-            if (I.data_off >= S->data0 && has(V->data + I.data_off, I.size)) { S->why = "mktemp name in a file"; return SBX_UNSUPPORTED; }
+            if (I.data_off >= V->base_data_len + S->data0 && has(sbx_vfs_data(V, (int)k), I.size)) { S->why = "mktemp name in a file"; return SBX_UNSUPPORTED; }
         }
     }
     S->status = st;

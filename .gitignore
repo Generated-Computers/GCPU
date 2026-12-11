@@ -6,6 +6,7 @@ core/gcpu_core/gcpu-rdma
 sandbox/csrc/sh_gpu_test
 sandbox/csrc/tok_gpu_test
 sandbox/csrc/vfs_fork_bench
+sandbox/csrc/agentd-rdma
 sandbox/data/
 sandbox/results/*.jsonl
 sandbox/results/*.log

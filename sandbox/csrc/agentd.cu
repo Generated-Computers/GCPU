@@ -92,7 +92,7 @@ static_assert(sizeof(AgdCtrl) <= 4096, "AgdCtrl must fit one page");
 
 // task slot: header then prompt ids then workspace image ([u32 n] then n x [u32 plen][path][u32 dlen][data])
 // prefix_len: the leading prompt ids that are the reusable system + tools prefix (subagent prompts reuse it)
-struct AgdTask { uint64_t seq, task_id; uint32_t flags[10]; uint32_t max_new, n_prompt, ws_len, allow_len, prefix_len, pad; char allow[1024]; };
+struct AgdTask { uint64_t seq, task_id; uint32_t flags[10]; uint32_t max_new, n_prompt, ws_len, allow_len, prefix_len, sample; char allow[1024]; };
 // event slot: header then payload
 enum { EV_TURN = 1, EV_CALL = 2, EV_RESULT = 3, EV_FINAL = 4, EV_ERROR = 5, EV_STATS = 6,
        EV_FILE = 7, EV_DELETED = 8, EV_WSDONE = 9,     // workspace export at the end of a task (before STATS)
@@ -114,7 +114,7 @@ enum { ST_TURNS = 0, ST_CALLS, ST_GPU, ST_JAIL, ST_NET, ST_DENIED, ST_INVALID, S
 
 struct AgdSlot {
     uint64_t task_id, rid;     // rid: the engine request id = [child bit][generation:31][slot index:32]
-    uint32_t state, max_new, think, ntok, tok_cap, resume_cap, turn_limit, gen;
+    uint32_t state, max_new, think, ntok, tok_cap, resume_cap, turn_limit, gen, sample;
     SbxPolicy pol;        // staging for a new task's policy (device memory, not the kernel's stack)
     int32_t *prefix; uint32_t prefix_len, prefix_cap;   // system + tools prompt prefix (for subagents)
     int parent, child; uint32_t nchild;                 // task tool: parent/child slots
@@ -186,7 +186,7 @@ __device__ __forceinline__ void agd_post(Agd *D, int k, uint32_t job) {
 // Write a request record into the lane (all threads of a block; the caller holds lock_req). Returns false if the
 // ring is full (the caller retries).
 __device__ __noinline__ bool agd_append(Agd *D, uint32_t type, uint64_t req_id, const int32_t *toks, uint32_t n, uint32_t max_new,
-                                        bool park, uint32_t ckpt) {
+                                        bool park, uint32_t ckpt, uint32_t sample = 0) {
     __shared__ int full;
     __shared__ uint32_t hdr[32];
     __shared__ uint32_t sum;
@@ -203,6 +203,12 @@ __device__ __noinline__ bool agd_append(Agd *D, uint32_t type, uint64_t req_id, 
         hdr[6] = n; hdr[7] = max_new;
         hdr[8] = 0;                  // temperature 0: greedy
         hdr[9] = 0; hdr[10] = 2; hdr[11] = 0;
+        if (sample) {
+            float tf = (float)(sample & 0xFFFFu) * 0.001f;
+            uint32_t tbits = 0; memcpy(&tbits, &tf, 4);
+            hdr[8] = tbits;
+            hdr[9] = sample >> 16;
+        }
         hdr[12] = Q4_IM_END; hdr[13] = Q4_ENDOFTEXT;
         hdr[20] = park ? GCPU_REQF_PARK : 0; hdr[21] = 0;
         hdr[22] = ckpt;              // SUBMIT: the engine's prompt cache checkpoints the shared system + tools prefix
@@ -232,12 +238,12 @@ __device__ __noinline__ bool agd_append(Agd *D, uint32_t type, uint64_t req_id, 
 
 // Append under the lane lock, waiting while the ring is full (all threads of a block).
 __device__ __noinline__ void agd_submit(Agd *D, uint32_t type, uint64_t req_id, const int32_t *toks, uint32_t n, uint32_t max_new,
-                                        bool park, uint32_t ckpt = 0) {
+                                        bool park, uint32_t ckpt = 0, uint32_t sample = 0) {
     __shared__ int ok;
     for (;;) {
         if (threadIdx.x == 0) agd_lock(&D->lock_req);
         __syncthreads();
-        bool r = agd_append(D, type, req_id, toks, n, max_new, park, ckpt);
+        bool r = agd_append(D, type, req_id, toks, n, max_new, park, ckpt, sample);
         if (threadIdx.x == 0) { agd_unlock(&D->lock_req); ok = r || VU32(D->stop); }
         __syncthreads();
         if (ok) return;
@@ -449,7 +455,7 @@ __device__ __noinline__ void agd_export(Agd *D, AgdSlot *S) {
         if ((I.flags & SBX_I_DIR) || I.mtime <= S->clock0) continue;
         const uint32_t hn = 16 + I.path_len;
         if (hn + 1 > cap) { dropped++; continue; }
-        const uint8_t *d = V->data + I.data_off;
+        const uint8_t *d = sbx_vfs_data(V, (int)i);
         uint32_t off = 0; bool ok = true;
         do {
             uint32_t n = I.size - off < cap - hn ? I.size - off : cap - hn;
@@ -515,7 +521,8 @@ __device__ __noinline__ void agd_escalate(Agd *D, AgdSlot *S, int k) {
         for (int b = 0; b < 4; b++) w[o + b] = (uint8_t)(pl >> (8 * b));
         o += 4; for (uint32_t z = 0; z < pl; z++) w[o++] = WV->paths[I.path_off + z];
         for (int b = 0; b < 4; b++) w[o + b] = (uint8_t)(dl >> (8 * b));
-        o += 4; for (uint32_t z = 0; z < dl; z++) w[o++] = WV->data[I.data_off + z];
+        const uint8_t *wd = sbx_vfs_data(WV, (int)i);
+        o += 4; for (uint32_t z = 0; z < dl; z++) w[o++] = wd[z];
         nf++;
     }
     for (int b = 0; b < 4; b++) w[nfo + b] = (uint8_t)(nf >> (8 * b));
@@ -666,6 +673,7 @@ __device__ __noinline__ int agd_init_t0(Agd *D, int k, const int32_t **ids) {
     AgdSlot *S = &D->slot[k];
     uint8_t *slot = D->task + (S->task_seq % c->ntask) * (size_t)c->task_bytes;
     const AgdTask *tk = (const AgdTask *)slot;
+    S->sample = tk->sample;
     SbxPolicy &P = S->pol; memset(&P, 0, sizeof(P));
     P.gpu = tk->flags[0]; P.jail = tk->flags[1]; P.net = tk->flags[2]; P.hostfs = tk->flags[3];
     P.device = tk->flags[4]; P.attended = tk->flags[5]; P.max_calls = tk->flags[6]; P.max_jail = tk->flags[7];
@@ -1003,7 +1011,7 @@ __device__ __noinline__ void agd_worker(Agd *D) {
         if (job_s == W_INIT) {
             if (t == 0) n_s = agd_init_t0(D, k, &ids_s);
             __syncthreads();
-            agd_submit(D, GCPU_REQ_SUBMIT, S->rid, ids_s, (uint32_t)n_s, S->max_new, true, S->prefix_len);
+            agd_submit(D, GCPU_REQ_SUBMIT, S->rid, ids_s, (uint32_t)n_s, S->max_new, true, S->prefix_len, S->sample);
             if (t == 0) { vstore64((volatile uint64_t *)&D->ctl->task_head, S->task_seq + 1); st_rel(&D->init_busy, 0); }
         } else if (job_s == W_REJECT) {
             if (t == 0) agd_reject_t0(D, k);
@@ -1044,7 +1052,7 @@ __device__ __noinline__ void agd_worker(Agd *D) {
                     }
                     __syncthreads();
                     if (at > (int)D->max_prompt) at = (int)D->max_prompt;
-                    agd_submit(D, GCPU_REQ_SUBMIT, Cs->rid, Cs->resume, (uint32_t)at, Cs->max_new, true, (uint32_t)at0);
+                    agd_submit(D, GCPU_REQ_SUBMIT, Cs->rid, Cs->resume, (uint32_t)at, Cs->max_new, true, (uint32_t)at0, S->sample);
                     if (t == 0) st_s = -2;
                 } else if (t == 0) st_s = agd_step_t0(D, k);   // the call was answered with an error: continue
             } else {
@@ -1061,7 +1069,7 @@ __device__ __noinline__ void agd_worker(Agd *D) {
                 if (t == 0) { agd_stat(D, ST_ENC_CYC, (unsigned long long)(clock64() - t0)); VU32(S->state) = AS_GEN; __threadfence(); }
                 __syncthreads();
                 if (at > (int)D->max_prompt) at = (int)D->max_prompt;   // the engine rejects longer records
-                agd_submit(D, GCPU_REQ_RESUME, S->rid, S->resume, (uint32_t)at, S->max_new, true);
+                agd_submit(D, GCPU_REQ_RESUME, S->rid, S->resume, (uint32_t)at, S->max_new, true, 0, S->sample);
                 if (t == 0) { agd_stat(D, ST_TURNS, 1); agd_stat(D, ST_CALLS, (unsigned long long)S->ag->ncalls); st_s = -2; }
             }
             __syncthreads();

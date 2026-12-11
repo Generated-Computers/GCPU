@@ -60,21 +60,27 @@ awkward or bottlenecked on CPU-driven serving and container fleets:
   while reusing vLLM's model math. Over one-sided RDMA (`gcpu-rdma`), with both the boot process and `gcpu-rdma`
   `SIGSTOP`ped, GCPU serves up to **2,471 tok/s at 0.00 server CPU cores** (vs. 1.21–1.49 cores for `vllm serve`),
   cutting median TTFT under load by **30–58%** (80 ms vs. 193 ms at concurrency 16; 38 ms vs. 60 ms on agent resume).
-- **Sub-millisecond workspace branching for parallel verification and agentic RL.** Because an agent's workspace is
-  contiguous VRAM (`sbx_vfs_clone_block` in `sandbox/csrc/sbx_vfs.h`), forking a repo to test competing fixes or reset
-  RL rollouts is a GPU memory copy rather than a container lifecycle. Measured with `sandbox/csrc/vfs_fork_bench.cu` on
-  one A100 (512 KiB, 64-file repo):
-  - **1 → 64 parallel VRAM forks:** **0.258 ms total** (4.0 µs/branch, 130 GB/s); 64 parallel edit+verify shell runs
-    complete in **23.7 ms total** (371 µs/branch).
-  - **1 → 256 parallel VRAM forks:** **0.315 ms total** (1.2 µs/branch, 426 GB/s); 256 parallel edit+verify runs
-    complete in **24.4 ms total** (95 µs/branch), with 128/128 valid branches passing, 128/128 broken branches rejected,
-    and the parent workspace untouched.
+- **Sub-millisecond Copy-on-Write workspace branching & K-way verified search.** Because an agent's workspace is
+  contiguous VRAM (`sbx_vfs_clone_cow_block` in `sandbox/csrc/sbx_vfs.h`), forking a repo to test competing fixes or
+  reset RL rollouts is O(1) in repo size rather than a container lifecycle. Measured with
+  `sandbox/csrc/vfs_fork_bench.cu` on one A100 (default 7,168 B stack):
+  - **Full-copy fork (512 KiB, 64-file repo):** 1 → 256 forks in **0.345 ms** (1.35 µs/branch); 256 parallel
+    `sed`/`grep`/`awk` edit+verify runs finish in **23.8 ms** total (93 µs/branch).
+  - **Copy-on-Write fork (128 MiB repo, 32 GiB logical across 256 branches):** 1 → 256 forks in **0.008 ms total**
+    (**0.03 µs/branch**), using only **30 B of overlay per branch** after editing, and 256 parallel edit+verify runs
+    finish in **30.3 ms** with 128/128 valid branches passing, 128/128 broken branches rejected, and the parent
+    workspace untouched.
+  - **K-way batched branching (`sandbox/py/branch_runner.py` + per-task `temperature`/`seed` in `agentd.cu`):** submits
+    K parallel branches sharing `core`'s KV prefix cache, verifies each exported workspace as it finishes, and cancels
+    remaining branches as soon as a verified fix lands (`sandbox/tests/test_branch_runner.py`: 4 GPU branches verified
+    end-to-end in **0.182 s** with early cancellation).
 - **Native GPU Python with bounded memory isolation.** Compiling CPython 3.12.16 + SQLite 3.55.0 directly to `nvptx64`
-  (no RISC-V emulator) cuts `unittest` from **2.1 s → 0.143 s** (**15×–28× faster**) and reaches **70/74** identical on
-  the benchmark repos (median **0.420 s**, beating `rvvm`'s 68/74), passing `agentd_py` **7/7 in 0.75 s**. Running each
-  slot under user-mode CUDA MPS (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=2–5`) enforces hardware MMU memory separation
-  (`cudaErrorIllegalAddress` on cross-process reads) while cutting the 64 KiB stack VRAM reservation **54×**
-  (**13.6 GiB → 252 MiB** at 2 SMs, **504 MiB** at 4 SMs) with no latency penalty (**0.143 s** `unittest`).
+  (no RISC-V emulator; built in `gcpu-release` via `make agentd-npy`) cuts `unittest` from **2.1 s → 0.143 s**
+  (**15×–28× faster**), reaches **70/74** identical on the benchmark repos (median **0.420 s**, beating `rvvm`'s
+  68/74), and passes `agentd_py` **7/7 in 0.74 s**. Running each slot under user-mode CUDA MPS
+  (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=2–5`) enforces hardware MMU memory separation (`cudaErrorIllegalAddress` on
+  cross-process reads) while cutting the 64 KiB stack VRAM reservation **54×** (**13.6 GiB → 252 MiB** at 2 SMs,
+  **504 MiB** at 4 SMs) with no latency penalty (**0.143 s** `unittest`).
 - **A path to single-enclave confidential agents.** Because the weights, KV cache, scheduler, tokenizer
   (`allow_special=false`), capability policy, VRAM file system, and tools stay inside the GPU, nothing in the agent loop
   requires a host process or host file system. Moving client lanes from zero-copy host memory to explicit encrypted
@@ -135,9 +141,11 @@ Then:
 - **Serving & latency.** Over RDMA (`core/tests/cpu_flat.py`, `agents.py`), GCPU runs at **0.00 server CPU cores** up
   to 2,471 tok/s with 30–58% lower median TTFT under load. With the hybrid prompt cache, TTFT on a 1.3k-token agent
   prompt drops from 0.19 s to 0.055 s, and 64-token KV pages hold 4× the context in the same VRAM.
-- **Workspace branching (`sandbox/csrc/vfs_fork_bench.cu`).** Forking a 512 KiB / 64-file workspace **256 ways** in
-  VRAM takes **0.315 ms** (1.2 µs/branch, 426 GB/s); 256 concurrent `sed`/`grep`/`awk` edit+verify pipelines finish in
-  **24.4 ms** total (95 µs/branch) with 0 cross-branch leakage.
+- **Workspace branching (`sandbox/csrc/vfs_fork_bench.cu`).** Copy-on-Write forking of a **128 MiB** workspace
+  **256 ways (32 GiB logical)** takes **0.008 ms** (0.03 µs/branch, 30 B overlay after edit); 256 concurrent
+  `sed`/`grep`/`awk` edit+verify pipelines finish in **30.3 ms** total (118 µs/branch) with 0 cross-branch leakage.
+  K-way batched branching (`sandbox/py/branch_runner.py`, `test_branch_runner.py`) passes 4-branch GPU verification
+  with per-branch `temperature`/`seed` and early cancellation in **0.182 s**.
 - **Python on the GPU.**
   - `rvvm` (`pyvm`): CPython 3.12 matches native CPython on 68/74 benchmark repos; `01_stats_median` `unittest` takes
     2.1 s (1.25 s with the JIT).
@@ -172,9 +180,11 @@ Current state, results and next steps: [docs/STATUS.md](docs/STATUS.md).
 - **Network from the GPU.** The GPU TCP/IP, TLS 1.3, HTTP/1.1, `curl` and `git clone` stack is built and tested over a
   test link. Next: wire `python3` sockets/`ssl` for `pip install` and enable DOCA GPUNetIO + `nvidia-peermem` (needs
   admin setup) so CUDA kernels drive the NIC directly.
-- **Clients over RDMA lanes only & confidential computing.** Expose `agentd` over RDMA lanes to remove `gcpu_serve.py`
-  from the host CPU, generate `git diff` exports with native GPU `git`, add API authentication, and add an explicit
-  copy path for H100/B200 Confidential Computing (which forbids zero-copy host rings).
+- **Clients over RDMA lanes only & confidential computing.** `sandbox/csrc/agentd_rdma.c` (`make sandbox/csrc/agentd-rdma`)
+  registers `agentd`'s control, task, and event rings with the RDMA NIC for 0-CPU remote clients, and
+  `sandbox/py/gpu_diff.py` produces `git apply`-compatible diffs without host `git`. Next: RDMA Python client for
+  `agentd`, API authentication, and an explicit copy path for H100/B200 Confidential Computing (which forbids zero-copy
+  host rings).
 - **`git` and `cc` out of experimental** (401/403 against git 2.50; 85/85 against gcc and make today).
 - **More hardware and models.** Tested on A100 with Qwen4-35B-A3B; H100/B200 and more model families next.
 

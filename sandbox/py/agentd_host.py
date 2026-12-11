@@ -170,9 +170,10 @@ class Client:
         self.ev_head = self.r.g64("ev_head")
 
     def submit(self, task_id, prompt_ids, files, profile="default", allow=DEFAULT_ALLOW, max_new=2048, prefix_len=0,
-               skills=None):
+               skills=None, temperature=0.0, seed=0):
         """prefix_len: leading prompt ids that are the system + tools prefix (subagents reuse it);
-        skills: {name: SKILL.md text} loaded read-only at /skills/<name>/SKILL.md."""
+        skills: {name: SKILL.md text} loaded read-only at /skills/<name>/SKILL.md;
+        temperature/seed: sampling parameters (0.0 = greedy; packed into AgdTask.sample)."""
         files = dict(files)
         for name, text in (skills or {}).items():
             files["\x00skills/%s/SKILL.md" % name] = text.encode() if isinstance(text, str) else text
@@ -185,8 +186,10 @@ class Client:
         body = struct.pack("<%di" % len(prompt_ids), *prompt_ids) + img
         assert TASK_HDR + len(body) <= r.task_bytes, "task too large"
         al = allow.encode()[:1023]
+        t_milli = min(0xFFFF, max(0, int(round(float(temperature) * 1000.0))))
+        sample = (((int(seed) & 0xFFFF) << 16) | t_milli) if (t_milli or seed) else 0
         hdr = struct.pack("<QQ10IIIIIII", 0, task_id, *PROFILES[profile], max_new, len(prompt_ids), len(img), len(al),
-                          prefix_len, 0)
+                          prefix_len, sample)
         r.mm[off: off + len(hdr)] = hdr
         r.mm[off + 80: off + 80 + len(al)] = al
         r.mm[off + TASK_HDR: off + TASK_HDR + len(body)] = body

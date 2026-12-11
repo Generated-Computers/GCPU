@@ -37,14 +37,16 @@ __device__ static void slot_init(BranchSlot *s) {
     s->V.paths = s->paths; s->V.paths_cap = sizeof(s->paths); s->V.paths_used = 0;
     s->V.data = s->data; s->V.data_cap = sizeof(s->data); s->V.data_used = 0; s->V.data_live = 0;
     s->V.clock = 0; s->V.err = 0; s->V.sealed = 0;
+    s->V.base_data = 0; s->V.base_data_len = 0;
     s->A.p = s->arena; s->A.n = 0; s->A.cap = (12 << 20); s->A.oom = 0;
     s->out.p = s->outb; s->out.n = 0; s->out.cap = sizeof(s->outb); s->out.trunc = 0;
     s->C.V = &s->V; s->C.A = &s->A; s->C.out = &s->out; s->C.re = &s->re; s->C.re_scratch = s->re_scr;
 }
 
-__global__ void k_init_parent(BranchSlot *parent, const uint8_t *blob, uint32_t nfiles, uint32_t fsize) {
+__global__ void k_init_parent(BranchSlot *parent, uint8_t *ext_data, uint64_t ext_cap, const uint8_t *blob, uint32_t nfiles, uint32_t fsize) {
     if (threadIdx.x || blockIdx.x) return;
     slot_init(parent);
+    if (ext_data) { parent->V.data = ext_data; parent->V.data_cap = ext_cap; }
     for (uint32_t i = 0; i < parent->V.hcap; i++) parent->V.htab[i] = 0;
     sbx_vfs_init(&parent->V);
     for (uint32_t i = 0; i < nfiles; i++) {
@@ -61,12 +63,12 @@ __global__ void k_init_parent(BranchSlot *parent, const uint8_t *blob, uint32_t 
     sbx_vfs_write(&parent->V, (const uint8_t *)"config.ini", 10, (const uint8_t *)cfg, (uint32_t)sbx_strlen(cfg));
 }
 
-__global__ void k_fork_only(BranchSlot *branches, const BranchSlot *parent, int *ok_out) {
+__global__ void k_fork_only(BranchSlot *branches, const BranchSlot *parent, int cow, int *ok_out) {
     const int b = blockIdx.x;
     BranchSlot *s = &branches[b];
     if (threadIdx.x == 0) slot_init(s);
     __syncthreads();
-    bool ok = sbx_vfs_clone_block(&s->V, &parent->V);
+    bool ok = cow ? sbx_vfs_clone_cow_block(&s->V, &parent->V) : sbx_vfs_clone_block(&s->V, &parent->V);
     if (threadIdx.x == 0) ok_out[b] = ok ? 1 : 0;
 }
 
@@ -87,10 +89,14 @@ __global__ void k_verify_branches(BranchSlot *branches, const char *good_cmd, ui
 int main(int argc, char **argv) {
     int B = argc > 1 ? atoi(argv[1]) : 64;
     size_t stack_b = argc > 2 ? (size_t)atol(argv[2]) : 7168;
+    int cow = argc > 3 ? atoi(argv[3]) : 0;
+    uint32_t repo_mib = argc > 4 ? (uint32_t)atoi(argv[4]) : 0;
     CK(cudaDeviceSetLimit(cudaLimitStackSize, stack_b));
 
-    const uint32_t nfiles = 64, fsize = 8192;   // 64 files x 8 KiB = 512 KiB repo
-    std::vector<uint8_t> hblob((size_t)nfiles * fsize, 'a');
+    const uint32_t nfiles = 64;
+    const uint32_t fsize = repo_mib ? (repo_mib << 20) / nfiles : 8192;
+    const size_t total_repo = (size_t)nfiles * fsize;
+    std::vector<uint8_t> hblob(total_repo, 'a');
     for (uint32_t i = 0; i < nfiles; i++) {
         for (uint32_t j = 63; j < fsize; j += 64) hblob[(size_t)i * fsize + j] = '\n';
     }
@@ -101,22 +107,28 @@ int main(int argc, char **argv) {
     BranchSlot *dparent = nullptr, *dbranches = nullptr;
     CK(cudaMalloc(&dparent, sizeof(BranchSlot)));
     CK(cudaMalloc(&dbranches, (size_t)B * sizeof(BranchSlot)));
+    uint8_t *dbase_data = nullptr;
+    uint64_t dbase_cap = 0;
+    if (cow && total_repo + 4096 > (2u << 20)) {
+        dbase_cap = total_repo + 65536;
+        CK(cudaMalloc(&dbase_data, dbase_cap));
+    }
     int *dok = nullptr, *drc = nullptr, *dolen = nullptr;
     CK(cudaMalloc(&dok, (size_t)B * sizeof(int)));
     CK(cudaMalloc(&drc, (size_t)B * sizeof(int)));
     CK(cudaMalloc(&dolen, (size_t)B * sizeof(int)));
 
-    k_init_parent<<<1, 1>>>(dparent, dblob, nfiles, fsize);
+    k_init_parent<<<1, 1>>>(dparent, dbase_data, dbase_cap, dblob, nfiles, fsize);
     CK(cudaDeviceSynchronize());
 
-    // Warmup + timed 1->B VRAM workspace fork (10 iterations)
+    // Warmup + timed 1->B VRAM workspace fork (20 iterations)
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-    k_fork_only<<<B, 128>>>(dbranches, dparent, dok);
+    k_fork_only<<<B, 128>>>(dbranches, dparent, cow, dok);
     CK(cudaDeviceSynchronize());
     const int reps = 20;
     CK(cudaEventRecord(e0));
-    for (int r = 0; r < reps; r++) k_fork_only<<<B, 128>>>(dbranches, dparent, dok);
+    for (int r = 0; r < reps; r++) k_fork_only<<<B, 128>>>(dbranches, dparent, cow, dok);
     CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
     float fork_ms = 0; CK(cudaEventElapsedTime(&fork_ms, e0, e1));
     fork_ms /= reps;
@@ -155,9 +167,13 @@ int main(int argc, char **argv) {
         if ((b & 1) == 0 && hrc[b] == 0) pass_even++;
         if ((b & 1) == 1 && hrc[b] == 1) fail_odd++;
     }
-    printf("vfs_fork_bench: %d branches x %u KiB repo (%.1f MiB total forked)\n", B, (nfiles * fsize) / 1024, (B * nfiles * fsize) / 1048576.0);
-    printf("  1 -> %d parallel VRAM fork:   %.3f ms total (%.1f us/branch, %.1f GB/s)\n",
-           B, fork_ms, (fork_ms * 1000.0) / B, ((double)B * nfiles * fsize / 1e9) / (fork_ms / 1e3));
+    // Check overlay bytes used in branch 0 after edit+verify
+    SbxVfs b0v{};
+    CK(cudaMemcpy(&b0v, &dbranches[0].V, sizeof(SbxVfs), cudaMemcpyDeviceToHost));
+    printf("vfs_fork_bench [%s]: %d branches x %.1f MiB repo (%.1f MiB logical total)\n",
+           cow ? "CoW" : "full-copy", B, total_repo / 1048576.0, ((double)B * total_repo) / 1048576.0);
+    printf("  1 -> %d parallel VRAM fork:   %.3f ms total (%.2f us/branch), branch0 overlay=%llu B (base=%llu B)\n",
+           B, fork_ms, (fork_ms * 1000.0) / B, (unsigned long long)b0v.data_used, (unsigned long long)b0v.base_data_len);
     printf("  %d parallel edit+verify runs: %.3f ms total (%.1f us/branch)\n",
            B, verify_ms, (verify_ms * 1000.0) / B);
     printf("  isolation check: forks=%d/%d, valid_branches_passed=%d/%d, broken_branches_rejected=%d/%d, parent_untouched=%d (rc0=%d rc1=%d)\n",

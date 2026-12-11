@@ -448,7 +448,7 @@ template <class H> RV_HD bool ov_reserve(H& h, uint32_t e, uint32_t need) {
 }
 // bytes of a file node (image or workspace) for copy-up / mmap
 template <class H> RV_HD const uint8_t* node_bytes(H& h, const Node& d) {
-    if (d.ws >= 0 && d.ws != (int32_t)WS_ROOT_INO) return wsv(h)->data + wsv(h)->ino[d.ws].data_off;
+    if (d.ws >= 0 && d.ws != (int32_t)WS_ROOT_INO) return ws_data(wsv(h), (uint32_t)d.ws);
     if (d.img >= 0) return ent_data(h.fs, d.img);
     return nullptr;
 }
@@ -538,7 +538,7 @@ template <class H> RV_HD int32_t fd_read(H& h, uint32_t fd, uint32_t buf, uint32
     uint32_t n = p >= size ? 0 : (size - p < len ? size - p : len);
     if (n) {
         if (k == FD_IMG) pcopy(h, buf, ent_data(h.fs, ino) + p, n);
-        else if (k == FD_WS) pcopy(h, buf, wsv(h)->data + wsv(h)->ino[ino].data_off + p, n);
+        else if (k == FD_WS) pcopy(h, buf, ws_data(wsv(h), ino) + p, n);
         else ucopy(h, buf, kr(h, ov(ino) + OF_ADDR) + p, n);
     }
     if (!use_pos) kw(h, fa + 8, p + n);
@@ -1024,7 +1024,7 @@ RV_NOINL int linux_syscall(H& h) {
                 uint32_t size = fd_size(h, k, ino);
                 uint32_t m = off >= size ? 0 : (size - off < len ? size - off : len);
                 if (k == FD_IMG) pcopy(h, addr, ent_data(h.fs, ino) + off, m);
-                else if (k == FD_WS) pcopy(h, addr, wsv(h)->data + wsv(h)->ino[ino].data_off + off, m);
+                else if (k == FD_WS) pcopy(h, addr, ws_data(wsv(h), ino) + off, m);
                 else ucopy(h, addr, kr(h, ov(ino) + OF_ADDR) + off, m);
             } else { pg_free(h, addr, len); r = -19; break; /* ENODEV */ }
         }

@@ -205,11 +205,21 @@ today.
      hardware MMU blocking of cross-process VRAM reads (`cudaErrorIllegalAddress`). Note: on Ampere (`sm_80`), a fatal
      MMU fault in one MPS client still propagates to other clients on the same MPS server, so full fault containment
      requires MIG.
-2. Wire MPS-isolated `npyvm` slots into `agentd` (native `agentd_py` already passes **7/7 in 0.75 s** vs. 4.84 s on `rvvm`).
-3. **VRAM workspace branching (`sbx_vfs_clone_block`, `sandbox/csrc/vfs_fork_bench.cu`):** measured on A100 (512 KiB,
-   64-file repo): **1 → 64 forks in 0.258 ms** (4.0 µs/branch, 130 GB/s), **1 → 128 in 0.281 ms** (2.2 µs/branch,
-   239 GB/s), **1 → 256 in 0.315 ms** (1.2 µs/branch, 426 GB/s); 256 concurrent `sed`/`grep`/`awk` edit+verify runs
-   finish in **24.4 ms total** (95 µs/branch) with 0 cross-branch leakage and parent workspace untouched.
+2. **Native CPython in `gcpu-release` (`make agentd-npy`):** `sandbox/csrc/npyvm.cu` is integrated (with single-slab
+   async global snapshots + 64 KiB stack limit) and `libsbx_agentd_npy.so` passes `agentd_py.py` **7/7 in 0.74 s**
+   (vs. 4.84 s on `rvvm`). `os._exit()` in `_gcpu_zygote_n.py` now raises an internal sentinel caught by `_serve()`
+   (skipping `atexit` without retiring a GPU executor thread: verified `state=1 exit=7` in 18 ms).
+3. **Copy-on-Write VRAM workspace branching (`sbx_vfs_clone_cow_block`, `sandbox/csrc/vfs_fork_bench.cu`):** measured on
+   A100 (default 7,168 B stack): **1 → 256 CoW forks of a 128 MiB repo (32 GiB logical) in 0.008 ms** (0.03 µs/branch,
+   only **30 B overlay** per branch after editing); 256 concurrent `sed`/`grep`/`awk` edit+verify runs finish in
+   **30.3 ms** (118 µs/branch) with 0 cross-branch leakage and parent untouched.
+4. **K-way batched execution-verified branching (`sandbox/py/branch_runner.py` + `agentd.cu` sampling):** per-task
+   `(temperature, seed)` is packed into `AgdTask.sample` and forwarded to engine `SUBMIT`/`RESUME` records. Verified
+   end-to-end on GPU (`sandbox/tests/test_branch_runner.py`): 4 concurrent branches complete in **0.182 s**, selecting
+   the verified winner and cancelling remaining branches early.
+5. **RDMA `agentd` server & host-git-free diff (`sandbox/csrc/agentd_rdma.c`, `sandbox/py/gpu_diff.py`):**
+   `make sandbox/csrc/agentd-rdma` registers `AgdCtrl`, task, and event rings with the NIC for 0-CPU remote access;
+   `gpu_diff.py` generates `git apply --check`-validated unified diffs without spawning host `git`.
 
 ## Other work in progress
 

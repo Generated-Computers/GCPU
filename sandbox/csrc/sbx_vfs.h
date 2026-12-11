@@ -45,6 +45,8 @@ struct SbxVfs {
     uint32_t clock;                          // logical mtime
     uint32_t err;                            // sticky: 1 = out of inodes/paths/data
     uint32_t sealed;                         // 1: the /skills namespace is read-only
+    const uint8_t *base_data;                // optional shared read-only base file data (CoW fork)
+    uint64_t base_data_len;                  // offsets < base_data_len read from base_data; >= read from data
 };
 
 // ------------------------------------------------------------------ output buffer
@@ -207,6 +209,7 @@ SBX_HD static inline int sbx_vfs_get(SbxVfs *V, const uint8_t *path, uint32_t n,
 SBX_HD static inline int sbx_vfs_get(SbxVfs *V, const uint8_t *path, uint32_t n, bool dir);
 // A fresh workspace: the private /tmp directory exists from the start.
 SBX_HD static inline void sbx_vfs_init(SbxVfs *V) {
+    V->base_data = 0; V->base_data_len = 0;
     const uint8_t tmp[4] = {SBX_TMP_MARK, 't', 'm', 'p'};
     sbx_vfs_get(V, tmp, 4, true);
 }
@@ -222,7 +225,10 @@ SBX_HD static inline bool sbx_vfs_parents(SbxVfs *V, const uint8_t *path, uint32
     return true;
 }
 
-SBX_HD static inline const uint8_t *sbx_vfs_data(const SbxVfs *V, int idx) { return V->data + V->ino[idx].data_off; }
+SBX_HD static inline const uint8_t *sbx_vfs_data(const SbxVfs *V, int idx) {
+    const uint64_t off = V->ino[idx].data_off;
+    return off < V->base_data_len ? V->base_data + off : V->data + (off - V->base_data_len);
+}
 
 // Write a whole file (creating parents). Returns the inode or -1 (-2: a directory is in the way).
 SBX_HD static inline int sbx_vfs_write(SbxVfs *V, const uint8_t *path, uint32_t n, const uint8_t *d, uint32_t len) {
@@ -235,8 +241,8 @@ SBX_HD static inline int sbx_vfs_write(SbxVfs *V, const uint8_t *path, uint32_t 
     int idx = e >= 0 ? e : sbx_vfs_get(V, path, n, false);
     if (idx < 0) return -1;
     SbxInode *I = &V->ino[idx];
-    V->data_live -= I->size;
-    I->data_off = V->data_used;
+    if (I->size && I->data_off >= V->base_data_len) V->data_live -= I->size;
+    I->data_off = V->base_data_len + V->data_used;
     for (uint32_t k = 0; k < len; k++) V->data[V->data_used++] = d[k];
     I->size = len; I->mtime = ++V->clock;
     V->data_live += len;
@@ -246,7 +252,7 @@ SBX_HD static inline int sbx_vfs_write(SbxVfs *V, const uint8_t *path, uint32_t 
 SBX_HD static inline void sbx_vfs_unlink(SbxVfs *V, int idx) {
     SbxInode *I = &V->ino[idx];
     if (V->sealed && I->path_len && SBX_SEALED(V->paths[I->path_off])) return;
-    if (!(I->flags & SBX_I_DIR)) V->data_live -= I->size;
+    if (!(I->flags & SBX_I_DIR) && I->size && I->data_off >= V->base_data_len) V->data_live -= I->size;
     I->flags |= SBX_I_DEAD; I->size = 0;
 }
 
@@ -272,9 +278,10 @@ SBX_HD static inline bool sbx_vfs_under(const SbxVfs *V, int idx, const uint8_t 
 // idx: scratch for n_ino entries. Returns the bytes reclaimed.
 SBX_HD static inline uint64_t sbx_vfs_compact(SbxVfs *V, uint32_t *idx) {
     uint32_t n = 0;
+    const uint64_t base = V->base_data_len;
     for (uint32_t i = 0; i < V->n_ino; i++) {
         const SbxInode &I = V->ino[i];
-        if ((I.flags & (SBX_I_USED | SBX_I_DEAD | SBX_I_DIR)) == SBX_I_USED && I.size) idx[n++] = i;
+        if ((I.flags & (SBX_I_USED | SBX_I_DEAD | SBX_I_DIR)) == SBX_I_USED && I.size && I.data_off >= base) idx[n++] = i;
     }
     // heapsort idx by data_off (no recursion, no extra memory)
     auto key = [&](uint32_t j) { return V->ino[idx[j]].data_off; };
@@ -292,8 +299,9 @@ SBX_HD static inline uint64_t sbx_vfs_compact(SbxVfs *V, uint32_t *idx) {
     uint64_t dst = 0;
     for (uint32_t k = 0; k < n; k++) {
         SbxInode &I = V->ino[idx[k]];
-        if (I.data_off != dst) for (uint32_t b = 0; b < I.size; b++) V->data[dst + b] = V->data[I.data_off + b];
-        I.data_off = dst; dst += I.size;
+        const uint64_t rel = I.data_off - base;
+        if (rel != dst) for (uint32_t b = 0; b < I.size; b++) V->data[dst + b] = V->data[rel + b];
+        I.data_off = base + dst; dst += I.size;
     }
     const uint64_t freed = V->data_used - dst;
     V->data_used = dst; V->data_live = dst;
@@ -313,6 +321,25 @@ SBX_HD static inline bool sbx_vfs_clone(SbxVfs *dst, const SbxVfs *src) {
     dst->n_ino = src->n_ino; dst->paths_used = src->paths_used;
     dst->data_used = src->data_used; dst->data_live = src->data_live;
     dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed;
+    dst->base_data = src->base_data; dst->base_data_len = src->base_data_len;
+    return true;
+}
+// Zero-copy Copy-on-Write fork: shares src's file data read-only (O(1) in repo data size) and copies only
+// the small inode/hash/path metadata (plus any dirty overlay if src was itself a CoW fork).
+SBX_HD static inline bool sbx_vfs_clone_cow(SbxVfs *dst, const SbxVfs *src) {
+    const bool src_is_cow = src->base_data_len > 0;
+    const uint64_t copy_data = src_is_cow ? src->data_used : 0;
+    if (dst->ino_cap < src->n_ino || dst->hcap != src->hcap ||
+        dst->paths_cap < src->paths_used || dst->data_cap < copy_data) return false;
+    for (uint32_t i = 0; i < src->n_ino; i++) dst->ino[i] = src->ino[i];
+    for (uint32_t i = 0; i < src->hcap; i++) dst->htab[i] = src->htab[i];
+    for (uint32_t i = 0; i < src->paths_used; i++) dst->paths[i] = src->paths[i];
+    for (uint64_t i = 0; i < copy_data; i++) dst->data[i] = src->data[i];
+    dst->n_ino = src->n_ino; dst->paths_used = src->paths_used;
+    dst->base_data = src_is_cow ? src->base_data : src->data;
+    dst->base_data_len = src_is_cow ? src->base_data_len : src->data_used;
+    dst->data_used = copy_data; dst->data_live = src_is_cow ? src->data_live : 0;
+    dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed;
     return true;
 }
 #ifdef __CUDACC__
@@ -331,6 +358,33 @@ __device__ static inline bool sbx_vfs_clone_block(SbxVfs *dst, const SbxVfs *src
     if (tid == 0) {
         dst->n_ino = src->n_ino; dst->paths_used = src->paths_used;
         dst->data_used = src->data_used; dst->data_live = src->data_live;
+        dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed;
+        dst->base_data = src->base_data; dst->base_data_len = src->base_data_len;
+    }
+    __syncthreads();
+    return true;
+}
+__device__ static inline bool sbx_vfs_clone_cow_block(SbxVfs *dst, const SbxVfs *src) {
+    const bool src_is_cow = src->base_data_len > 0;
+    const uint64_t copy_data = src_is_cow ? src->data_used : 0;
+    if (dst->ino_cap < src->n_ino || dst->hcap != src->hcap ||
+        dst->paths_cap < src->paths_used || dst->data_cap < copy_data) return false;
+    const uint32_t tid = threadIdx.x, nt = blockDim.x;
+    for (uint32_t i = tid; i < src->n_ino; i += nt) dst->ino[i] = src->ino[i];
+    for (uint32_t i = tid; i < src->hcap; i += nt) dst->htab[i] = src->htab[i];
+    const uint32_t p4 = src->paths_used >> 2;
+    for (uint32_t i = tid; i < p4; i += nt) ((uint32_t *)dst->paths)[i] = ((const uint32_t *)src->paths)[i];
+    for (uint32_t i = (p4 << 2) + tid; i < src->paths_used; i += nt) dst->paths[i] = src->paths[i];
+    if (copy_data) {
+        const uint64_t d8 = copy_data >> 3;
+        for (uint64_t i = tid; i < d8; i += nt) ((uint64_t *)dst->data)[i] = ((const uint64_t *)src->data)[i];
+        for (uint64_t i = (d8 << 3) + tid; i < copy_data; i += nt) dst->data[i] = src->data[i];
+    }
+    if (tid == 0) {
+        dst->n_ino = src->n_ino; dst->paths_used = src->paths_used;
+        dst->base_data = src_is_cow ? src->base_data : src->data;
+        dst->base_data_len = src_is_cow ? src->base_data_len : src->data_used;
+        dst->data_used = copy_data; dst->data_live = src_is_cow ? src->data_live : 0;
         dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed;
     }
     __syncthreads();

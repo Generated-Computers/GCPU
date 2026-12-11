@@ -1199,7 +1199,7 @@ SBX_HD static SBX_NOINLINE int bi_cpmv(SbxSh *S, int argc, SbxArg *av, SbxIO *io
                 for (uint32_t z = 0; z < I.path_len && nn2 < SBX_PATH_MAX - 1; z++) np2[nn2++] = V->paths[I.path_off + z];
                 int ni;
                 if (I.flags & SBX_I_DIR) { if (!sbx_vfs_parents(V, np2, nn2) || (ni = sbx_vfs_get(V, np2, nn2, true)) < 0) return SBX_UNSUPPORTED; }
-                else if ((ni = sbx_vfs_write(V, np2, nn2, V->data + I.data_off, I.size)) < 0) return SBX_UNSUPPORTED;
+                else if ((ni = sbx_vfs_write(V, np2, nn2, sbx_vfs_data(V, (int)q), I.size)) < 0) return SBX_UNSUPPORTED;
                 V->ino[ni].mode = I.mode;
             }
             continue;
@@ -1240,7 +1240,7 @@ SBX_HD static SBX_NOINLINE int bi_cpmv(SbxSh *S, int argc, SbxArg *av, SbxIO *io
             for (uint32_t z = 0; z < tn; z++) np2[nn2++] = t[z];
             for (uint32_t z = (uint32_t)sr; z < I.path_len && nn2 < SBX_PATH_MAX - 1; z++) np2[nn2++] = V->paths[I.path_off + z];
             if (I.flags & SBX_I_DIR) { if (!sbx_vfs_parents(V, np2, nn2) || sbx_vfs_get(V, np2, nn2, true) < 0) return SBX_UNSUPPORTED; }
-            else if (sbx_vfs_write(V, np2, nn2, V->data + I.data_off, I.size) < 0) return SBX_UNSUPPORTED;
+            else if (sbx_vfs_write(V, np2, nn2, sbx_vfs_data(V, (int)q), I.size) < 0) return SBX_UNSUPPORTED;
         }
         if (mv) { sh_rm_tree(V, srel, (uint32_t)sr); int s2 = sbx_vfs_lookup(V, srel, (uint32_t)sr); if (s2 >= 0) sbx_vfs_unlink(V, s2); }
     }
