@@ -38,7 +38,7 @@
 
 ---
 
-## Why GCPU exists
+## What is GCPU
 
 Every computer you have used puts the CPU in charge, with the GPU as its helper. The CPU hands the GPU work, waits, takes the
 results back and decides what happens next.
