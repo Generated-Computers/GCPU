@@ -95,8 +95,9 @@ Then:
   latest runs, against 66.3/100 on average for vLLM with a conventional agent loop, on the same model and agent
   code. 96.5% and 97.8% of tool calls ran on the GPU; the rest asked for something the GPU does not have yet and
   were declined.
-- **Python on the GPU.** CPython 3.12 matches native CPython on 68/74 test commands from the benchmark repos; a
-  `unittest` call (7.9 M guest instructions) takes 2.1 s on one A100 thread, 1.25 s with the JIT.
+- **Python on the GPU.** CPython 3.12 in rvvm matches native CPython on 68/74 test commands from the benchmark
+  repos; a `unittest` call takes 2.1 s on one A100 thread (1.25 s with the JIT). Compiled natively for the GPU
+  (in progress), it matches on 70/74 and the same call takes 0.14 s.
 - **Prompt cache.** Time to first token on a 1.3k-token agent prompt went from 0.19 s to 0.055 s. With 64-token KV pages the same memory holds 4x the context.
 - **Exactness.**
   - The tokenizer matches Hugging Face on 320k texts.
@@ -114,19 +115,15 @@ Details and methods: [core/README.md](core/README.md), [sandbox/README.md](sandb
 
 Current state, results and next steps: [docs/STATUS.md](docs/STATUS.md).
 
-- **Native `python3` on the GPU.** CPython 3.12.16 + SQLite 3.55.0 compiled natively to `nvptx64` (no emulator) now runs
-  15x–28x faster than `rvvm` (`unittest` in 0.14 s vs 2.1 s), passes 70/74 benchmark repos (beating `rvvm`'s 68/74), and
-  passes `agentd_py` 7/7 in 0.75 s. Next: CUDA MPS per-slot address-space isolation and swapping `pyvm` to `npyvm` in
-  `agentd`.
-- **Every tool call on the GPU.** Shell round 3, associative arrays (`declare -A`, `${!a[@]}`), `tar --mtime=@EPOCH` /
-  `--transform`, and `sh -c` inside `xargs` / `find -exec` are now on `main` (566/566 differential cases, 0 failures;
-  12x–14x faster GPU builds via parallel `-dc` units). Next: `ln -s`, `sqlite3` CLI, and retiring the host jail so
-  `--gpu-only` is the only mode.
-- **Network from the GPU.** The GPU TCP/IP, TLS 1.3, HTTP/1.1, `curl` and `git clone` stack is built and tested over a
-  test link. Next: wire `python3` sockets/`ssl` for `pip install` and enable DOCA GPUNetIO + `nvidia-peermem` (needs
-  admin setup) so CUDA kernels drive the NIC directly.
-- **Clients over RDMA lanes only**, eliminating `gcpu_serve.py` from the host CPU (moving `git diff` export onto native
-  GPU `git`); API authentication.
+- **Native `python3` on the GPU.** CPython 3.12 and SQLite compiled directly to GPU code, with no emulator: 15–28x
+  faster than rvvm (`unittest` in 0.14 s against 2.1 s), 70/74 on the benchmark repos, `agentd_py` 7/7. Next: a
+  GPU-enforced address space per Python slot, then making it the default `python3`.
+- **Every tool call on the GPU.** Now on `main`: shell round 3, associative arrays (`declare -A`, `${!a[@]}`),
+  `tar --mtime` / `--transform`, `sh -c` inside `xargs` and `find -exec` (566/566 differential cases), and 12–14x
+  faster GPU builds. Next: `ln -s`, the `sqlite3` command, and GPU-only as the only mode.
+- **Network from the GPU.** TCP/IP, TLS 1.3, HTTP/1.1, `curl` and `git clone` on the GPU, built and tested over a
+  test link. Next: NVIDIA DOCA GPUNetIO, so CUDA kernels drive the network card directly, and `pip install`.
+- **Clients over RDMA lanes only**; API authentication.
 - **`git` and `cc` out of experimental** (401/403 against git 2.50; 85/85 against gcc and make today).
 - **More hardware and models.** Tested on A100 with Qwen4-35B-A3B; H100 and more model families next.
 - **Confidential computing.**
