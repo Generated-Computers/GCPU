@@ -659,3 +659,62 @@ SBX_HD static SBX_NOINLINE int sh_mktemp(SbxSh *S, int argc, SbxArg *av, SbxBuf 
     }
     S->why = "mktemp collisions"; return SBX_UNSUPPORTED;
 }
+
+// Run `sh -c CMD [arg0 [args...]]` as a child shell (used by xargs, find -exec, timeout).
+SBX_HD static SBX_NOINLINE int bi_subsh_c(SbxSh *P, int argc, SbxArg *av, SbxIO *io) {
+    if (argc < 3 || !sbx_eqs(av[1].p, av[1].n, "-c")) { P->why = "subshell form"; return SBX_UNSUPPORTED; }
+#ifdef __CUDA_ARCH__
+    {
+        uint32_t room = P->stack_room ? P->stack_room : (uint32_t)SBX_SH_STACK;
+        uintptr_t used = P->sp0 > sbx_sp() ? P->sp0 - sbx_sp() : 0;
+        if (used + 1600 > room) { P->why = "subshell nested too deep for GPU stack"; return SBX_UNSUPPORTED; }
+    }
+#endif
+    if (!sh_flush_all(P)) return SBX_UNSUPPORTED;
+    SbxCtx *C = P->C; SbxArena *A = C->A;
+    const uint64_t mark = A->n;
+    SbxSh *S = (SbxSh *)sbx_alloc(A, sizeof(SbxSh));
+    if (!S) { P->why = "out of memory"; return SBX_UNSUPPORTED; }
+    for (uint32_t b = 0; b < sizeof(SbxSh); b++) ((uint8_t *)S)[b] = 0;
+    S->C = C; S->gpu_only = P->gpu_only; S->stack_room = P->stack_room; S->sp0 = P->sp0; S->net = P->net;
+    for (uint32_t k = 0; k < P->ncwd; k++) S->cwd[k] = P->cwd[k];
+    S->ncwd = P->ncwd;
+    S->heap = (uint8_t *)sbx_alloc(A, SH_HEAP); S->heap_n = 0; S->heap_cap = SH_HEAP;
+    S->var = (ShVar *)sbx_alloc(A, sizeof(ShVar) * SH_MAXVAR);
+    S->fn = (ShFunc *)sbx_alloc(A, sizeof(ShFunc) * SH_MAXFUNC);
+    S->fr = (ShFrame *)sbx_alloc(A, sizeof(ShFrame) * SH_MAXFR);
+    if (!S->heap || !S->var || !S->fn || !S->fr) { P->why = "out of memory"; A->n = mark; return SBX_UNSUPPORTED; }
+    static uint8_t nullbyte[1];
+    S->nullb.p = nullbyte; S->nullb.n = 0; S->nullb.cap = 0; S->nullb.trunc = 0;
+    S->arg0 = argc >= 4 ? av[3] : av[0];
+    S->pfx = S->arg0.p; S->npfx = S->arg0.n; S->cmode = true;
+    S->out0 = C->out->n; S->data0 = C->V->data_used;
+    S->rng = P->rng ^ 0x5bd1e995u ^ (uint64_t)av[2].n; if (!S->rng) S->rng = 1;
+    bool ok = true;
+    for (int k = 0; k < P->nvar && ok; k++) {
+        if ((P->var[k].flags & SHV_EXPORT) && !(P->var[k].flags & SHV_ANY_ARR))
+            ok = sh_setvar_f(S, P->var[k].name, P->var[k].nlen, P->var[k].val, P->var[k].vlen, SHV_EXPORT);
+    }
+    if (ok && argc > 4) {
+        S->npos = argc - 4;
+        S->pos = (SbxArg *)sbx_alloc(A, sizeof(SbxArg) * S->npos);
+        if (!S->pos) ok = false;
+        else for (int k = 0; k < S->npos; k++) S->pos[k] = av[4 + k];
+    }
+    ShAst *T = ok ? (ShAst *)sbx_alloc(A, sizeof(ShAst)) : 0;
+    ShIn *in = ok ? (ShIn *)sbx_alloc(A, sizeof(ShIn)) : 0;
+    int st = SBX_UNSUPPORTED;
+    if (ok && T && in && sh_parse(S, av[2].p, av[2].n, 0, T)) {
+        in->p = io->in ? io->in : (const uint8_t *)""; in->n = io->nin; in->pos = 0; in->partial = false;
+        ShIO sio{in, io->out, io->err};
+        if (sh_push(S, F_LIST, T, T->root, sio, 0)) {
+            st = sh_loop(S, 0);
+            if (st != SBX_UNSUPPORTED) st = sh_trap_top(S, st, sio);
+            if (st != SBX_UNSUPPORTED && !sh_flush_all(S)) st = SBX_UNSUPPORTED;
+        }
+        if (in->pos > 0) io->took = 1;
+    }
+    if (st == SBX_UNSUPPORTED) { if (!P->why) P->why = S->why ? S->why : "subshell"; if (!P->why_arg.p) P->why_arg = S->why_arg; }
+    A->n = mark;
+    return st;
+}

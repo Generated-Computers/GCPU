@@ -102,12 +102,13 @@ These changes are in the development tree. They land on `main` after one integra
 - **Effect on the benchmark:** replaying the declined calls, build 3 drops from 103 to 30 and build 4 from 64 to 22.
   Build 4 would then run about 99.3% of tool calls on the GPU.
 - **Still declined:**
-  - Some `tar` options (`--transform`, `--mtime`).
-  - `sh -c` inside `xargs` or `find -exec`.
   - `free`, `df`, `ulimit` and `ln -s`.
 - **Newly added on `main`:**
   - `declare -A` / `local -A` (associative arrays with exact bash 5.0 FNV-1a bucket order), `a=([k]=v ...)`, `a[k]=v`,
     `a[k]+=v`, `unset "a[k]"`, `${!a[@]}` / `${!arr[@]}`, and arithmetic reads `$(( a[k] ))`.
+  - `tar --mtime=@EPOCH` and `tar --transform='s<d>^<d><prefix><d>'` (in GPU-only mode).
+  - `sh -c` / `bash -c` inside `xargs`, `find -exec` (`\;` and `+`), and `timeout`.
+  - Parallel `-dc` CUDA separate compilation for `awk`, `jq`, and `git` (`sh_gpu_test` 43m → 3.5m; `libsbx_agentd.so` 54m → 3.8m).
 
 ### Network on the GPU
 

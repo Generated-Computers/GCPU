@@ -986,6 +986,16 @@ declare -A a; k=mykey; a[$k]=42; echo "${a[$k]} $(( a[$k] + 8 ))"
 #---
 f() { local -A m; m[a]=7; echo "${m[a]}"; }; f; echo "${m[a]:-unset}"
 #---
+printf "a\nb\nc\n" | xargs -I{} sh -c 'echo item={}'
+#---
+printf "foo bar baz\n" | xargs sh -c 'for x; do echo got:$x; done' _
+#---
+find src -type f -exec sh -c 'echo file=$1' _ {} \; | sort
+#---
+find src -type f -exec sh -c 'echo count=$#' _ {} +
+#---
+timeout 5 bash -c 'echo ok:$1' _ hello
+#---
 export A=1 B; echo $A
 #---
 unset nothere; echo ok

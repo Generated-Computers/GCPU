@@ -415,10 +415,10 @@ SBX_HD static SBX_NOINLINE bool find_prim(SbxSh *S, SbxFind *F, const uint8_t *r
             return true;
         }
         if (F->skip) return true;
-        // -exec cmd ... \; : only commands that leave the tree alone
+        // -exec cmd ... \; : only commands that leave the tree alone (or sh/bash -c)
         static const char *ro[] = {"grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "echo", "basename", "dirname", "ls", "md5sum", "sha256sum", "printf",
                                    "stat", "file", "xxd", "od", "jq", "cut", "sort", "uniq", "nl", "rev", "tac", "base64", "comm", "realpath", "readlink",
-                                   "test", "[", "true", "false", "zcat", "diff", "cmp"};
+                                   "test", "[", "true", "false", "zcat", "diff", "cmp", "sh", "bash", "/bin/sh", "/bin/bash"};
         bool ok = false;
         for (unsigned k = 0; k < sizeof(ro) / sizeof(ro[0]); k++) if (sbx_eqs(F->t[s0].p, F->t[s0].n, ro[k])) ok = true;
         if (!ok) { *bad = true; S->why = "find -exec ... \\; of this command"; return false; }
@@ -1672,6 +1672,7 @@ SBX_HD static SBX_NOINLINE int bi_diffcmp(SbxSh *S, int argc, SbxArg *av, SbxIO 
         return SBX_UNSUPPORTED;
 }
 
+SBX_HD static SBX_NOINLINE int bi_subsh_c(SbxSh *P, int argc, SbxArg *av, SbxIO *io);   // sbx_tools2b.h
 SBX_HD static SBX_NOINLINE int sh_run_argv(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
     if (argc == 0) return 0;
     const SbxArg &c = av[0];
@@ -1781,6 +1782,9 @@ SBX_HD static SBX_NOINLINE int sh_run_argv(SbxSh *S, int argc, SbxArg *av, SbxIO
         if (i + 1 >= argc) { S->why = "timeout form"; return SBX_UNSUPPORTED; }
         return sh_run_argv(S, argc - i - 1, av + i + 1, io);
     }
+    // sh -c / bash -c invoked via xargs, find -exec, or timeout
+    if ((is("sh") || is("bash") || is("/bin/sh") || is("/bin/bash")) && argc >= 3 && sbx_eqs(av[1].p, av[1].n, "-c"))
+        return bi_subsh_c(S, argc, av, io);
     // git: native GPU git (sbx_git.h); never declines (unsupported forms answer "not available on this GPU system")
     if (is("git") || is("/usr/bin/git")) return bi_git(S, argc, av, io);
     // python3: CPython 3.12 on the GPU (agentd's pyvm: SBX_PY_RUN); declined where it is not available
