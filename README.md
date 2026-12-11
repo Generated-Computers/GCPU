@@ -6,7 +6,7 @@
 <h1 align="center">GCPU</h1>
 
 <p align="center">
-  <b>An operating system that runs on the GPU.</b><br>
+  <b>An operating system for agents that lives on the GPU.</b><br>
   The model, scheduler, agents, file systems, shell, <code>git</code>, and <code>python3</code> all run inside one
   resident CUDA graph. The CPU only boots it.
 </p>
