@@ -51,7 +51,7 @@ GPU → HTTP → Python serving loop → orchestrator → container → disk →
 An agent makes this trip on every turn, hundreds of times per task. Each trip delays the next token, keeps CPU cores and
 containers busy, and leaves your data in plaintext in host memory.
 
-**We didn't make the trip faster. We removed it.**
+**GCPU removes this trip entirely.**
 
 GCPU rebuilds the computer inside the GPU. The scheduler, the agent's memory, its files, its shell and its tools all live
 there. The CPU starts everything up and is then put to sleep, while the agents keep working.
