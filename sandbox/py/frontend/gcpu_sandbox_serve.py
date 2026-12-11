@@ -24,20 +24,22 @@ for _p in (HERE, SBX_PY):
         sys.path.insert(0, _p)
 
 
-def create_sandbox_app(gpu_id=0, api_keys=None, ino_cap=4096, data_mib=16, arena_mib=16, max_total=128):
+def create_sandbox_app(gpu_id=0, api_keys=None, ino_cap=4096, data_mib=16, arena_mib=16, max_total=128,
+                       python_cubin=None, python_usr=None, python_slots=1):
     from fastapi import FastAPI
     from auth import AuthRegistry
     from sandbox_api import SandboxService, mount_sandbox_routes
 
     app = FastAPI(title="GCPU GPU Sandbox & Enclave", docs_url=None, redoc_url=None, openapi_url=None)
     auth = AuthRegistry(api_keys)
-    svc = SandboxService(gpu_id=gpu_id, ino_cap=ino_cap, data_mib=data_mib, arena_mib=arena_mib, max_total=max_total)
+    svc = SandboxService(gpu_id=gpu_id, ino_cap=ino_cap, data_mib=data_mib, arena_mib=arena_mib, max_total=max_total,
+                         python_cubin=python_cubin, python_usr=python_usr, python_slots=python_slots)
     mount_sandbox_routes(app, svc, auth, gpu_index=gpu_id)
 
     @app.get("/health")
     async def health():
         return {"ok": True, "gpu": gpu_id, "sessions": len(svc.sessions), "aead_selftest": svc.selftest_ok,
-                "auth_enabled": auth.enabled}
+                "gpu_python3": svc.python_enabled, "auth_enabled": auth.enabled}
 
     app.state.sandbox_svc = svc
     app.state.auth = auth
@@ -54,15 +56,22 @@ def main(argv=None):
     ap.add_argument("--data-mib", type=int, default=16, help="VRAM workspace size per session (MiB)")
     ap.add_argument("--arena-mib", type=int, default=16, help="VRAM scratch arena per session (MiB)")
     ap.add_argument("--max-sessions", type=int, default=128)
+    ap.add_argument("--python-cubin", default=os.environ.get("AGENTD_PYTHON_NATIVE"),
+                    help="path to native nvptx64 CPython cubin (enables GPU python3 + sqlite3)")
+    ap.add_argument("--python-usr", default=os.environ.get("AGENTD_NPY_USR"),
+                    help="path to CPython /usr directory for native GPU python3")
+    ap.add_argument("--python-slots", type=int, default=1, help="concurrent native GPU python3 slots")
     a = ap.parse_args(argv)
 
     os.environ["CUDA_VISIBLE_DEVICES"] = str(a.gpu)
     import uvicorn
     app = create_sandbox_app(gpu_id=0, api_keys=a.api_keys, data_mib=a.data_mib, arena_mib=a.arena_mib,
-                             max_total=a.max_sessions)
+                             max_total=a.max_sessions, python_cubin=a.python_cubin, python_usr=a.python_usr,
+                             python_slots=a.python_slots)
     try:
         print(f"GCPU_SANDBOX_READY url=http://{a.host}:{a.port} gpu={a.gpu} auth={app.state.auth.enabled} "
-              f"aead_selftest={app.state.sandbox_svc.selftest_ok}", flush=True)
+              f"python3={app.state.sandbox_svc.python_enabled} aead_selftest={app.state.sandbox_svc.selftest_ok}",
+              flush=True)
         uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
     finally:
         app.state.sandbox_svc.close_all()

@@ -45,7 +45,7 @@ struct NSlotH {  // == gcpu_rt.cpp NSlot
     uint64_t calls, restore_ns;
     uint32_t go, arrived, done, stop_all, call_brk, dead;
 };
-struct Mod { CUmodule m; CUfunction entry, serve; CUdeviceptr ctl, slot; };
+struct Mod { CUmodule m; CUfunction entry, serve; CUdeviceptr ctl, slot; CUstream serve_st; };
 
 PyCtl *g_dctl = nullptr;
 std::vector<Mod> g_mods;
@@ -271,6 +271,7 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
         uint32_t mlow = 0; NCK(cuMemcpyDtoH(&mlow, (CUdeviceptr)J.kmem + rv::lx::K_MLOW, 4));
         S.lo_end = (c.brk + 4095) & ~4095u; S.hi_start = mlow & ~4095u; S.snap_brk = c.brk;
         NCK(cuMemAlloc(&M.slot, sizeof S)); NCK(cuMemcpyHtoD(M.slot, &S, sizeof S));
+        NCK(cuStreamCreate(&M.serve_st, CU_STREAM_NON_BLOCKING));
         if (k == 0)
             fprintf(stderr, "npyvm: zygote: brk %.1f MiB, mmap region %.1f MiB, %zu globals %.1f MiB, INIT %.2f s\n",
                     (c.brk - c.brk_lo) / 1048576.0, (H.ram_size - S.hi_start) / 1048576.0, gl.size(), gbytes / 1048576.0,
@@ -309,7 +310,7 @@ extern "C" int pyvm_launch(void *) {
     if (!g_dctl || g_mps) return 0;   // MPS sidecar already running in its isolated context
     for (auto &M : g_mods) {
         void *args[] = {&M.slot};
-        if (cuLaunchKernel(M.serve, 1, 1, 1, kThreads, 1, 1, 0, g_stream, args, nullptr) != CUDA_SUCCESS) return -1;
+        if (cuLaunchKernel(M.serve, 1, 1, 1, kThreads, 1, 1, 0, M.serve_st, args, nullptr) != CUDA_SUCCESS) return -1;
     }
     return 0;
 }
@@ -326,4 +327,9 @@ extern "C" void pyvm_stop() {
     }
     uint32_t one = 1;
     cuMemcpyHtoDAsync((CUdeviceptr)g_dctl + offsetof(PyCtl, stop), &one, 4, g_stream);
+    cuStreamSynchronize(g_stream);
+    for (auto &M : g_mods) {
+        if (M.serve_st) { cuStreamSynchronize(M.serve_st); cuStreamDestroy(M.serve_st); M.serve_st = nullptr; }
+    }
+    g_dctl = nullptr;
 }

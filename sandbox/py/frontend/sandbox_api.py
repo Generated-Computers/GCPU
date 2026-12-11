@@ -35,6 +35,12 @@ class GpuSandboxLib:
 
         L.sbx_gpu_init.argtypes = [ctypes.c_int]
         L.sbx_gpu_init.restype = ctypes.c_int
+        L.sbx_gpu_init_python.argtypes = [ctypes.c_char_p, ctypes.c_char_p, u32, u64]
+        L.sbx_gpu_init_python.restype = ctypes.c_int
+        L.sbx_gpu_python_enabled.argtypes = []
+        L.sbx_gpu_python_enabled.restype = ctypes.c_int
+        L.sbx_gpu_shutdown.argtypes = []
+        L.sbx_gpu_shutdown.restype = None
         L.sbx_cc_selftest.argtypes = []
         L.sbx_cc_selftest.restype = ctypes.c_int
         L.sbx_gpu_create.argtypes = [u32, u64, u64]
@@ -81,7 +87,8 @@ class SessionRecord:
 class SandboxService:
     """Multi-tenant manager of live GPU VRAM sandbox sessions."""
 
-    def __init__(self, gpu_id=0, ino_cap=4096, data_mib=16, arena_mib=16, max_total=128):
+    def __init__(self, gpu_id=0, ino_cap=4096, data_mib=16, arena_mib=16, max_total=128,
+                 python_cubin=None, python_usr=None, python_slots=1, python_budget=400_000_000):
         self.gpu_id = int(gpu_id)
         self.ino_cap = int(ino_cap)
         self.data_cap = int(data_mib) << 20
@@ -92,6 +99,16 @@ class SandboxService:
         if rc != 0:
             raise RuntimeError(f"sbx_gpu_init({gpu_id}) failed: {rc}")
         self.selftest_ok = (self.lib.L.sbx_cc_selftest() == 0)
+        cubin = python_cubin or os.environ.get("AGENTD_PYTHON_NATIVE")
+        usr = python_usr or os.environ.get("AGENTD_NPY_USR")
+        self.python_enabled = False
+        if cubin and usr:
+            prc = self.lib.L.sbx_gpu_init_python(
+                cubin.encode("utf-8"), usr.encode("utf-8"), int(python_slots), int(python_budget)
+            )
+            if prc != 0:
+                raise RuntimeError(f"sbx_gpu_init_python({cubin!r}, {usr!r}) failed: {prc}")
+            self.python_enabled = (self.lib.L.sbx_gpu_python_enabled() == 1)
         self.sessions = {}
         self._lock = threading.Lock()
         self._out_cap = 4 << 20
@@ -169,8 +186,11 @@ class SandboxService:
             wall_ms=round((time.monotonic() - t0) * 1000.0, 3),
         )
 
-    def put_file(self, rec: SessionRecord, path: str, data: bytes):
-        pb = ("/workspace/" + path.lstrip("/")).encode("utf-8")
+    def put_file(self, rec: SessionRecord, path: str, data):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        full = path if path.startswith(("/workspace/", "/tmp/")) else ("/workspace/" + path.lstrip("/"))
+        pb = full.encode("utf-8")
         rc = self.lib.L.sbx_gpu_put(rec.handle, pb, len(pb), data, len(data))
         if rc != 0:
             raise SandboxError(f"failed to write {path!r} (rc={rc})", 400)
@@ -307,6 +327,7 @@ class SandboxService:
             for rec in order:
                 self.lib.L.sbx_gpu_destroy(rec.handle)
             self.sessions.clear()
+        self.lib.L.sbx_gpu_shutdown()
 
 
 def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
@@ -328,6 +349,7 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
             return err(401, "missing or invalid API key")
         st = cc_attest.gpu_cc_status(gpu_index)
         st["gpu_aead_selftest"] = "pass" if svc.selftest_ok else "fail"
+        st["gpu_python3"] = svc.python_enabled
         return st
 
     @app.post("/v1/sandbox/sessions")
@@ -386,6 +408,26 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
             rec = svc.get(p.tenant, sid, admin=p.admin)
             files = svc.export_files(rec)
             return {"files": {k: v.decode("utf-8", "replace") for k, v in sorted(files.items())}}
+        except SandboxError as ex:
+            return err(ex.code, str(ex))
+
+    @app.post("/v1/sandbox/sessions/{sid}/files")
+    async def sbx_put_files(sid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        body = await request.json()
+        files = body.get("files")
+        if not isinstance(files, dict):
+            if "path" in body and "content" in body:
+                files = {body["path"]: body["content"]}
+            else:
+                return err(400, "missing 'files' dict or ('path', 'content')")
+        try:
+            rec = svc.get(p.tenant, sid, admin=p.admin)
+            for path, content in files.items():
+                svc.put_file(rec, path, content)
+            return {"ok": True, "count": len(files)}
         except SandboxError as ex:
             return err(ex.code, str(ex))
 

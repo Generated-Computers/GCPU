@@ -1,0 +1,25 @@
+{
+  "gpu": "NVIDIA A100-SXM4-80GB",
+  "repo_files": 64,
+  "repo_kib": 248.2,
+  "branches": 32,
+  "host_isolation": "bwrap (Linux ns)",
+  "gpu_python3": true,
+  "exec_gpu_plain_us": 501.8,
+  "exec_wall_plain_ms": 0.752,
+  "exec_gpu_encrypted_us": 536.6,
+  "exec_wall_encrypted_ms": 0.783,
+  "exec_host_ms": 78.334,
+  "fork_gpu_per_branch_us": 15.36,
+  "fork_gcpu_api_total_ms": 14.69,
+  "fork_host_copy_total_ms": 168.88,
+  "fork_git_worktree_total_ms": 1885.43,
+  "edit_diff_gcpu_total_ms": 299.47,
+  "edit_diff_host_total_ms": 4356.52,
+  "cow_256_128mib": "1 -> 256 parallel VRAM fork:   0.008 ms total (0.03 us/branch), branch0 overlay=30 B (base=134217759 B)",
+  "python3": {
+    "gpu_plain_ms": 83.47,
+    "gpu_encrypted_ms": 83.54,
+    "host_ms": 98.06
+  }
+}

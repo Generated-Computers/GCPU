@@ -17,10 +17,120 @@
 #include <mutex>
 #include <vector>
 
+struct SbxSh; struct SbxArg; struct SbxIO;
+__device__ int sbx_gpu_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io);
+#define SBX_PY_RUN(S, argc, av, io) sbx_gpu_py_run(S, argc, av, io)
+
 #include "sbx_sh_exec.h"
 #include "sbx_net_crypto.h"
+#include "pyvm.h"
+extern "C" void pyvm_stop();
+
+__device__ PyCtl *g_sbx_py = nullptr;
 
 namespace {
+
+__device__ __forceinline__ uint32_t sbx_ld_acq(const uint32_t *p) {
+    uint32_t v; asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
+}
+__device__ __forceinline__ void sbx_st_rel(uint32_t *p, uint32_t v) {
+    asm volatile("st.release.gpu.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+__device__ __forceinline__ uint32_t sbx_ld_acq_sys(const uint32_t *p) {
+    uint32_t v; asm volatile("ld.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
+}
+__device__ __forceinline__ void sbx_st_rel_sys(uint32_t *p, uint32_t v) {
+    asm volatile("st.release.sys.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+__device__ __forceinline__ uint32_t sbx_cas_acq(uint32_t *p, uint32_t exp, uint32_t val) {
+    uint32_t old; asm volatile("atom.acquire.gpu.cas.b32 %0, [%1], %2, %3;" : "=r"(old) : "l"(p), "r"(exp), "r"(val) : "memory"); return old;
+}
+
+__device__ __noinline__ bool sbx_py_commit(SbxVfs *V, SbxArena *A, const PyJob *J) {
+    namespace lx = rv::lx;
+    uint8_t *rel = sbx_tmp(A, SBX_PATH_MAX);
+    bool ok = true;
+    for (int pass = 0; pass < 2; pass++)
+        for (uint32_t i = 0; i < lx::NOVL; i++) {
+            const uint8_t *e = J->kmem + lx::ov(i);
+            const uint32_t fl = *(const uint32_t *)(e + lx::OF_FLAGS), pl = *(const uint32_t *)(e + lx::OF_PLEN);
+            if (!(fl & lx::OV_USED) || ((fl & lx::OV_DIR) && !(fl & lx::OV_WHITEOUT)) != (pass == 0)) continue;
+            const uint8_t *p = e + lx::OF_PATH;
+            int rn = -1;
+            if (pl > 11 && sbx_eq(p, 11, (const uint8_t *)"/workspace/", 11)) {
+                rn = (int)pl - 11; for (int k = 0; k < rn; k++) rel[k] = p[11 + k];
+            } else if (pl > 5 && sbx_eq(p, 5, (const uint8_t *)"/tmp/", 5)) {
+                rel[0] = SBX_TMP_MARK; for (uint32_t k = 1; k < pl; k++) rel[k] = p[k]; rn = (int)pl;
+            }
+            if (rn <= 0) continue;
+            if (fl & lx::OV_WHITEOUT) {
+                int idx = sbx_vfs_lookup(V, rel, (uint32_t)rn);
+                if (idx >= 0) sbx_vfs_unlink(V, idx);
+            } else if (fl & lx::OV_DIR) {
+                if (sbx_vfs_lookup(V, rel, (uint32_t)rn) < 0 && sbx_vfs_parents(V, rel, (uint32_t)rn)) sbx_vfs_get(V, rel, (uint32_t)rn, true);
+            } else {
+                const uint32_t addr = *(const uint32_t *)(e + lx::OF_ADDR), size = *(const uint32_t *)(e + lx::OF_SIZE);
+                if (sbx_vfs_write(V, rel, (uint32_t)rn, addr ? J->ram + addr : rel, addr ? size : 0) == -1) ok = false;
+            }
+        }
+    return ok;
+}
+
+__device__ __noinline__ void sbx_py_pack_ws(const SbxVfs *V, uint8_t *buf, uint32_t cap) {
+    if (cap < 8) return;
+    uint32_t o = 4, n = 0;
+    for (uint32_t i = 0; i < V->n_ino; i++) {
+        const SbxInode &I = V->ino[i];
+        if ((I.flags & (SBX_I_USED | SBX_I_DEAD)) != SBX_I_USED) continue;
+        const uint32_t pl = I.path_len, dl = (I.flags & SBX_I_DIR) ? 0u : I.size;
+        if (o + 12u + pl + dl > cap) break;
+        const uint32_t fl = (I.flags & SBX_I_DIR) ? SBX_I_DIR : 0u;
+        nc_putle32(buf + o, fl); o += 4;
+        nc_putle32(buf + o, pl); o += 4;
+        nc_cpy(buf + o, V->paths + I.path_off, pl); o += pl;
+        nc_putle32(buf + o, dl); o += 4;
+        if (dl) { nc_cpy(buf + o, sbx_vfs_data(V, (int)i), dl); o += dl; }
+        n++;
+    }
+    nc_putle32(buf, n);
+}
+
+__device__ __noinline__ bool sbx_py_commit_mps(SbxVfs *V, SbxArena *A, const uint8_t *buf, uint32_t cap) {
+    namespace lx = rv::lx;
+    if (cap < 4) return true;
+    const uint32_t n = nc_le32(buf);
+    uint8_t *rel = sbx_tmp(A, SBX_PATH_MAX);
+    bool ok = true;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t o = 4;
+        for (uint32_t i = 0; i < n && o + 12 <= cap; i++) {
+            const uint32_t fl = nc_le32(buf + o); o += 4;
+            const uint32_t pl = nc_le32(buf + o); o += 4;
+            if (o + pl + 4 > cap) break;
+            const uint8_t *p = buf + o; o += pl;
+            const uint32_t dl = nc_le32(buf + o); o += 4;
+            if (o + dl > cap) break;
+            const uint8_t *d = buf + o; o += dl;
+            if (((fl & lx::OV_DIR) && !(fl & lx::OV_WHITEOUT)) != (pass == 0)) continue;
+            int rn = -1;
+            if (pl > 11 && sbx_eq(p, 11, (const uint8_t *)"/workspace/", 11)) {
+                rn = (int)pl - 11; for (int k = 0; k < rn && k < SBX_PATH_MAX; k++) rel[k] = p[11 + k];
+            } else if (pl > 5 && sbx_eq(p, 5, (const uint8_t *)"/tmp/", 5)) {
+                rel[0] = SBX_TMP_MARK; for (uint32_t k = 1; k < pl && k < SBX_PATH_MAX; k++) rel[k] = p[k]; rn = (int)pl;
+            }
+            if (rn <= 0 || rn >= SBX_PATH_MAX) continue;
+            if (fl & lx::OV_WHITEOUT) {
+                int idx = sbx_vfs_lookup(V, rel, (uint32_t)rn);
+                if (idx >= 0) sbx_vfs_unlink(V, idx);
+            } else if (fl & lx::OV_DIR) {
+                if (sbx_vfs_lookup(V, rel, (uint32_t)rn) < 0 && sbx_vfs_parents(V, rel, (uint32_t)rn)) sbx_vfs_get(V, rel, (uint32_t)rn, true);
+            } else {
+                if (sbx_vfs_write(V, rel, (uint32_t)rn, dl ? d : rel, dl) == -1) ok = false;
+            }
+        }
+    }
+    return ok;
+}
 
 constexpr uint32_t kMaxInBuf  = 4u << 20;   // 4 MiB max sealed command/file upload
 constexpr uint32_t kMaxOutBuf = 4u << 20;   // 4 MiB max stdout/stderr output
@@ -68,7 +178,9 @@ struct GpuSession {
 
 std::mutex g_init_mu;
 bool g_inited = false;
+bool g_py_inited = false;
 NetRng *g_drbg_dev = nullptr;
+cudaStream_t g_util_stream = nullptr;
 
 __device__ __forceinline__ uint64_t now_ns() {
     uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t;
@@ -80,12 +192,12 @@ __device__ static inline void make_nonce(uint8_t out12[12], uint8_t dir, uint64_
 }
 
 __global__ void k_seed_drbg(NetRng *r, const uint8_t *seed32) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) rng_seed(r, seed32);
+    if (threadIdx.x == 0 && blockIdx.x == 0 && r) rng_seed(r, seed32);
 }
 
 __global__ void k_init_session(GpuSessionDev *S, uint8_t *vfs_slab, uint32_t ino_cap, uint64_t data_cap,
                                uint8_t *arena_mem, uint64_t arena_cap, uint8_t *out_mem) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
     memset(&S->V, 0, sizeof(SbxVfs));
     uint32_t hcap = 1; while (hcap < 2 * ino_cap) hcap <<= 1;
     uint32_t pcap = ino_cap * 128u;
@@ -106,6 +218,7 @@ __global__ void k_init_session(GpuSessionDev *S, uint8_t *vfs_slab, uint32_t ino
 __global__ void k_fork_cow(GpuSessionDev *dst, const GpuSessionDev *src, uint8_t *vfs_slab,
                            uint32_t ino_cap, uint64_t data_cap, uint8_t *arena_mem, uint64_t arena_cap,
                            uint8_t *out_mem) {
+    if (!dst || !src) return;
     const uint64_t t0 = now_ns();
     if (threadIdx.x == 0) {
         memset(&dst->V, 0, sizeof(SbxVfs));
@@ -155,7 +268,7 @@ __device__ static int exec_sh_internal(GpuSessionDev *S, const uint8_t *cmd, uin
 }
 
 __global__ void k_exec(GpuSessionDev *S, const uint8_t *cmd, uint32_t cmd_len) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
     const uint64_t t0 = now_ns();
     S->exit_out = exec_sh_internal(S, cmd, cmd_len);
     S->out_len = S->out.n;
@@ -163,7 +276,7 @@ __global__ void k_exec(GpuSessionDev *S, const uint8_t *cmd, uint32_t cmd_len) {
 }
 
 __global__ void k_put_file(GpuSessionDev *S, const uint8_t *path, uint32_t plen, const uint8_t *data, uint32_t dlen) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
     S->A.n = 0;
     uint8_t *rel = sbx_tmp(&S->A, SBX_PATH_MAX);
     int r = sbx_path_norm((const uint8_t *)"", 0, path, plen, rel);
@@ -173,7 +286,7 @@ __global__ void k_put_file(GpuSessionDev *S, const uint8_t *path, uint32_t plen,
 }
 
 __global__ void k_del_file(GpuSessionDev *S, const uint8_t *path, uint32_t plen) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
     S->A.n = 0;
     uint8_t *rel = sbx_tmp(&S->A, SBX_PATH_MAX);
     int r = sbx_path_norm((const uint8_t *)"", 0, path, plen, rel);
@@ -186,7 +299,7 @@ __global__ void k_del_file(GpuSessionDev *S, const uint8_t *path, uint32_t plen)
 
 // Export all live /workspace files into io_out as: [u32 nfiles] then [u32 plen][path][u32 dlen][data]...
 __global__ void k_export_files(GpuSessionDev *S, uint8_t *out_buf, uint32_t cap) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
     const SbxVfs *V = &S->V;
     uint32_t o = 4, nf = 0;
     for (uint32_t i = 0; i < V->n_ino; i++) {
@@ -210,7 +323,7 @@ __global__ void k_export_files(GpuSessionDev *S, uint8_t *out_buf, uint32_t cap)
 // ---- Confidential Computing Enclave Kernels (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 inside GPU HBM)
 
 __global__ void k_cc_handshake(GpuSessionDev *S, NetRng *drbg, const uint8_t *client_pub32, uint8_t *out48) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
     uint8_t priv[32], pub[32], shared[32], salt[16], prk[32];
     rng_bytes(drbg, priv, 32);
     rng_bytes(drbg, salt, 16);
@@ -233,7 +346,7 @@ __global__ void k_cc_handshake(GpuSessionDev *S, NetRng *drbg, const uint8_t *cl
 
 __global__ void k_cc_exec_sealed(GpuSessionDev *S, uint64_t seq, const uint8_t *ct_in, uint32_t ct_len,
                                  const uint8_t *tag_in16, uint8_t *pt_buf, uint8_t *ct_out) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
     const uint64_t t0 = now_ns();
     if (!S->cc.ready || seq == 0 || seq <= S->cc.last_seq_in || ct_len > kMaxInBuf) {
         S->status_out = 2; return;
@@ -271,7 +384,7 @@ __global__ void k_cc_exec_sealed(GpuSessionDev *S, uint64_t seq, const uint8_t *
 // Sealed file upload: plaintext = [u32 path_len][path][u32 data_len][data]
 __global__ void k_cc_put_sealed(GpuSessionDev *S, uint64_t seq, const uint8_t *ct_in, uint32_t ct_len,
                                 const uint8_t *tag_in16, uint8_t *pt_buf) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
     if (!S->cc.ready || seq == 0 || seq <= S->cc.last_seq_in || ct_len < 8 || ct_len > kMaxInBuf) {
         S->status_out = 2; return;
     }
@@ -299,7 +412,7 @@ __global__ void k_cc_put_sealed(GpuSessionDev *S, uint64_t seq, const uint8_t *c
 // Sealed file read: plaintext path -> encrypted [i32 found][file bytes]
 __global__ void k_cc_read_sealed(GpuSessionDev *S, uint64_t seq, const uint8_t *ct_in, uint32_t ct_len,
                                  const uint8_t *tag_in16, uint8_t *pt_buf, uint8_t *ct_out) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
     if (!S->cc.ready || seq == 0 || seq <= S->cc.last_seq_in || ct_len > SBX_PATH_MAX) {
         S->status_out = 2; return;
     }
@@ -335,7 +448,7 @@ __global__ void k_cc_read_sealed(GpuSessionDev *S, uint64_t seq, const uint8_t *
 }
 
 __global__ void k_wipe_cc(GpuSessionDev *S) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) nc_zero(&S->cc, sizeof(CcState));
+    if (threadIdx.x == 0 && blockIdx.x == 0 && S) nc_zero(&S->cc, sizeof(CcState));
 }
 
 // Official RFC 8439 §2.8.2 ChaCha20-Poly1305 + RFC 7748 §6.1 X25519 self-test running on the GPU
@@ -387,21 +500,22 @@ GpuSession *alloc_session_mem(uint32_t ino_cap, uint64_t data_cap, uint64_t aren
     memset(&s->dev, 0, sizeof(GpuSession) - sizeof(std::mutex));
     s->ino_cap = ino_cap; s->data_cap = data_cap; s->arena_cap = arena_cap;
     size_t vbytes = vfs_slab_bytes(ino_cap, data_cap);
-    if (cudaMalloc(&s->dev, sizeof(GpuSessionDev)) != cudaSuccess ||
-        cudaMalloc(&s->vfs_slab, vbytes) != cudaSuccess ||
-        cudaMalloc(&s->arena_mem, arena_cap + SBX_ARENA_RESERVE) != cudaSuccess ||
-        cudaMalloc(&s->out_mem, kMaxOutBuf) != cudaSuccess ||
-        cudaMalloc(&s->io_in, kMaxInBuf + 32) != cudaSuccess ||
-        cudaMalloc(&s->io_out, kMaxOutBuf + 32) != cudaSuccess ||
-        cudaMalloc(&s->pt_scratch, kMaxOutBuf + 32) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking) != cudaSuccess) {
-        if (s->dev) cudaFree(s->dev);
-        if (s->vfs_slab) cudaFree(s->vfs_slab);
-        if (s->arena_mem) cudaFree(s->arena_mem);
-        if (s->out_mem) cudaFree(s->out_mem);
-        if (s->io_in) cudaFree(s->io_in);
-        if (s->io_out) cudaFree(s->io_out);
-        if (s->pt_scratch) cudaFree(s->pt_scratch);
+    if (cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaMallocAsync(&s->dev, sizeof(GpuSessionDev), s->stream) != cudaSuccess ||
+        cudaMallocAsync(&s->vfs_slab, vbytes, s->stream) != cudaSuccess ||
+        cudaMallocAsync(&s->arena_mem, arena_cap + SBX_ARENA_RESERVE, s->stream) != cudaSuccess ||
+        cudaMallocAsync(&s->out_mem, kMaxOutBuf, s->stream) != cudaSuccess ||
+        cudaMallocAsync(&s->io_in, kMaxInBuf + 32, s->stream) != cudaSuccess ||
+        cudaMallocAsync(&s->io_out, kMaxOutBuf + 32, s->stream) != cudaSuccess ||
+        cudaMallocAsync(&s->pt_scratch, kMaxOutBuf + 32, s->stream) != cudaSuccess) {
+        if (s->dev) cudaFreeAsync(s->dev, s->stream);
+        if (s->vfs_slab) cudaFreeAsync(s->vfs_slab, s->stream);
+        if (s->arena_mem) cudaFreeAsync(s->arena_mem, s->stream);
+        if (s->out_mem) cudaFreeAsync(s->out_mem, s->stream);
+        if (s->io_in) cudaFreeAsync(s->io_in, s->stream);
+        if (s->io_out) cudaFreeAsync(s->io_out, s->stream);
+        if (s->pt_scratch) cudaFreeAsync(s->pt_scratch, s->stream);
+        if (s->stream) { cudaStreamSynchronize(s->stream); cudaStreamDestroy(s->stream); }
         delete s;
         return nullptr;
     }
@@ -409,37 +523,196 @@ GpuSession *alloc_session_mem(uint32_t ino_cap, uint64_t data_cap, uint64_t aren
     return s;
 }
 
+void warmup_sandbox_kernels() {
+    // Force-load every CUfunction in this module BEFORE persistent gcpu_serve launches (CUDA 12 lazy-load safety).
+    k_init_session<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, 0, 0, nullptr, 0, nullptr);
+    k_fork_cow<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, nullptr, 0, 0, nullptr, 0, nullptr);
+    k_exec<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, 0);
+    k_put_file<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, 0, nullptr, 0);
+    k_del_file<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, 0);
+    k_export_files<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, 0);
+    k_cc_handshake<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, nullptr, nullptr);
+    k_cc_exec_sealed<<<1, 1, 0, g_util_stream>>>(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr);
+    k_cc_put_sealed<<<1, 1, 0, g_util_stream>>>(nullptr, 0, nullptr, 0, nullptr, nullptr);
+    k_cc_read_sealed<<<1, 1, 0, g_util_stream>>>(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr);
+    k_wipe_cc<<<1, 1, 0, g_util_stream>>>(nullptr);
+    cudaStreamSynchronize(g_util_stream);
+}
+
 }  // namespace
+
+// Flatten a CoW VFS child in-place before handing &S->V to an in-process python3 cubin (guarantees
+// compatibility with prebuilt python_sql.cubin while keeping fork() O(1) CoW and parent untouched).
+__device__ __noinline__ void sbx_vfs_flatten_cow(SbxVfs *V) {
+    if (!V->base_data || !V->base_data_len) return;
+    const uint64_t blen = V->base_data_len;
+    const uint64_t cused = V->data_used;
+    uint64_t blive = 0;
+    for (uint32_t i = 0; i < V->n_ino; i++) {
+        const SbxInode &I = V->ino[i];
+        if ((I.flags & (SBX_I_USED | SBX_I_DEAD | SBX_I_DIR)) == SBX_I_USED && I.data_off < blen)
+            blive += I.size;
+    }
+    if (blive + cused > V->data_cap) return;
+    // Shift child-written bytes up to [blive, blive + cused) backwards to handle overlap cleanly.
+    for (uint64_t k = cused; k > 0; k--) V->data[blive + k - 1] = V->data[k - 1];
+    uint64_t pos = 0;
+    for (uint32_t i = 0; i < V->n_ino; i++) {
+        SbxInode &I = V->ino[i];
+        if ((I.flags & (SBX_I_USED | SBX_I_DEAD | SBX_I_DIR)) != SBX_I_USED) continue;
+        if (I.data_off < blen) {
+            if (I.size) nc_cpy(V->data + pos, V->base_data + I.data_off, I.size);
+            I.data_off = pos;
+            pos += I.size;
+        } else {
+            I.data_off = blive + (I.data_off - blen);
+        }
+    }
+    V->data_used = blive + cused;
+    V->base_data = nullptr;
+    V->base_data_len = 0;
+}
+
+__device__ __noinline__ int sbx_gpu_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+    PyCtl *c = g_sbx_py;
+    if (!c) { S->why = "python3 is not installed on this GPU system"; S->why_arg = av[0]; return SBX_UNSUPPORTED; }
+    SbxCtx *C = S->C;
+    if (!sh_flush_all(S)) return SBX_UNSUPPORTED;
+    PyJob *J = nullptr;
+    for (;;) {
+        for (uint32_t k = 0; k < c->nslots && !J; k++)
+            if (*(volatile uint32_t *)&c->jobs[k].state == PJ_FREE && sbx_cas_acq(&c->jobs[k].state, PJ_FREE, PJ_SETUP) == PJ_FREE)
+                J = &c->jobs[k];
+        if (J) break;
+        __nanosleep(200000);
+    }
+    uint8_t *q = J->reqbuf; uint32_t n = 0; const uint32_t cap = J->reqcap - 16;
+    auto put = [&](const uint8_t *p, uint32_t m) { for (uint32_t k = 0; k < m && n < cap; k++) q[n++] = p[k]; };
+    auto puts_ = [&](const char *t) { put((const uint8_t *)t, sbx_strlen(t)); };
+    if (S->ncwd && S->cwd[0] == SBX_TMP_MARK) { puts_("/"); put(S->cwd + 1, S->ncwd - 1); }
+    else { puts_("/workspace"); if (S->ncwd && !SBX_RESERVED(S->cwd[0])) { puts_("/"); put(S->cwd, S->ncwd); } }
+    q[n++] = 0;
+    uint8_t num[12]; uint32_t nn; sh_utoa(argc, num, &nn); put(num, nn); q[n++] = 0;
+    for (int i = 0; i < argc; i++) { put(av[i].p, av[i].n); q[n++] = 0; }
+    for (int i = 0; i < S->nvar; i++) {
+        const ShVar &v = S->var[i];
+        if (!(v.flags & SHV_EXPORT) || (v.flags & SHV_ANY_ARR)) continue;
+        put(v.name, v.nlen); puts_("="); put(v.val, v.vlen); q[n++] = 0;
+    }
+    const uint32_t nin = io->nin < J->incap ? io->nin : J->incap;
+    for (uint32_t k = 0; k < nin; k++) J->inbuf[k] = io->in[k];
+    J->io.req = q; J->io.req_n = n;
+    J->io.in = nin ? J->inbuf : nullptr; J->io.in_n = nin;
+    J->io.out[0] = J->obuf[0]; J->io.out[1] = J->obuf[1]; J->io.ocap = c->ocap; J->io.on[0] = J->io.on[1] = 0;
+    J->io.merged = io->out == io->err;
+    const bool is_mps = (c->magic == PY_MPS_MAGIC);
+    if (is_mps) {
+        sbx_py_pack_ws(C->V, J->ram, c->ram_size);
+        J->io.ws = nullptr;
+    } else {
+        if (C->V->base_data && C->V->base_data_len) sbx_vfs_flatten_cow(C->V);
+        J->io.ws = (const rv::lx::WsVfs *)C->V;
+    }
+    J->io.seed = atomicAdd(&c->seq, 1u) + 1;
+    J->budget = 0; J->end = 0;
+    if (S->tmo_ns) {
+        const uint64_t b = S->tmo_ns / 1000ull * 6ull;
+        if (b < c->budget) J->budget = b ? b : 1;
+    }
+    J->t_post = now_ns();
+    if (is_mps) { __threadfence_system(); sbx_st_rel_sys(&J->state, PJ_RUN); }
+    else { __threadfence(); sbx_st_rel(&J->state, PJ_RUN); }
+    while ((is_mps ? sbx_ld_acq_sys(&J->state) : sbx_ld_acq(&J->state)) != PJ_DONE) {
+        __nanosleep(50000);
+    }
+    const uint32_t ocap = c->ocap;
+    const uint32_t n0 = J->io.on[0] < ocap ? J->io.on[0] : ocap;
+    const uint32_t n1 = J->io.on[1] < ocap ? J->io.on[1] : ocap;
+    sb_put(io->out, J->obuf[0], n0);
+    if (!J->io.merged) sb_put(io->err, J->obuf[1], n1);
+    if (nin) io->took = 1;
+    const bool ok = is_mps ? sbx_py_commit_mps(C->V, C->A, J->kmem, c->ksize) : sbx_py_commit(C->V, C->A, J);
+    // Wipe temporary Python I/O buffers in HBM so sealed secrets never linger across sessions.
+    nc_zero(J->reqbuf, n);
+    if (nin) nc_zero(J->inbuf, nin);
+    if (n0) nc_zero(J->obuf[0], n0);
+    if (n1) nc_zero(J->obuf[1], n1);
+    int st;
+    const uint32_t end = J->end;
+    if (end == PY_EXITED) st = (int)(J->exit_code & 255);
+    else if (end == PY_BUDGET && S->tmo_ns) st = 124;
+    else if (end == PY_BUDGET) { sb_s(io->err, "python3: killed: GPU instruction budget exceeded\n"); st = 137; }
+    else if (end == PY_STOPPED) { sb_s(io->err, "python3: stopped: system shutting down\n"); st = 143; }
+    else { sb_s(io->err, "python3: crashed\n"); st = 139; }
+    if (!ok) sb_s(io->err, "python3: workspace full: some written files were not kept\n");
+    if (is_mps) { __threadfence_system(); sbx_st_rel_sys(&J->state, PJ_FREE); }
+    else { __threadfence(); sbx_st_rel(&J->state, PJ_FREE); }
+    return st;
+}
 
 extern "C" int sbx_gpu_init(int gpu_id) {
     std::lock_guard<std::mutex> lk(g_init_mu);
     if (g_inited) return 0;
     if (gpu_id >= 0 && cudaSetDevice(gpu_id) != cudaSuccess) return -1;
     if (cudaDeviceSetLimit(cudaLimitStackSize, 8192) != cudaSuccess) return -2;
+    if (cudaStreamCreateWithFlags(&g_util_stream, cudaStreamNonBlocking) != cudaSuccess) return -5;
     uint8_t seed[32];
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd < 0 || read(fd, seed, 32) != 32) { if (fd >= 0) close(fd); return -3; }
     close(fd);
     uint8_t *dseed = nullptr;
-    if (cudaMalloc(&g_drbg_dev, sizeof(NetRng)) != cudaSuccess || cudaMalloc(&dseed, 32) != cudaSuccess) return -4;
-    cudaMemcpy(dseed, seed, 32, cudaMemcpyHostToDevice);
-    k_seed_drbg<<<1, 1>>>(g_drbg_dev, dseed);
-    cudaDeviceSynchronize();
-    cudaMemset(dseed, 0, 32);
-    cudaFree(dseed);
+    if (cudaMallocAsync(&g_drbg_dev, sizeof(NetRng), g_util_stream) != cudaSuccess ||
+        cudaMallocAsync(&dseed, 32, g_util_stream) != cudaSuccess) return -4;
+    cudaMemcpyAsync(dseed, seed, 32, cudaMemcpyHostToDevice, g_util_stream);
+    k_seed_drbg<<<1, 1, 0, g_util_stream>>>(g_drbg_dev, dseed);
+    cudaMemsetAsync(dseed, 0, 32, g_util_stream);
+    cudaFreeAsync(dseed, g_util_stream);
+    cudaStreamSynchronize(g_util_stream);
     nc_zero(seed, 32);
     g_inited = true;
     return 0;
 }
 
+extern "C" int sbx_gpu_init_python(const char *cubin_path, const char *usr_dir, uint32_t nslots, uint64_t budget) {
+    std::lock_guard<std::mutex> lk(g_init_mu);
+    if (g_py_inited) return 0;
+    if (!g_inited) return -1;
+    if (cubin_path && *cubin_path) setenv("AGENTD_PYTHON_NATIVE", cubin_path, 1);
+    if (usr_dir && *usr_dir) setenv("AGENTD_NPY_USR", usr_dir, 1);
+    if (!nslots) nslots = 1;
+    if (!budget) budget = 400000000ull;
+    warmup_sandbox_kernels();
+    void *py = pyvm_prepare(nslots, budget);
+    if (!py) return -2;
+    PyCtl *dpy = (PyCtl *)py;
+    if (cudaMemcpyToSymbolAsync(g_sbx_py, &dpy, sizeof(dpy), 0, cudaMemcpyHostToDevice, g_util_stream) != cudaSuccess)
+        return -3;
+    cudaStreamSynchronize(g_util_stream);
+    if (pyvm_launch(nullptr) != 0) return -4;
+    g_py_inited = true;
+    return 0;
+}
+
+extern "C" int sbx_gpu_python_enabled() {
+    return g_py_inited ? 1 : 0;
+}
+
+extern "C" void sbx_gpu_shutdown() {
+    std::lock_guard<std::mutex> lk(g_init_mu);
+    if (g_py_inited) {
+        pyvm_stop();
+        g_py_inited = false;
+    }
+}
+
 extern "C" int sbx_cc_selftest() {
     if (!g_inited && sbx_gpu_init(0) != 0) return -1;
     int *dok = nullptr, hok = -1;
-    if (cudaMalloc(&dok, sizeof(int)) != cudaSuccess) return -2;
-    k_cc_selftest<<<1, 1>>>(dok);
-    if (cudaDeviceSynchronize() != cudaSuccess) { cudaFree(dok); return -3; }
-    cudaMemcpy(&hok, dok, sizeof(int), cudaMemcpyDeviceToHost);
-    cudaFree(dok);
+    if (cudaMallocAsync(&dok, sizeof(int), g_util_stream) != cudaSuccess) return -2;
+    k_cc_selftest<<<1, 1, 0, g_util_stream>>>(dok);
+    cudaMemcpyAsync(&hok, dok, sizeof(int), cudaMemcpyDeviceToHost, g_util_stream);
+    cudaFreeAsync(dok, g_util_stream);
+    if (cudaStreamSynchronize(g_util_stream) != cudaSuccess) return -3;
     return hok;
 }
 
@@ -463,10 +736,10 @@ extern "C" void *sbx_gpu_fork_cow(void *parent_hp, double *fork_us_out) {
     if (!c) return nullptr;
     k_fork_cow<<<1, 256, 0, c->stream>>>(c->dev, p->dev, c->vfs_slab, c->ino_cap, c->data_cap,
                                          c->arena_mem, c->arena_cap, c->out_mem);
-    if (cudaStreamSynchronize(c->stream) != cudaSuccess) return nullptr;
     uint32_t st = 1; uint64_t ns = 0;
-    cudaMemcpy(&st, &c->dev->status_out, 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(&ns, &c->dev->gpu_ns, 8, cudaMemcpyDeviceToHost);
+    cudaMemcpyAsync(&st, &c->dev->status_out, 4, cudaMemcpyDeviceToHost, c->stream);
+    cudaMemcpyAsync(&ns, &c->dev->gpu_ns, 8, cudaMemcpyDeviceToHost, c->stream);
+    if (cudaStreamSynchronize(c->stream) != cudaSuccess) return nullptr;
     if (fork_us_out) *fork_us_out = (double)ns / 1000.0;
     if (st != 0) return nullptr;
     return c;
@@ -540,10 +813,12 @@ extern "C" void sbx_gpu_destroy(void *hp) {
     {
         std::lock_guard<std::mutex> lk(s->mu);
         k_wipe_cc<<<1, 1, 0, s->stream>>>(s->dev);
+        cudaFreeAsync(s->dev, s->stream); cudaFreeAsync(s->vfs_slab, s->stream);
+        cudaFreeAsync(s->arena_mem, s->stream); cudaFreeAsync(s->out_mem, s->stream);
+        cudaFreeAsync(s->io_in, s->stream); cudaFreeAsync(s->io_out, s->stream);
+        cudaFreeAsync(s->pt_scratch, s->stream);
         cudaStreamSynchronize(s->stream);
         cudaStreamDestroy(s->stream);
-        cudaFree(s->dev); cudaFree(s->vfs_slab); cudaFree(s->arena_mem);
-        cudaFree(s->out_mem); cudaFree(s->io_in); cudaFree(s->io_out); cudaFree(s->pt_scratch);
     }
     delete s;
 }
