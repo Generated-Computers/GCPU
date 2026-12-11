@@ -3,10 +3,8 @@
   <img src="docs/assets/logo-dark.png#gh-dark-mode-only" alt="Generated Computers" width="80%">
 </p>
 
-<h1 align="center">GCPU</h1>
-
 <p align="center">
-  <b>An operating system for agents that lives on the GPU.</b><br>
+  <b>GCPU:An operating system for agents that lives on the GPU.</b><br>
   One persistent CUDA graph runs the model, continuous-batching scheduler, paged KV / hybrid prefix cache,
   token-ID tool parser, capability policy, per-agent VRAM file system, shell, <code>git</code>, <code>sqlite3</code>,
   and <code>python3</code>. The host CPU only boots it—after <code>READY</code>, the boot process can be
