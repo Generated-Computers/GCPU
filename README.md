@@ -29,7 +29,7 @@
 
 ## Live hacker-mode console
 
-![GCPU hacker-mode console: live agent log (sample data)](docs/img/console_log.png)
+![GCPU hacker-mode console: live agent log (sample data)](docs/img/console_live_log.png)
 
 A single 160×50 screen model drives the curses terminal (`gcpu_console.py`), the browser HUD (`/console`, with live link
 indicator, `F1`–`F3` panes, `F4` CRT scanline toggle, theme switcher, and inline command drawer), framebuffer PNGs, and
