@@ -71,9 +71,13 @@ def _pdeathsig(sig):
 
 
 def boot_args(a):
-    return ["--adapter", "vllm32", "--dtype", "bfloat16", "--slots", str(a.agents + a.api_slots),
+    adapter = a.adapter
+    if adapter == "auto":
+        adapter = "vllm32" if "qwen4" in os.path.basename(a.model.rstrip("/")).lower() else "vllm"
+    spec = ["--spec-mtp", str(a.spec_mtp)] if (adapter == "vllm32" and a.spec_mtp > 0) else []
+    return ["--adapter", adapter, "--dtype", "bfloat16", "--slots", str(a.agents + a.api_slots),
             "--max-model-len", str(a.max_model_len), "--decode-buckets", a.decode_buckets, "--gpu-mem", str(a.gpu_mem),
-            "--agentd", str(a.agents), "--spec-mtp", str(a.spec_mtp)] + (["--agentd-gpu-only"] if a.gpu_only else []) + \
+            "--agentd", str(a.agents)] + spec + (["--agentd-gpu-only"] if a.gpu_only else []) + \
         (["--agentd-python", a.python] if a.python else []) + (["--agentd-py-cubin", a.py_cubin] if a.py_cubin else []) + \
         shlex.split(a.boot_extra)
 
@@ -292,28 +296,37 @@ def _terminate(pid, popen=None, wait_s=10):
         pass
 
 
-def create_app(rt, chat, agents, model_name):
+def create_app(rt, chat, agents, model_name, auth=None):
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
     from openai_api import BadRequest
     from agent_api import TaskError
+    from auth import AuthRegistry
 
+    auth = auth or AuthRegistry(None)
     app = FastAPI(title="GCPU", docs_url=None, redoc_url=None, openapi_url=None)
 
     def err(code, msg, etype="invalid_request_error"):
         return JSONResponse({"error": {"message": msg, "type": etype, "code": code}}, status_code=code)
 
+    def who(req: Request):
+        return auth.authenticate(req.headers.get("authorization"), req.headers.get("x-api-key"))
+
     @app.get("/v1/models")
-    async def models():
+    async def models(request: Request):
+        if who(request) is None:
+            return err(401, "missing or invalid API key", "authentication_error")
         return {"object": "list", "data": [{"id": model_name, "object": "model", "created": int(rt.t_ready or 0),
                                             "owned_by": "gcpu", "max_model_len": rt.a.max_model_len}]}
 
     @app.get("/health")
     async def health():
-        return {"ok": True}
+        return {"ok": True, "auth_enabled": auth.enabled}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):
+        if who(request) is None:
+            return err(401, "missing or invalid API key", "authentication_error")
         loop = asyncio.get_running_loop()
         try:
             body = await request.json()
@@ -338,6 +351,9 @@ def create_app(rt, chat, agents, model_name):
 
     @app.post("/v1/agent/tasks")
     async def create_task(request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key", "authentication_error")
         loop = asyncio.get_running_loop()
         try:
             body = await request.json()
@@ -345,6 +361,13 @@ def create_app(rt, chat, agents, model_name):
             return err(400, "body is not JSON")
         if not isinstance(body, dict):
             return err(400, "body must be an object")
+        req_prof = body.get("profile") or agents.default_profile
+        if req_prof not in p.profiles:
+            return err(403, f"profile {req_prof!r} is not permitted for tenant {p.tenant!r}", "permission_error")
+        active_own = sum(1 for x in agents.tasks.values() if x.owner == p.tenant and not x.terminal())
+        if active_own >= p.max_tasks:
+            return err(429, f"tenant task quota exceeded ({p.max_tasks})", "rate_limit_error")
+        body = dict(body, _tenant=p.tenant)
         try:
             t = await loop.run_in_executor(None, agents.create, body)
         except TaskError as ex:
@@ -355,23 +378,35 @@ def create_app(rt, chat, agents, model_name):
                             status_code=201)
 
     @app.get("/v1/agent/tasks")
-    async def list_tasks():
-        return {"data": [t.summary(full=False) for t in agents.tasks.values()]}
+    async def list_tasks(request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key", "authentication_error")
+        return {"data": [t.summary(full=False) for t in agents.tasks.values() if auth.check_owner(p, t.owner)]}
 
-    def get_task(tid):
+    def get_task(tid, principal):
         try:
-            return agents.tasks.get(int(tid))
+            t = agents.tasks.get(int(tid))
         except ValueError:
             return None
+        if t is None or not auth.check_owner(principal, t.owner):
+            return None
+        return t
 
     @app.get("/v1/agent/tasks/{tid}")
-    async def task(tid: str):
-        t = get_task(tid)
+    async def task(tid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key", "authentication_error")
+        t = get_task(tid, p)
         return t.summary() if t else err(404, "no such task")
 
     @app.get("/v1/agent/tasks/{tid}/events")
     async def task_events(tid: str, request: Request, start: int = 0):
-        t = get_task(tid)
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key", "authentication_error")
+        t = get_task(tid, p)
         if t is None:
             return err(404, "no such task")
         lei = request.headers.get("last-event-id")
@@ -397,8 +432,11 @@ def create_app(rt, chat, agents, model_name):
         return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
     @app.get("/v1/agent/tasks/{tid}/diff")
-    async def task_diff(tid: str, format: str = "text", binary: int = 0):
-        t = get_task(tid)
+    async def task_diff(tid: str, request: Request, format: str = "text", binary: int = 0):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key", "authentication_error")
+        t = get_task(tid, p)
         if t is None:
             return err(404, "no such task")
         loop = asyncio.get_running_loop()
@@ -411,16 +449,22 @@ def create_app(rt, chat, agents, model_name):
         return PlainTextResponse(d["diff"], media_type="text/x-diff")
 
     @app.post("/v1/agent/tasks/{tid}/cancel")
-    async def task_cancel(tid: str):
-        t = get_task(tid)
+    async def task_cancel(tid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key", "authentication_error")
+        t = get_task(tid, p)
         if t is None:
             return err(404, "no such task")
         ok = agents.cancel(t)
         return {"id": str(t.id), "cancel_sent": ok, "status": t.status}
 
     @app.delete("/v1/agent/tasks/{tid}")
-    async def task_delete(tid: str):
-        t = get_task(tid)
+    async def task_delete(tid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key", "authentication_error")
+        t = get_task(tid, p)
         if t is None:
             return err(404, "no such task")
         try:
@@ -430,7 +474,9 @@ def create_app(rt, chat, agents, model_name):
         return {"id": str(t.id), "deleted": True}
 
     @app.get("/v1/gcpu/stats")
-    async def gstats():
+    async def gstats(request: Request):
+        if who(request) is None:
+            return err(401, "missing or invalid API key", "authentication_error")
         return dict(cpu=rt.cpu(), engine=chat.lane.c.stats(), agentd=agents.cl.r.stats(), api=chat.stats,
                     api_active=chat.lane.active(), tasks=len(agents.tasks))
 
@@ -447,6 +493,10 @@ def main(argv=None):
     ap.add_argument("--max-model-len", type=int, default=32768)
     ap.add_argument("--decode-buckets", default="1,2,4")
     ap.add_argument("--gpu-mem", type=float, default=0.80)
+    ap.add_argument("--adapter", default="auto", choices=["auto", "vllm", "vllm32"],
+                    help="engine adapter: auto (vllm32 for qwen4, vllm for standard HF models like Qwen3/Llama)")
+    ap.add_argument("--api-keys", default=os.environ.get("GCPU_API_KEYS"),
+                    help="enable Bearer API key auth & per-tenant isolation ('tenant:key,...' or JSON file)")
     ap.add_argument("--spec-mtp", type=int, default=3)
     ap.add_argument("--boot-extra", default="", help="more gcpu_core.boot arguments")
     ap.add_argument("--shm", default=None, help="engine region name (default gcpu_fe_<port>); agentd: <shm>-agentd")
@@ -517,9 +567,11 @@ def main(argv=None):
         import uvicorn
 
         async def _serve():
+            from auth import AuthRegistry
+            auth = AuthRegistry(a.api_keys)
             chat = ChatService(rt.lane, tok_enc, tok_dec, enc_lock, name, a.max_model_len, asyncio.Semaphore(a.api_slots),
                                default_thinking=a.thinking, default_max_tokens=a.default_max_tokens)
-            app = create_app(rt, chat, rt.agents, name)
+            app = create_app(rt, chat, rt.agents, name, auth=auth)
             url = "http://127.0.0.1:%d" % a.port
             try:                                          # the console: GET /console, /console/screen.txt, POST /console/cmd
                 sys.path.insert(0, os.path.dirname(HERE))

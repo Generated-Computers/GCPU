@@ -67,6 +67,12 @@ $(S)/agentd-rdma: $(S)/agentd_rdma.c core/csrc/rdma_common.h
 $(S)/libagentd_rdma.so: $(S)/agentd_rdma_client.c core/csrc/rdma_common.h
 	gcc -O2 -Wall -fPIC -shared -Icore/csrc -o $@.tmp $(S)/agentd_rdma_client.c -libverbs && mv -f $@.tmp $@
 agentd-rdma: $(S)/agentd-rdma $(S)/libagentd_rdma.so
+$(S)/obj/sbx_sandbox_gpu.o: $(S)/sbx_sandbox_gpu.cu $(S)/sbx_net_crypto.h $(HDR)
+	@mkdir -p $(S)/obj
+	$(NVDC) -o $@.tmp $< && mv -f $@.tmp $@
+$(S)/libsbx_sandbox_gpu.so: $(S)/obj/sbx_sandbox_gpu.o $(RDC_OBJS)
+	$(NVCC) -arch=$(ARCH) -shared -o $@.tmp $^ -lcuda && mv -f $@.tmp $@
+sandbox-gpu: $(S)/libsbx_sandbox_gpu.so
 
 gpu-tests: $(S)/sh_gpu_test $(S)/tok_gpu_test
 $(S)/obj/sh_gpu_test.o: $(S)/sh_gpu_test.cu $(HDR)
@@ -90,10 +96,13 @@ tokenizer:
 test: sandbox
 	./scripts/test_cpu.sh
 
+demo: sandbox-gpu $(S)/vfs_fork_bench
+	python3 scripts/demo.py --gpu $(or $(GPU),0)
+
 stack-check:
 	cd sandbox && python3 tests/stack_budget.py $(if $(LOG),--log $(abspath $(LOG)),)
 
 clean:
 	rm -rf $(S)/obj; $(MAKE) -C vm clean; rm -f $(S)/*.so $(S)/sh_gpu_test $(S)/tok_gpu_test core/gcpu_core/*.so core/gcpu_core/gcpu-rdma
 
-.PHONY: all core sandbox vm stack-check gpu-tests tokenizer test clean
+.PHONY: all core sandbox sandbox-gpu vm stack-check gpu-tests tokenizer test demo clean

@@ -49,9 +49,9 @@ separate container fleet. GCPU puts the inference control plane and the agent's 
 |---|---|---|
 | **Server host CPU under load** | 1.21–1.49 CPU cores/GPU (`vllm serve` loop + HTTP) | **0.00 CPU cores** up to **2,471 tok/s** (boot & RDMA processes `SIGSTOP`ped; **~56 µs** GPU scheduler) |
 | **Multi-turn agent TTFT** | Full-history resubmit over HTTP + host orchestrator | **−35% to −38% resume TTFT** (and **−71%** with hybrid prompt cache); parked KV stays resident in the graph |
-| **Sandbox & tool execution** | Docker / Firecracker / gVisor fleet on CPU nodes | **Zero container fleet** — **100%** of non-network coding benchmark tool calls run on the GPU; token-ID tool parsing (**72/72** attacks blocked, **0 escapes**) |
-| **Workspace branching & reset** | OverlayFS / container clone (10–200 ms + host I/O) | **0.008 ms** for **256 CoW forks** of a 128 MiB repo (**0.03 µs/branch**, **30 B** overlay) in VRAM |
-| **Remote transport** | HTTP / gRPC terminated on server CPU | One-sided RoCE / IB RDMA (`gcpu-rdma`, `agentd-rdma`) — **6 ms** remote GPU agent task at **0.000 s** server CPU |
+| **Sandbox & tool execution** | Docker / Firecracker / gVisor fleet on CPU nodes | **Zero container fleet** — **100%** of non-network coding calls on GPU; standalone `/v1/sandbox/*` API (**0.68 ms** GPU exec, Bearer auth + tenant isolation); **72/72** attacks blocked (**0 escapes**) |
+| **Workspace branching & reset** | OverlayFS / container clone (10–200 ms + host I/O) | **0.008 ms** for **256 CoW forks** of a 128 MiB repo (**0.03 µs/branch**, **30 B** overlay) in VRAM; **15–19 µs** API CoW fork + host-git-free diffs |
+| **Remote & encrypted transport** | HTTP / gRPC plaintext on server CPU | One-sided RoCE/IB RDMA (**6 ms** task, **0.000 s** server CPU) **+** E2E encrypted GPU enclave (`X25519` + `ChaCha20-Poly1305` inside HBM, **506 µs** GPU / **0.88 ms** HTTP, **0 plaintext bytes** on host) |
 
 ### Why this matters for systems & agent engineers
 
@@ -60,15 +60,18 @@ separate container fleet. GCPU puts the inference control plane and the agent's 
   fast MoE and speculative steps drop toward 1–2 ms, eliminating host dispatch delivers up to **+34.8% higher MTP
   single-stream TPS**, **+50.2% on copy/edit with GPU n-gram drafts**, and **−48% to −58% median TTFT under load** at
   **0.00 server CPU cores**.
-- **Microsecond VRAM branching for test-time search & RL:** Keeping workspaces, shell, `git`, `sqlite3`, and native
-  `nvptx64` `python3` in VRAM removes container orchestration completely. A single GPU can fork hundreds of repo
-  branches in microseconds, execute tests in **0.143 s**, share `core`'s KV prefix cache across K parallel candidates,
-  and cancel losing branches immediately (`branch_runner.py`).
-- **Hardware-bounded isolation & confidential computing path:** Tool calls are parsed from model token IDs
+- **Instant zero-container sandbox API & microsecond VRAM branching:** Keeping workspaces, shell, `git`, `sqlite3`, and
+  native `nvptx64` `python3` in VRAM eliminates container cold starts and host filesystem I/O. Run the standalone
+  multi-tenant GPU Sandbox API (`gcpu_sandbox_serve.py`, zero model weights required) for **15–19 µs** CoW workspace
+  forks, **0.68 ms** shell execution, Bearer API key tenant isolation, and host-git-free diffs—or pair it with `core`
+  to share KV prefix caches across K parallel coding trajectories.
+- **Hardware-bounded isolation & end-to-end encrypted GPU enclaves:** Tool calls are parsed from model token IDs
   (`allow_special=false`), so model output cannot forge a call. Native GPU Python runs inside a CUDA MPS sidecar
-  (`npyvm-mps`) with hardware MMU memory separation and **54× lower stack VRAM** (**13.6 GiB → 252–504 MiB**). Because
-  weights, KV cache, scheduler, policy, VFS, and tools never leave the GPU, moving client lanes to explicit encrypted
-  copies unlocks single-enclave execution on H100/B200 Confidential Computing GPUs.
+  (`npyvm-mps`) with hardware MMU memory separation and **54× lower stack VRAM** (**13.6 GiB → 252–504 MiB**). For
+  sensitive customer code and data, the GPU sandbox terminates **X25519 + HKDF-SHA256 + ChaCha20-Poly1305** directly
+  inside HBM over explicit `cudaMemcpyAsync` DMA (zero host zero-copy mappings), decrypting inputs and encrypting
+  outputs on the GPU in **506 µs** (**0.88 ms** HTTP round trip) with zero plaintext on the host wire—ready for
+  H100/H200/B200 Confidential Computing.
 
 > **Scope:** GCPU targets high-frequency, lightweight tool turns (**100%** of non-network coding benchmark calls).
 > Heavy CPU-bound builds (`cargo`, `npm`, large C++ toolchains) remain better suited to CPU hosts.
@@ -133,6 +136,18 @@ tokens), scaling **128 concurrent agents** on one A100 from 100/128 timed-out to
   under user-mode CUDA MPS (`AGENTD_NPY_MPS=1`, 4% SMs = 4 SMs) enforces hardware MMU memory separation and cuts the
   64 KiB stack VRAM reservation **54×** (**13.6 GiB → 252–504 MiB**) while keeping `agentd` at a 7,168 B stack—verified
   **7/7 PASS in 0.74 s** (`4,128 MiB` peak total VRAM in `test_npyvm_mps.py`).
+- **Standalone Zero-Container GPU Sandbox & Enclave API (`make sandbox-gpu`, `gcpu_sandbox_serve.py`):** Runs on any
+  NVIDIA GPU with **zero LLM weights** (`libsbx_sandbox_gpu.so`), exposing `/v1/sandbox/sessions`, `/fork`, `/exec`,
+  `/files`, `/diff`, `/cc/*`, and `/v1/cc/attestation` with constant-time Bearer API key auth (`auth.py`) and strict
+  per-tenant isolation. Live-verified on A100 (`sandbox/tests/test_sandbox_cc.py`): **15–19 µs** O(1) CoW VRAM fork
+  (parent immutable, host-git-free `/diff`, 409 guard on active children), **0.68 ms** GPU `jq`/`bash` exec, and cross-tenant
+  404 isolation.
+- **End-to-End Encrypted GPU Enclave (`sbx_sandbox_gpu.cu`, `cc_attest.py`):** Uses explicit `cudaMemcpyAsync` DMA only
+  (zero `cudaHostRegisterMapped` zero-copy host pointers—H100/H200/B200 CC-compliant) with in-GPU RFC 7748 X25519,
+  HKDF-SHA256, and RFC 8439 ChaCha20-Poly1305 AEAD. Live-verified on A100 (`test_sandbox_cc.py`): RFC 8439/7748 GPU
+  self-test **PASS**, sealed `put`/`exec`/`read` in **506 µs GPU** (**0.88 ms** full HTTP round trip), **0 plaintext
+  bytes** on host wire, 1-bit ciphertext tamper rejected (**HTTP 403**), replay attack rejected (**HTTP 400**), and
+  live NVML CC posture reporting via `/v1/cc/attestation`.
 - **One-sided RDMA `agentd` (`make agentd-rdma`, `sandbox/py/agentd_rdma.py`):** `RdmaAgentClient` is a drop-in
   replacement for `agentd_host.Client` over RoCE / InfiniBand. Verified live on ConnectX-6 `mlx5_1`
   (`test_agentd_rdma.py`): **6–10 ms** single GPU task + workspace export and **97.2 ms** K=4 branching with early
@@ -178,13 +193,31 @@ launch ONE resident CUDA graph              IF(g_k) { model step }       vLLM ke
 
 ## Quick start
 
-See [docs/QWEN4_SETUP.md](docs/QWEN4_SETUP.md) for environment/model setup and [docs/RUNNING.md](docs/RUNNING.md) for a
-step-by-step guide. Model weights are not included; `python3` (`rvvm`) and `cc` guest images are built via
+### 1. 30-second zero-model GPU demo (any NVIDIA GPU, no LLM weights needed)
+
+```bash
+make demo GPU=0          # builds libsbx_sandbox_gpu.so + runs CoW fork, GPU sandbox & E2E encrypted enclave demo
+```
+
+### 2. Standalone Zero-Container Multi-Tenant GPU Sandbox & Enclave API
+
+```bash
+make -j4 sandbox-gpu
+python sandbox/py/frontend/gcpu_sandbox_serve.py --gpu 0 --port 8820 \
+  --api-keys "sk-acme:acme,sk-beta:beta"
+```
+
+### 3. Full GPU-resident LLM + Agent OS
+
+See [docs/QWEN4_SETUP.md](docs/QWEN4_SETUP.md) for Qwen4-35B-A3B setup and [docs/RUNNING.md](docs/RUNNING.md) for a
+step-by-step guide. Standard HuggingFace models (`Qwen/Qwen3-8B`, `meta-llama/Llama-3.1-8B-Instruct`, etc.) work
+directly via `--adapter auto` (default). `python3` (`rvvm`) and `cc` guest images are built via
 `vm/guests/python/build.sh` and `vm/guests/cc/build.sh`.
 
 ```bash
 make -j4 && make tokenizer MODEL=~/qwen4-fp8-view
-python sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --port 8811 --agents 8 --gpu-only
+python sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --port 8811 --agents 8 --gpu-only \
+  --api-keys "sk-team:team"
 python sandbox/py/gcpu_console.py                    # terminal console (or http://127.0.0.1:8811/console)
 ```
 
@@ -195,8 +228,9 @@ make agentd-rdma      # one-sided RDMA server (agentd-rdma) + client library (li
 ```
 
 Interfaces:
+- **Sandbox & Encrypted Enclave API:** `POST /v1/sandbox/sessions` → `/fork`, `/exec`, `/diff`, `/cc/handshake`, `/cc/exec_sealed`, `GET /v1/cc/attestation`.
 - **OpenAI API:** `POST /v1/chat/completions` (streaming, `tool_calls`).
-- **GPU agent API:** `POST /v1/agent/tasks {"prompt": "...", "repo": "<path or git URL>"}` → `GET /v1/agent/tasks/<id>/diff`.
+- **GPU agent API:** `POST /v1/agent/tasks {"prompt": "...", "files": {...} | "repo": "..."}` → `GET /v1/agent/tasks/<id>/diff` (host-git-free).
 - **Console / agent CLI:** `gcpu_console.py --cmd "submit --repo ~/proj fix the failing test"`.
 
 ---
@@ -212,8 +246,11 @@ Detailed status and backlog: [docs/STATUS.md](docs/STATUS.md).
   fatal faults across clients).
 - **GPU networking:** GPU TCP/IP, TLS 1.3, HTTP/1.1, `curl`, and `git clone` pass over a test link. Next: wire `python3`
   sockets/`ssl` (`pip install`) and enable DOCA GPUNetIO + `nvidia-peermem` (needs admin setup).
-- **Confidential Computing & auth:** `agentd-rdma` + `RdmaAgentClient` and host-git-free `gpu_diff.py` are landed. Next:
-  API auth and explicit encrypted lane copies for H100/B200 Confidential Computing.
+- **Confidential Computing & auth:** Multi-tenant Bearer API key auth (`auth.py`), standalone GPU Sandbox API
+  (`gcpu_sandbox_serve.py`), and explicit-copy `cudaMemcpyAsync` DMA + in-GPU X25519/HKDF-SHA256/ChaCha20-Poly1305
+  enclave (`libsbx_sandbox_gpu.so`, `cc_attest.py`, `test_sandbox_cc.py`) are live-verified on A100. Next: migrate
+  `core/csrc/engine.cu` inference rings from zero-copy to explicit encrypted copies and validate signed NVIDIA hardware
+  CC attestation on H100/H200/B200.
 - **Toolchains & hardware:** Make `--gpu-only` the default, promote native `git` (401/403 vs. git 2.50) and `cc`
   (85/85 vs. gcc/make) out of experimental, and validate on H100/B200 and more model families.
 

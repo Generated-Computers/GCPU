@@ -21,6 +21,7 @@ import uuid
 import secrets
 
 import agentd_host
+import gpu_diff
 import tools_spec
 
 GIT_ENV = dict(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
@@ -202,6 +203,8 @@ class Task:
     def __init__(self, tid, req):
         self.id = tid
         self.req = req
+        self.owner = req.get("_tenant", "local")
+        self.base_files = None           # inline files dict (zero host git required)
         self.status = "importing"
         self.t_created = time.time()
         self.t_submit = self.t_started = self.t_first_turn = self.t_final = self.t_done = None
@@ -303,22 +306,27 @@ class AgentService:
         max_new = int(req.get("max_new") or self.default_max_new)
         if not 16 <= max_new <= 16384:
             raise TaskError("max_new must be in [16, 16384]")
+        inline_files = req.get("files")
+        if inline_files is not None and not isinstance(inline_files, dict):
+            raise TaskError("files must be an object {path: content}")
+        if repo and inline_files:
+            raise TaskError("specify either repo or files, not both")
         skills = req.get("skills") or {}
         if not isinstance(skills, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in skills.items()):
             raise TaskError("skills must be an object {name: SKILL.md text}")
         tid = self._base | next(self._ids)
         t = Task(tid, dict(prompt=prompt, repo=repo, ref=req.get("ref"), profile=profile, max_new=max_new,
-                           skills=sorted(skills)))
+                           skills=sorted(skills), _tenant=req.get("_tenant", "local")))
         self.tasks[tid] = t
         try:
-            self._prepare_and_submit(t, prompt, repo, req.get("ref"), profile, max_new, skills)
+            self._prepare_and_submit(t, prompt, repo, req.get("ref"), profile, max_new, skills, inline_files=inline_files)
         except Exception as ex:
             t.status, t.error, t.t_done = "failed", str(ex), time.time()
             t.notify()
             raise
         return t
 
-    def _prepare_and_submit(self, t, prompt, repo, ref, profile, max_new, skills):
+    def _prepare_and_submit(self, t, prompt, repo, ref, profile, max_new, skills, inline_files=None):
         files, note = {}, ""
         if repo:
             d = tempfile.mkdtemp(prefix="task-%d-" % t.id, dir=self.work_dir)
@@ -334,7 +342,17 @@ class AgentService:
         budget = r.task_bytes - agentd_host.TASK_HDR - 4 * (n0 + 4096) - skill_bytes - 4096
         if budget < 4096:
             raise TaskError("the prompt is too large for a task slot (%d bytes)" % r.task_bytes)
-        if repo:
+        if inline_files is not None:
+            files = {}
+            for k, v in inline_files.items():
+                rel = safe_rel(k)
+                if rel is None:
+                    raise TaskError("invalid inline file path: %r" % k)
+                files[rel] = v.encode("utf-8") if isinstance(v, str) else bytes(v)
+            t.base_files = dict(files)
+            t.imported = (len(files), sum(len(v) for v in files.values()))
+            note = "\n\nThe workspace is loaded at /workspace (%d files)." % len(files)
+        elif repo:
             files, t.skipped, used = import_files(t.clone_dir, budget, self.max_file, self.max_binary)
             t.imported = (len(files), sum(len(v) for v in files.values()))
             name = os.path.basename(repo.rstrip("/")) or repo
@@ -602,13 +620,25 @@ class AgentService:
     def diff(self, t, binary=False):
         if not t.terminal():
             raise TaskError("task is %s; the diff is available when it ends" % t.status, 409)
-        if not t.clone_dir:
-            raise TaskError("task has no repository", 404)
+        if not t.clone_dir and t.base_files is None:
+            raise TaskError("task has no repository or workspace files", 404)
         if not t.export.done:
             raise TaskError("no workspace export for this task (%s)" % (t.error or t.status), 409)
         with t.lock:
             if binary in t.diff:
                 return t.diff[binary]
+            if not t.clone_dir and t.base_files is not None:
+                # Host-git-free diff via gpu_diff.py (zero host subprocesses)
+                text = gpu_diff.unified_diff(t.base_files, t.export.files, t.export.deleted)
+                adds = sorted(p for p in t.export.files if p not in t.base_files)
+                dels = sorted(t.export.deleted)
+                mods = sorted(p for p in t.export.files if p in t.base_files and t.base_files[p] != t.export.files[p])
+                changed = [dict(status="A", path=p) for p in adds] + [dict(status="M", path=p) for p in mods] + \
+                          [dict(status="D", path=p) for p in dels]
+                res = dict(diff=text, files=changed, added=adds, deleted=dels, binary=[], commit=None,
+                           export=t.export.summary, warnings=[])
+                t.diff[binary] = res
+                return res
             if t.apply_warnings is None:
                 t.apply_warnings = apply_export(t.clone_dir, t.export.files, t.export.modes, t.export.deleted)
                 git(["add", "-A"], cwd=t.clone_dir)

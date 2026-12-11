@@ -1,0 +1,461 @@
+"""GPU-native instant sandbox service (zero containers, O(1) CoW VRAM forks, E2E encrypted enclave mode).
+
+Wraps sandbox/csrc/libsbx_sandbox_gpu.so behind a clean thread-safe Python service + FastAPI router
+mounted by BOTH standalone `gcpu_sandbox_serve.py` (works on any NVIDIA GPU with zero model weights)
+and full `gcpu_serve.py` (co-located with the LLM).
+"""
+import base64
+import ctypes
+import os
+import secrets
+import struct
+import threading
+import time
+
+import gpu_diff
+
+
+class SandboxError(Exception):
+    def __init__(self, msg, code=400):
+        super().__init__(msg)
+        self.code = code
+
+
+class GpuSandboxLib:
+    def __init__(self, so_path=None):
+        if so_path is None:
+            here = os.path.dirname(os.path.abspath(__file__))
+            so_path = os.path.join(here, "..", "..", "csrc", "libsbx_sandbox_gpu.so")
+        L = ctypes.CDLL(so_path)
+        vp = ctypes.c_void_p
+        u32, u64, i32 = ctypes.c_uint32, ctypes.c_uint64, ctypes.c_int32
+        dp = ctypes.POINTER(ctypes.c_double)
+        u32p = ctypes.POINTER(u32)
+        i32p = ctypes.POINTER(i32)
+
+        L.sbx_gpu_init.argtypes = [ctypes.c_int]
+        L.sbx_gpu_init.restype = ctypes.c_int
+        L.sbx_cc_selftest.argtypes = []
+        L.sbx_cc_selftest.restype = ctypes.c_int
+        L.sbx_gpu_create.argtypes = [u32, u64, u64]
+        L.sbx_gpu_create.restype = vp
+        L.sbx_gpu_fork_cow.argtypes = [vp, dp]
+        L.sbx_gpu_fork_cow.restype = vp
+        L.sbx_gpu_put.argtypes = [vp, ctypes.c_char_p, u32, vp, u32]
+        L.sbx_gpu_put.restype = ctypes.c_int
+        L.sbx_gpu_del.argtypes = [vp, ctypes.c_char_p, u32]
+        L.sbx_gpu_del.restype = ctypes.c_int
+        L.sbx_gpu_exec.argtypes = [vp, ctypes.c_char_p, u32, vp, u32, u32p, i32p, dp]
+        L.sbx_gpu_exec.restype = ctypes.c_int
+        L.sbx_gpu_export.argtypes = [vp, vp, u32, u32p]
+        L.sbx_gpu_export.restype = ctypes.c_int
+        L.sbx_gpu_destroy.argtypes = [vp]
+        L.sbx_gpu_destroy.restype = None
+
+        L.sbx_cc_handshake.argtypes = [vp, vp, vp, vp]
+        L.sbx_cc_handshake.restype = ctypes.c_int
+        L.sbx_cc_exec_sealed.argtypes = [vp, u64, vp, u32, vp, vp, u32, u32p, vp, dp]
+        L.sbx_cc_exec_sealed.restype = ctypes.c_int
+        L.sbx_cc_put_sealed.argtypes = [vp, u64, vp, u32, vp]
+        L.sbx_cc_put_sealed.restype = ctypes.c_int
+        L.sbx_cc_read_sealed.argtypes = [vp, u64, vp, u32, vp, vp, u32, u32p, vp]
+        L.sbx_cc_read_sealed.restype = ctypes.c_int
+        self.L = L
+
+
+class SessionRecord:
+    def __init__(self, sid, tenant, handle, base_files, parent_id=None, fork_us=0.0):
+        self.id = sid
+        self.tenant = tenant
+        self.handle = handle
+        self.base_files = dict(base_files)
+        self.parent_id = parent_id
+        self.fork_us = round(fork_us, 2)
+        self.created_at = time.time()
+        self.exec_count = 0
+        self.sealed_exec_count = 0
+        self.cc_ready = False
+        self.children = set()
+
+
+class SandboxService:
+    """Multi-tenant manager of live GPU VRAM sandbox sessions."""
+
+    def __init__(self, gpu_id=0, ino_cap=4096, data_mib=16, arena_mib=16, max_total=128):
+        self.gpu_id = int(gpu_id)
+        self.ino_cap = int(ino_cap)
+        self.data_cap = int(data_mib) << 20
+        self.arena_cap = int(arena_mib) << 20
+        self.max_total = int(max_total)
+        self.lib = GpuSandboxLib()
+        rc = self.lib.L.sbx_gpu_init(self.gpu_id)
+        if rc != 0:
+            raise RuntimeError(f"sbx_gpu_init({gpu_id}) failed: {rc}")
+        self.selftest_ok = (self.lib.L.sbx_cc_selftest() == 0)
+        self.sessions = {}
+        self._lock = threading.Lock()
+        self._out_cap = 4 << 20
+
+    def _count_tenant(self, tenant):
+        return sum(1 for s in self.sessions.values() if s.tenant == tenant)
+
+    def create(self, tenant, files=None, max_sessions=32):
+        with self._lock:
+            if len(self.sessions) >= self.max_total:
+                raise SandboxError("server sandbox capacity reached", 503)
+            if self._count_tenant(tenant) >= max_sessions:
+                raise SandboxError(f"tenant session quota exceeded ({max_sessions})", 429)
+            h = self.lib.L.sbx_gpu_create(self.ino_cap, self.data_cap, self.arena_cap)
+            if not h:
+                raise SandboxError("GPU VRAM allocation failed", 503)
+            sid = "sbx_" + secrets.token_hex(8)
+            base_files = {}
+            for path, content in (files or {}).items():
+                data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+                pb = ("/workspace/" + path.lstrip("/")).encode("utf-8")
+                rc = self.lib.L.sbx_gpu_put(h, pb, len(pb), data, len(data))
+                if rc != 0:
+                    self.lib.L.sbx_gpu_destroy(h)
+                    raise SandboxError(f"failed to load file {path!r} (rc={rc})", 400)
+                base_files[path.lstrip("/")] = data
+            rec = SessionRecord(sid, tenant, h, base_files)
+            self.sessions[sid] = rec
+            return rec
+
+    def fork(self, tenant, parent_id, max_sessions=32):
+        with self._lock:
+            parent = self.sessions.get(parent_id)
+            if not parent or parent.tenant != tenant:
+                raise SandboxError("no such sandbox session", 404)
+            if len(self.sessions) >= self.max_total:
+                raise SandboxError("server sandbox capacity reached", 503)
+            if self._count_tenant(tenant) >= max_sessions:
+                raise SandboxError(f"tenant session quota exceeded ({max_sessions})", 429)
+            fork_us = ctypes.c_double(0.0)
+            h = self.lib.L.sbx_gpu_fork_cow(parent.handle, ctypes.byref(fork_us))
+            if not h:
+                raise SandboxError("CoW VRAM fork failed", 500)
+            sid = "sbx_" + secrets.token_hex(8)
+            rec = SessionRecord(sid, tenant, h, parent.base_files, parent_id=parent_id, fork_us=fork_us.value)
+            parent.children.add(sid)
+            self.sessions[sid] = rec
+            return rec
+
+    def get(self, tenant, sid, admin=False):
+        with self._lock:
+            rec = self.sessions.get(sid)
+            if not rec or (not admin and rec.tenant != tenant):
+                raise SandboxError("no such sandbox session", 404)
+            return rec
+
+    def exec(self, rec: SessionRecord, command: str):
+        t0 = time.monotonic()
+        cb = command.encode("utf-8")
+        out_buf = ctypes.create_string_buffer(self._out_cap)
+        out_len = ctypes.c_uint32(0)
+        exit_code = ctypes.c_int32(-1)
+        gpu_us = ctypes.c_double(0.0)
+        rc = self.lib.L.sbx_gpu_exec(
+            rec.handle, cb, len(cb), out_buf, self._out_cap,
+            ctypes.byref(out_len), ctypes.byref(exit_code), ctypes.byref(gpu_us),
+        )
+        if rc != 0:
+            raise SandboxError(f"GPU exec failed (rc={rc})", 500)
+        rec.exec_count += 1
+        return dict(
+            exit=int(exit_code.value),
+            output=out_buf.raw[:out_len.value].decode("utf-8", "replace"),
+            gpu_us=round(gpu_us.value, 1),
+            wall_ms=round((time.monotonic() - t0) * 1000.0, 3),
+        )
+
+    def put_file(self, rec: SessionRecord, path: str, data: bytes):
+        pb = ("/workspace/" + path.lstrip("/")).encode("utf-8")
+        rc = self.lib.L.sbx_gpu_put(rec.handle, pb, len(pb), data, len(data))
+        if rc != 0:
+            raise SandboxError(f"failed to write {path!r} (rc={rc})", 400)
+
+    def export_files(self, rec: SessionRecord):
+        buf = ctypes.create_string_buffer(self._out_cap)
+        olen = ctypes.c_uint32(0)
+        rc = self.lib.L.sbx_gpu_export(rec.handle, buf, self._out_cap, ctypes.byref(olen))
+        if rc != 0:
+            raise SandboxError("GPU export failed", 500)
+        raw = buf.raw[:olen.value]
+        if len(raw) < 4:
+            return {}
+        (nf,) = struct.unpack_from("<I", raw, 0)
+        o = 4
+        files = {}
+        for _ in range(nf):
+            if o + 4 > len(raw):
+                break
+            (pl,) = struct.unpack_from("<I", raw, o); o += 4
+            path = raw[o:o + pl].decode("utf-8", "surrogateescape"); o += pl
+            (dl,) = struct.unpack_from("<I", raw, o); o += 4
+            data = raw[o:o + dl]; o += dl
+            files[path] = data
+        return files
+
+    def diff(self, rec: SessionRecord):
+        cur = self.export_files(rec)
+        deleted = sorted(set(rec.base_files) - set(cur))
+        changed = {k: v for k, v in cur.items() if rec.base_files.get(k) != v}
+        return dict(
+            diff=gpu_diff.unified_diff(rec.base_files, changed, deleted),
+            changed=sorted(changed),
+            deleted=deleted,
+        )
+
+    # ---- Confidential Computing Enclave endpoints (server sees ONLY ciphertext + tags)
+
+    def cc_handshake(self, rec: SessionRecord, client_pub_b64: str):
+        cpub = base64.b64decode(client_pub_b64)
+        if len(cpub) != 32:
+            raise SandboxError("client_pub must be 32 bytes (X25519)", 400)
+        gpub = ctypes.create_string_buffer(32)
+        salt = ctypes.create_string_buffer(16)
+        rc = self.lib.L.sbx_cc_handshake(rec.handle, cpub, gpub, salt)
+        if rc != 0:
+            raise SandboxError(f"GPU X25519 handshake failed (rc={rc})", 400)
+        rec.cc_ready = True
+        return dict(
+            gpu_pub_b64=base64.b64encode(gpub.raw).decode("ascii"),
+            salt_b64=base64.b64encode(salt.raw).decode("ascii"),
+            cipher="ChaCha20-Poly1305",
+            kex="X25519+HKDF-SHA256",
+            dma="explicit_cudaMemcpyAsync",
+        )
+
+    def cc_exec_sealed(self, rec: SessionRecord, seq: int, ct_b64: str, tag_b64: str):
+        t0 = time.monotonic()
+        ct_in = base64.b64decode(ct_b64)
+        tag_in = base64.b64decode(tag_b64)
+        if len(tag_in) != 16:
+            raise SandboxError("tag must be 16 bytes (Poly1305)", 400)
+        ct_out = ctypes.create_string_buffer(self._out_cap)
+        ct_olen = ctypes.c_uint32(0)
+        tag_out = ctypes.create_string_buffer(16)
+        gpu_us = ctypes.c_double(0.0)
+        rc = self.lib.L.sbx_cc_exec_sealed(
+            rec.handle, int(seq), ct_in, len(ct_in), tag_in,
+            ct_out, self._out_cap, ctypes.byref(ct_olen), tag_out, ctypes.byref(gpu_us),
+        )
+        if rc == -13:
+            raise SandboxError("AEAD authentication failed (tampered ciphertext or tag)", 403)
+        if rc != 0:
+            raise SandboxError(f"sealed GPU exec rejected (rc={rc})", 400)
+        rec.sealed_exec_count += 1
+        return dict(
+            seq=int(seq),
+            ct_b64=base64.b64encode(ct_out.raw[:ct_olen.value]).decode("ascii"),
+            tag_b64=base64.b64encode(tag_out.raw).decode("ascii"),
+            gpu_us=round(gpu_us.value, 1),
+            wall_ms=round((time.monotonic() - t0) * 1000.0, 3),
+        )
+
+    def cc_put_sealed(self, rec: SessionRecord, seq: int, ct_b64: str, tag_b64: str):
+        ct_in = base64.b64decode(ct_b64)
+        tag_in = base64.b64decode(tag_b64)
+        if len(tag_in) != 16:
+            raise SandboxError("tag must be 16 bytes (Poly1305)", 400)
+        rc = self.lib.L.sbx_cc_put_sealed(rec.handle, int(seq), ct_in, len(ct_in), tag_in)
+        if rc == -13:
+            raise SandboxError("AEAD authentication failed", 403)
+        if rc != 0:
+            raise SandboxError(f"sealed put failed (rc={rc})", 400)
+        return dict(ok=True, seq=int(seq))
+
+    def cc_read_sealed(self, rec: SessionRecord, seq: int, ct_b64: str, tag_b64: str):
+        ct_in = base64.b64decode(ct_b64)
+        tag_in = base64.b64decode(tag_b64)
+        if len(tag_in) != 16:
+            raise SandboxError("tag must be 16 bytes (Poly1305)", 400)
+        ct_out = ctypes.create_string_buffer(self._out_cap)
+        ct_olen = ctypes.c_uint32(0)
+        tag_out = ctypes.create_string_buffer(16)
+        rc = self.lib.L.sbx_cc_read_sealed(
+            rec.handle, int(seq), ct_in, len(ct_in), tag_in,
+            ct_out, self._out_cap, ctypes.byref(ct_olen), tag_out,
+        )
+        if rc == -13:
+            raise SandboxError("AEAD authentication failed", 403)
+        if rc != 0:
+            raise SandboxError(f"sealed read failed (rc={rc})", 400)
+        return dict(
+            seq=int(seq),
+            ct_b64=base64.b64encode(ct_out.raw[:ct_olen.value]).decode("ascii"),
+            tag_b64=base64.b64encode(tag_out.raw).decode("ascii"),
+        )
+
+    def destroy(self, tenant, sid, admin=False):
+        with self._lock:
+            rec = self.sessions.get(sid)
+            if not rec or (not admin and rec.tenant != tenant):
+                raise SandboxError("no such sandbox session", 404)
+            if rec.children:
+                raise SandboxError("cannot destroy parent while CoW children are still alive", 409)
+            if rec.parent_id and rec.parent_id in self.sessions:
+                self.sessions[rec.parent_id].children.discard(sid)
+            self.lib.L.sbx_gpu_destroy(rec.handle)
+            del self.sessions[sid]
+
+    def close_all(self):
+        with self._lock:
+            # destroy children before parents
+            order = sorted(self.sessions.values(), key=lambda r: 0 if r.parent_id else 1)
+            for rec in order:
+                self.lib.L.sbx_gpu_destroy(rec.handle)
+            self.sessions.clear()
+
+
+def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
+    """Mount /v1/sandbox/* and /v1/cc/attestation onto a FastAPI app."""
+    from fastapi import Request
+    from fastapi.responses import JSONResponse, PlainTextResponse
+    import cc_attest
+
+    def err(code, msg):
+        return JSONResponse({"error": {"message": msg, "code": code}}, status_code=code)
+
+    def who(req: Request):
+        return auth.authenticate(req.headers.get("authorization"), req.headers.get("x-api-key"))
+
+    @app.get("/v1/cc/attestation")
+    async def cc_attestation(request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        st = cc_attest.gpu_cc_status(gpu_index)
+        st["gpu_aead_selftest"] = "pass" if svc.selftest_ok else "fail"
+        return st
+
+    @app.post("/v1/sandbox/sessions")
+    async def sbx_create(request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        body = await request.json() if (await request.body()) else {}
+        try:
+            if body.get("fork_from"):
+                rec = svc.fork(p.tenant, body["fork_from"], max_sessions=p.max_sessions)
+            else:
+                rec = svc.create(p.tenant, files=body.get("files"), max_sessions=p.max_sessions)
+        except SandboxError as ex:
+            return err(ex.code, str(ex))
+        return JSONResponse(
+            dict(id=rec.id, tenant=rec.tenant, parent=rec.parent_id, fork_us=rec.fork_us, created_at=rec.created_at),
+            status_code=201,
+        )
+
+    @app.post("/v1/sandbox/sessions/{sid}/fork")
+    async def sbx_fork(sid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        try:
+            rec = svc.fork(p.tenant, sid, max_sessions=p.max_sessions)
+        except SandboxError as ex:
+            return err(ex.code, str(ex))
+        return JSONResponse(
+            dict(id=rec.id, tenant=rec.tenant, parent=rec.parent_id, fork_us=rec.fork_us, created_at=rec.created_at),
+            status_code=201,
+        )
+
+    @app.post("/v1/sandbox/sessions/{sid}/exec")
+    async def sbx_exec(sid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        body = await request.json()
+        cmd = body.get("command") or body.get("code")
+        if not cmd:
+            return err(400, "missing 'command'")
+        try:
+            rec = svc.get(p.tenant, sid, admin=p.admin)
+            return svc.exec(rec, cmd)
+        except SandboxError as ex:
+            return err(ex.code, str(ex))
+
+    @app.get("/v1/sandbox/sessions/{sid}/files")
+    async def sbx_files(sid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        try:
+            rec = svc.get(p.tenant, sid, admin=p.admin)
+            files = svc.export_files(rec)
+            return {"files": {k: v.decode("utf-8", "replace") for k, v in sorted(files.items())}}
+        except SandboxError as ex:
+            return err(ex.code, str(ex))
+
+    @app.get("/v1/sandbox/sessions/{sid}/diff")
+    async def sbx_diff(sid: str, request: Request, format: str = "text"):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        try:
+            rec = svc.get(p.tenant, sid, admin=p.admin)
+            d = svc.diff(rec)
+        except SandboxError as ex:
+            return err(ex.code, str(ex))
+        return d if format == "json" else PlainTextResponse(d["diff"], media_type="text/x-diff")
+
+    @app.post("/v1/sandbox/sessions/{sid}/cc/handshake")
+    async def sbx_cc_hs(sid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        body = await request.json()
+        try:
+            rec = svc.get(p.tenant, sid, admin=p.admin)
+            return svc.cc_handshake(rec, body["client_pub_b64"])
+        except (SandboxError, KeyError) as ex:
+            return err(getattr(ex, "code", 400), str(ex))
+
+    @app.post("/v1/sandbox/sessions/{sid}/cc/put_sealed")
+    async def sbx_cc_put(sid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        body = await request.json()
+        try:
+            rec = svc.get(p.tenant, sid, admin=p.admin)
+            return svc.cc_put_sealed(rec, body["seq"], body["ct_b64"], body["tag_b64"])
+        except (SandboxError, KeyError) as ex:
+            return err(getattr(ex, "code", 400), str(ex))
+
+    @app.post("/v1/sandbox/sessions/{sid}/cc/exec_sealed")
+    async def sbx_cc_exec(sid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        body = await request.json()
+        try:
+            rec = svc.get(p.tenant, sid, admin=p.admin)
+            return svc.cc_exec_sealed(rec, body["seq"], body["ct_b64"], body["tag_b64"])
+        except (SandboxError, KeyError) as ex:
+            return err(getattr(ex, "code", 400), str(ex))
+
+    @app.post("/v1/sandbox/sessions/{sid}/cc/read_sealed")
+    async def sbx_cc_read(sid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        body = await request.json()
+        try:
+            rec = svc.get(p.tenant, sid, admin=p.admin)
+            return svc.cc_read_sealed(rec, body["seq"], body["ct_b64"], body["tag_b64"])
+        except (SandboxError, KeyError) as ex:
+            return err(getattr(ex, "code", 400), str(ex))
+
+    @app.delete("/v1/sandbox/sessions/{sid}")
+    async def sbx_delete(sid: str, request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        try:
+            svc.destroy(p.tenant, sid, admin=p.admin)
+        except SandboxError as ex:
+            return err(ex.code, str(ex))
+        return {"id": sid, "deleted": True}
