@@ -6,7 +6,7 @@
 <h1 align="center">GCPU</h1>
 
 <p align="center">
-  <b>A GPU-resident operating system for LLM inference and coding agents.</b><br>
+  <b>An operating system for agents that lives on the GPU.</b><br>
   One persistent CUDA graph runs the model, continuous-batching scheduler, paged KV / hybrid prefix cache,
   token-ID tool parser, capability policy, per-agent VRAM file system, shell, <code>git</code>, <code>sqlite3</code>,
   and <code>python3</code>. The host CPU only boots it—after <code>READY</code>, the boot process can be
@@ -30,7 +30,7 @@
 
 ## Live console
 
-![GCPU hacker-mode console: live agent log (sample data)](docs/img/console_log.png)
+![GCPU hacker-mode console: live agent log (sample data)](docs/img/console_live_log.png)
 
 A single 160×50 screen model drives the curses terminal (`gcpu_console.py`), the browser HUD (`/console`, with live link
 indicator, `F1`–`F3` panes, `F4` CRT scanline toggle, theme switcher, and inline command drawer), framebuffer PNGs, and
