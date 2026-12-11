@@ -13,10 +13,10 @@
 
 <table width="100%">
   <tr>
-    <td align="center" valign="top" width="25%"><h3>2.4×</h3>faster first token<br><sub>80 ms vs. 193 ms for vLLM,<br>16 users on one A100</sub></td>
-    <td align="center" valign="top" width="25%"><h3>130×</h3>faster sandboxes<br><sub>1,000 isolated tool turns: 0.72 s<br>vs. 94 s with <code>bwrap</code></sub></td>
-    <td align="center" valign="top" width="25%"><h3>0 bytes</h3>plaintext in host RAM<br><sub>prompts, files and code are<br>decrypted only on the GPU</sub></td>
-    <td align="center" valign="top" width="25%"><h3>0.00</h3>CPU cores after boot<br><sub>at 2,471 tok/s;<br>vLLM needs 1.49</sub></td>
+    <td align="center" valign="top" width="25%"><h3>2.4×</h3>faster first token<br><sub>80 ms vs. 193 ms for vLLM,<br>16 users on one A100</sub><br><img src="docs/assets/spacer.png" width="1000" height="1" alt=""></td>
+    <td align="center" valign="top" width="25%"><h3>130×</h3>faster sandboxes<br><sub>1,000 isolated tool turns: 0.72 s<br>vs. 94 s with <code>bwrap</code></sub><br><img src="docs/assets/spacer.png" width="1000" height="1" alt=""></td>
+    <td align="center" valign="top" width="25%"><h3>0 bytes</h3>plaintext in host RAM<br><sub>prompts, files and code are<br>decrypted only on the GPU</sub><br><img src="docs/assets/spacer.png" width="1000" height="1" alt=""></td>
+    <td align="center" valign="top" width="25%"><h3>0.00</h3>CPU cores after boot<br><sub>at 2,471 tok/s;<br>vLLM needs 1.49</sub><br><img src="docs/assets/spacer.png" width="1000" height="1" alt=""></td>
   </tr>
 </table>
 
