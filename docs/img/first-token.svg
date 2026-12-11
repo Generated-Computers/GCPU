@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 404" width="1000" height="404" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Time to first token, GCPU vs. vLLM</title>
+<desc id="d">Median time to first token, streaming chat with Llama-3.1-8B on one A100. 4 users: GCPU 74 ms, vLLM 92 ms. 16 users: GCPU 80 ms, vLLM 193 ms. 64 users: GCPU 257 ms, vLLM 491 ms. Lower is better.</desc>
+<rect x="0.5" y="0.5" width="999" height="403" rx="14" fill="#0b0e0c" stroke="#1b211d"/>
+<text x="40" y="52" font-size="20" font-weight="700" fill="#e9eeea" text-anchor="start">Time to first token</text>
+<text x="40" y="78" font-size="14.5" font-weight="400" fill="#98a29b" text-anchor="start">Median, streaming chat with Llama-3.1-8B on one A100. Lower is better.</text>
+<rect x="806" y="41" width="12" height="12" rx="2" fill="#33b86c"/>
+<text x="825" y="52" font-size="14.5" font-weight="400" fill="#e9eeea" text-anchor="start">GCPU</text>
+<rect x="888" y="41" width="12" height="12" rx="2" fill="#6a756d"/>
+<text x="907" y="52" font-size="14.5" font-weight="400" fill="#e9eeea" text-anchor="start">vLLM</text>
+<line x1="214.0" y1="108" x2="214.0" y2="315" stroke="#2c352f" stroke-width="1"/>
+<text x="214.0" y="337" font-size="13.5" font-weight="400" fill="#6f7972" text-anchor="middle">0</text>
+<line x1="351.0" y1="108" x2="351.0" y2="315" stroke="#1a201c" stroke-width="1"/>
+<text x="351.0" y="337" font-size="13.5" font-weight="400" fill="#6f7972" text-anchor="middle">100</text>
+<line x1="488.0" y1="108" x2="488.0" y2="315" stroke="#1a201c" stroke-width="1"/>
+<text x="488.0" y="337" font-size="13.5" font-weight="400" fill="#6f7972" text-anchor="middle">200</text>
+<line x1="625.0" y1="108" x2="625.0" y2="315" stroke="#1a201c" stroke-width="1"/>
+<text x="625.0" y="337" font-size="13.5" font-weight="400" fill="#6f7972" text-anchor="middle">300</text>
+<line x1="762.0" y1="108" x2="762.0" y2="315" stroke="#1a201c" stroke-width="1"/>
+<text x="762.0" y="337" font-size="13.5" font-weight="400" fill="#6f7972" text-anchor="middle">400</text>
+<line x1="899.0" y1="108" x2="899.0" y2="315" stroke="#1a201c" stroke-width="1"/>
+<text x="899.0" y="337" font-size="13.5" font-weight="400" fill="#6f7972" text-anchor="middle">500 ms</text>
+<text x="40" y="144.5" font-size="15" font-weight="700" fill="#e9eeea" text-anchor="start">4 users</text>
+<text x="200" y="133.0" font-size="14" font-weight="400" fill="#98a29b" text-anchor="end">GCPU</text>
+<path d="M214,118 h97.38000000000001 a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h-97.38000000000001 z" fill="#33b86c"/>
+<text x="324.38" y="133.0" font-size="14.5" font-weight="700" fill="#e9eeea" text-anchor="start">74 ms</text>
+<text x="200" y="156.0" font-size="14" font-weight="400" fill="#98a29b" text-anchor="end">vLLM</text>
+<path d="M214,141 h122.04 a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h-122.04 z" fill="#6a756d"/>
+<text x="349.04" y="156.0" font-size="14.5" font-weight="400" fill="#98a29b" text-anchor="start">92 ms</text>
+<text x="40" y="217.5" font-size="15" font-weight="700" fill="#e9eeea" text-anchor="start">16 users</text>
+<text x="200" y="206.0" font-size="14" font-weight="400" fill="#98a29b" text-anchor="end">GCPU</text>
+<path d="M214,191 h105.60000000000001 a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h-105.60000000000001 z" fill="#33b86c"/>
+<text x="332.6" y="206.0" font-size="14.5" font-weight="700" fill="#e9eeea" text-anchor="start">80 ms</text>
+<text x="200" y="229.0" font-size="14" font-weight="400" fill="#98a29b" text-anchor="end">vLLM</text>
+<path d="M214,214 h260.41 a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h-260.41 z" fill="#6a756d"/>
+<text x="487.41" y="229.0" font-size="14.5" font-weight="400" fill="#98a29b" text-anchor="start">193 ms</text>
+<text x="562.4100000000001" y="217.5" font-size="14.5" fill="#e9eeea"><tspan font-weight="700">2.4× faster</tspan><tspan fill="#98a29b"> with GCPU</tspan></text>
+<text x="40" y="290.5" font-size="15" font-weight="700" fill="#e9eeea" text-anchor="start">64 users</text>
+<text x="200" y="279.0" font-size="14" font-weight="400" fill="#98a29b" text-anchor="end">GCPU</text>
+<path d="M214,264 h348.09000000000003 a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h-348.09000000000003 z" fill="#33b86c"/>
+<text x="575.09" y="279.0" font-size="14.5" font-weight="700" fill="#e9eeea" text-anchor="start">257 ms</text>
+<text x="200" y="302.0" font-size="14" font-weight="400" fill="#98a29b" text-anchor="end">vLLM</text>
+<path d="M214,287 h668.6700000000001 a4,4 0 0 1 4,4 v12 a4,4 0 0 1 -4,4 h-668.6700000000001 z" fill="#6a756d"/>
+<text x="895.6700000000001" y="302.0" font-size="14.5" font-weight="400" fill="#98a29b" text-anchor="start">491 ms</text>
+<text x="40" y="380" font-size="13.5" font-weight="400" fill="#6f7972" text-anchor="start">Source: core/tests/cpu_flat.py. Full table under Proof.</text>
+</svg>

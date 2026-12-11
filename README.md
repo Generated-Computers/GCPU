@@ -7,15 +7,15 @@
 
 <p align="center">
   <b>The operating system for AI agents, running entirely on the GPU.</b><br>
-  The model, the sandbox and the encryption run in one CUDA graph, so an agent never leaves the GPU.<br>
-  As a result, agents get their first token sooner, run tools in instant sandboxes and keep their data on the chip.
+  Today, agents think on the GPU but act on the CPU, crossing between the two on every turn.<br>
+  GCPU moves the whole computer onto the GPU, so they never have to cross.
 </p>
 
 <div align="center">
 <table>
   <tr>
     <td align="center" width="25%"><h3>2.4×</h3>faster first token<br><sub>80 ms vs. 193 ms for vLLM,<br>16 users on one A100</sub></td>
-    <td align="center" width="25%"><h3>130×</h3>faster sandboxed tool calls<br><sub>1,000 isolated turns: 0.72 s<br>vs. 94 s with <code>bwrap</code></sub></td>
+    <td align="center" width="25%"><h3>130×</h3>faster sandboxes<br><sub>1,000 isolated tool turns: 0.72 s<br>vs. 94 s with <code>bwrap</code></sub></td>
     <td align="center" width="25%"><h3>0 bytes</h3>of plaintext in host RAM<br><sub>prompts, files and code are<br>decrypted only on the GPU</sub></td>
     <td align="center" width="25%"><h3>0.00</h3>CPU cores after boot<br><sub>at 2,471 tok/s;<br>vLLM needs 1.49</sub></td>
   </tr>
@@ -23,11 +23,11 @@
 </div>
 
 <p align="center">
+  <a href="#how-it-works"><b>How it works</b></a> ·
+  <a href="#what-you-can-build"><b>What you can build</b></a> ·
   <a href="#try-it-in-30-seconds"><b>Quick start</b></a> ·
   <a href="#plug-it-into-your-agent"><b>Use with Claude Code or Cursor</b></a> ·
-  <a href="#what-you-can-build"><b>What you can build</b></a> ·
-  <a href="#proof"><b>Benchmarks</b></a> ·
-  <a href="docs/CONFIDENTIAL_AGENTS.md"><b>Security</b></a>
+  <a href="#proof"><b>Benchmarks</b></a>
 </p>
 
 <p align="center">
@@ -38,64 +38,102 @@
 
 ---
 
-## Three things change when an agent stays on the GPU
+## Why GCPU exists
 
-### 1. It gets its first token sooner, even under load
+Every computer you have used puts the CPU in charge, with the GPU as its helper. The CPU hands the GPU work, waits, takes the
+results back and decides what happens next.
 
-An agent waits for a first token on every turn, hundreds of times in a single task. That makes time to first token the speed an agent
-feels most. With GCPU, that wait stays short as more users arrive:
+AI agents don't fit this design. An agent thinks on the GPU, but every time it acts (runs a test, edits a file, calls
+`git`), the work has to travel to the CPU and back:
 
 ```text
-Time to first token, p50 · Llama-3.1-8B · one A100 · lower is better
-
- 4 users  GCPU  ███▊                        74 ms
-          vLLM  ████▋                       92 ms
-
-16 users  GCPU  ████                        80 ms
-          vLLM  █████████▋                 193 ms
-
-64 users  GCPU  ████████████▉              257 ms
-          vLLM  ████████████████████████▌  491 ms
+GPU → HTTP → Python serving loop → orchestrator → container → disk → HTTP → GPU
 ```
 
-There are three reasons:
+An agent makes this trip on every turn, hundreds of times per task. Each trip delays the next token, keeps CPU cores and
+containers busy, and leaves your data in plaintext in host memory.
 
-- **The agent's memory stays on the GPU.** Between turns, the agent's KV cache stays parked in VRAM. To resume, GCPU sends only the
-  new tool result, not the whole history over HTTP. A turn resumes in **37.5 ms**; vLLM takes 58.0 ms (**−35%**).
-- **The scheduler is a GPU kernel, not a Python loop.** It runs in 56 µs and starts new prompts as soon as the GPU has room.
-- **Shared prompts are cached on the GPU.** A warm 1.3k-token system and tools prompt starts in **54–58 ms**, compared with
-  186–214 ms from a cold start (**−71%**).
+**We didn't make the trip faster. We removed it.**
 
-Generating tokens is faster too: **+34.8%** tok/s for a single stream (Qwen4-35B-A3B with MTP), and **+50.2%** on copy-and-edit
-work with n-gram drafting.
+GCPU rebuilds the computer inside the GPU. The scheduler, the agent's memory, its files, its shell and its tools all live
+there. The CPU starts everything up and is then put to sleep, while the agents keep working.
 
-*The cost:* under heavy load, the gaps between later tokens vary more (p95 38 ms vs. 13 ms at 16 users). The median gap is the same.
+![The GCPU console](docs/img/console_live_log.png)
+<sub>The GCPU console. Bottom right, the host process: <code>state T frozen</code>, <code>cpu since ready 0.00 s</code>.
+On the left, the agents are still running tests and forking branches on the GPU. (This screenshot uses sample data.)</sub>
+<!-- TODO: replace with a real 20-second recording: the agent log next to `htop` showing the boot process in state T at 0.0% CPU. -->
+
+---
+
+## How it works
+
+<img src="docs/img/how-it-works.svg" width="100%" alt="Clients send requests to the GPU. Inside the GPU, one CUDA graph runs every agent turn as a loop: schedule, think, act, resume. Agent memory and workspaces live in GPU memory. The CPU boots the graph and is then stopped.">
+
+GCPU boots like any other program: the CPU loads the model and builds the graph. Then it launches **one CUDA graph, once**,
+and that graph never ends. Every agent turn goes around the same loop inside it:
+
+1. **Schedule.** A GPU kernel decides which agents run next. In a normal server, a Python loop on the CPU does this.
+2. **Think.** The model runs on vLLM's own kernels, so the math is the same as vLLM's.
+3. **Act.** When the model calls a tool, `agentd` (the agent runtime, part of the same graph) reads the call, checks it
+   against a policy and runs it in the agent's workspace.
+4. **Resume.** The result goes back to the agent. Its memory never left the GPU, so only the new result has to be read.
+
+Clients on the same machine reach the graph through shared memory. Clients on other machines use one-sided RDMA, where the network card writes requests
+straight into memory the GPU reads. No server process sits in the path, so once the graph is running the CPU has nothing left
+to do, and GCPU stops it.
+
+A few tool calls still need a real process or the network. These go to an optional, locked-down worker on the host (the
+*host jail*). In GPU-only mode, they are declined instead.
+
+### The parts of a computer, rebuilt on the GPU
+
+| A computer needs… | A normal agent server | GCPU |
+|---|---|---|
+| **Something in charge** | The CPU, running Linux and a Python serving loop | A scheduler kernel on the GPU |
+| **Programs** | Processes in containers on CPU machines | `bash`, `git`, `python3` and `sqlite3` on GPU threads |
+| **Files** | Disk, copied for every sandbox | A file system in GPU memory, where copies are free |
+| **Memory of the conversation** | Re-sent over HTTP on every turn | Kept in GPU memory between turns |
+| **A way in and out** | The CPU's network stack | The network card writes into memory the GPU reads |
+| **A safe place for secrets** | Host RAM, in plaintext | GPU memory, the only place data is decrypted |
+
+---
+
+## Three things change when an agent stays on the GPU
+
+### 1. Agents get their first token sooner, even under load
+
+An agent waits for a first token on every turn, so this is the speed it feels most. Its memory stays on the GPU and nothing
+waits on a CPU loop, so the wait stays short as more users arrive:
+
+<img src="docs/img/first-token.svg" width="100%" alt="Median time to first token, Llama-3.1-8B on one A100. 4 users: GCPU 74 ms, vLLM 92 ms. 16 users: GCPU 80 ms, vLLM 193 ms. 64 users: GCPU 257 ms, vLLM 491 ms.">
+
+Resuming an agent turn takes **37.5 ms**, compared with 58.0 ms for vLLM. *Trade-off:* under heavy load, the gaps between
+later tokens vary more (p95 38 ms vs. 13 ms at 16 users). The median gap is the same.
 
 ### 2. Every agent gets its own computer, and copying it is free
 
-Each agent gets a full workspace on the GPU: `bash` with about 50 coreutils, `git`, `make`, `cc`, `sqlite3` and `python3`.
-You don't need containers or a fleet of CPU machines. Workspaces are copy-on-write in VRAM, so a fork takes **~15 µs** and
-copies nothing.
+Each agent works in its own workspace in GPU memory, with `bash`, `git`, `python3` and `sqlite3`. A fork shares everything
+until something changes, so it takes **~15 µs** and copies nothing. An agent can save a checkpoint before every risky step,
+or try many fixes at once.
 
-- **1,000 isolated tool turns:** **0.72 s**, compared with 94.0 s with `bwrap` (**130×**)
-- **128 branches, each forked, patched, tested and diffed:** **0.33 s**, compared with 24.4 s with `bwrap` (**73.5×**)
-- **256 forks of a 128 MiB repo:** **0.008 ms**
-- **100-task coding benchmark, same model:** **72/100**, compared with 66.3 for vLLM with a host agent loop
+- **1,000 isolated tool turns:** 0.72 s, compared with 94 s with `bwrap` (**130×**)
+- **128 branches**, each forked, patched, tested and diffed: 0.33 s, compared with 24.4 s (**73.5×**)
 
-Try it without model weights: `python3 examples/01_backtracking_coding_agent.py --gpu 0`
+See it without model weights: `python3 examples/01_backtracking_coding_agent.py --gpu 0`
 
-### 3. Its data never leaves the chip
+### 3. Data never leaves the chip
 
-- **Sealed inside GPU memory:** in encrypted mode, prompts, files, SQL and Python are decrypted only inside GPU
-  memory (X25519 + ChaCha20-Poly1305 over explicit DMA). Host RAM only holds ciphertext. Tampered or replayed messages are
-  rejected inside GPU kernels. This costs **58 µs** per turn.
-- **Text can't fake a tool call:** tool calls are recognised from the model's token IDs, not by matching text, so a
-  file or web page can't produce one. A capability policy also limits what each tool call can do. **72/72** red-team attacks were blocked
-  with **0** escapes, and **36.6 M** fuzz runs found 36 bugs, all fixed.
-- **Tenants are kept apart:** each tenant gets its own prefix cache, and Python runs with hardware memory separation (CUDA MPS). Tenants
-  also get their own API keys and quotas, and usage is exported as Prometheus metrics for billing.
+In encrypted mode, prompts, files and code are decrypted only inside GPU memory, so the host only ever holds ciphertext.
+Tool calls are read from the model's token IDs, so text in a file or web page can't fake one. A policy also limits what
+each call may do.
 
-Try it: `python3 examples/03_confidential_enclave_agent.py --gpu 0`
+- **72/72** red-team attacks blocked, with **0** escapes
+- **58 µs** of encryption overhead per turn
+
+See it: `python3 examples/03_confidential_enclave_agent.py --gpu 0`
+
+> **All three at once:** your agent answers in milliseconds, tries 128 futures at once and keeps the one that passes.
+> None of it touches the CPU or leaves the chip.
 
 ---
 
@@ -109,26 +147,6 @@ Try it: `python3 examples/03_confidential_enclave_agent.py --gpu 0`
 | **A private agent for regulated data.** It works on bank or patient records in a sealed enclave, and the server operator only ever sees ciphertext. | Security + sandbox | [example 03](examples/03_confidential_enclave_agent.py) |
 | **An agent cloud in one box.** Many tenants share one GPU, with keys, quotas and billing, and there is no fleet of CPU sandbox machines to run. | All three | [example 04](examples/04_multitenant_cloud_node.py) |
 | **A GPU sandbox for the agent you already use.** It plugs into Claude Code, Cursor or Antigravity in 60 seconds. | Sandbox + security | [MCP setup](examples/06_mcp_configs/README.md) |
-
----
-
-## Why it works: one decision
-
-In a normal agent stack, every turn makes a round trip through the host:
-
-```text
-GPU → HTTP → Python serving loop → orchestrator → container fleet → disk → HTTP → GPU
-```
-
-Each GPU costs 1–2 CPU cores, each sandbox fork takes 10–200 ms, and your data sits in plaintext in host RAM.
-
-GCPU puts the whole loop inside **one CUDA graph that never exits**. The CPU loads the weights, launches the graph and is then
-put to sleep with `SIGSTOP`. Speed, sandboxing and security all follow from that one decision.
-
-![The GCPU console](docs/img/console_live_log.png)
-<sub>The GCPU console. Bottom right, the host process: <code>state T frozen</code>, <code>cpu since ready 0.00 s</code>.
-On the left, the agents are still running tests and forking branches on the GPU. (This screenshot uses sample data.)</sub>
-<!-- TODO: replace with a real 20-second recording: the agent log next to `htop` showing the boot process in state T at 0.0% CPU. -->
 
 ---
 
@@ -250,34 +268,31 @@ of server CPU.
 
 ---
 
-## How it works
+## Under the hood
 
-```text
-BOOT (CPU, once)                          STEADY STATE (GPU only — boot process SIGSTOPped)
-load weights via vLLM adapter             WHILE (!stop) {
-capture decode/mixed/MTP CUDA graphs  ──▶   sample_kernel   (8-21 µs)    exact Gumbel-max / greedy
-allocate VRAM file system + agentd rings    sched_kernel    (56 µs)      lanes, prefix cache, checkpoints
-launch ONE resident CUDA graph              IF(g_k) { model step }       vLLM kernels / NVLink all-reduce
-                                          }  ||  agentd                  tool parse, policy, CoW VFS, bash/git/py
-```
+Each part has its own detailed design notes next to the code:
 
-- **`core/`, the kernel:** the resident CUDA graph engine. It reuses vLLM's model math, quantization (FP8, AWQ, BF16) and
-  attention kernels through graph capture, and replaces the Python dispatch loop with a 56 µs GPU scheduler.
-- **`sandbox/`, the userland:** `agentd` and `libsbx_sandbox_gpu.so`. It provides the copy-on-write VRAM file system, GPU `bash` with about 50
-  coreutils, `awk`, `jq`, `sed`, `git`, `sqlite3`, native CPython 3.12, the enclave, the REST API, the SDK, the MCP server and the console.
-- **`vm/`, language VMs:** `rvvm` (RISC-V with a Linux syscall layer, interpreter and JIT) and the native CPython tooling.
+| Path | What's there | Read more |
+|---|---|---|
+| `core/` | The kernel: the resident CUDA graph, the GPU scheduler, prefix cache, encrypted lanes, RDMA, vLLM and HF adapters | [core/README.md](core/README.md) |
+| `sandbox/` | The userland: `agentd`, the VRAM file system, GPU `bash` and tools, the policy, the host jail, REST API, SDK, MCP server, console | [sandbox/README.md](sandbox/README.md) |
+| `vm/` | Language VMs: `rvvm` (RISC-V) and native CPython tooling | [vm/README.md](vm/README.md) |
+| `examples/` | Six runnable examples that need no model weights | [above](#what-you-can-build) |
+| `bench/` | The 100-task coding benchmark and the GPU-vs-host sandbox benchmarks | [REPORT.md](bench/agentic/REPORT.md) |
+| `docs/` | Security, benchmarks, setup and status | [Confidential agents](docs/CONFIDENTIAL_AGENTS.md) · [Security deployment](docs/SECURITY_DEPLOYMENT.md) · [Status](docs/STATUS.md) |
 
 ### Words you'll see
 
 | Term | Meaning |
 |---|---|
 | **Resident graph** | The one CUDA graph that runs for as long as GCPU does. It is GCPU's kernel. |
-| **Lane** | One agent's slot in the scheduler. Lanes can be isolated per tenant and encrypted. |
+| **Lane** | One client's connection into the graph. Lanes can be isolated per tenant and encrypted. |
 | **Park / resume** | An agent between turns. Its KV cache stays on the GPU, so it resumes without re-reading its history. |
-| **Fork** | A copy-on-write snapshot of a workspace in VRAM. It takes about 15 µs and adds a 30 B overlay. |
-| **agentd** | The agent runtime on the GPU. It parses tool calls, applies policy and runs the tools. |
+| **Fork** | A copy-on-write snapshot of a workspace in GPU memory. It takes about 15 µs and adds a 30 B overlay. |
+| **agentd** | The agent runtime inside the graph. It reads tool calls, applies the policy and runs the tools. |
 | **Enclave** | The encrypted mode. Plaintext exists only in GPU memory. |
-| **GPU-only** | A mode where tool calls that can't run on the GPU are declined instead of being sent to the host. |
+| **Host jail** | A locked-down worker on the host for the few calls the GPU can't run yet. |
+| **GPU-only** | A mode where those calls are declined instead of being sent to the host jail. |
 
 ---
 
@@ -287,31 +302,17 @@ launch ONE resident CUDA graph              IF(g_k) { model step }       vLLM ke
 encrypted Python and SQLite jobs, and multi-tenant agent nodes.
 
 **Not yet a good fit:** heavy multi-threaded native builds (`cargo`, `llvm`, large `npm` trees) and tools that depend on the
-network. Both still belong on CPU hosts for now (GPU networking is [in progress](#where-its-going)).
-
----
+network. Both still belong on CPU hosts for now.
 
 ## Where it's going
 
+The GPU computer is getting its own network, and its security is moving onto confidential-computing hardware.
 Full status: [docs/STATUS.md](docs/STATUS.md).
 
 - **Networking on the GPU:** TCP/IP, TLS 1.3, HTTP, `curl` and `git clone` already work over a test link. Next: Python sockets and `pip install`.
 - **Hardware confidential computing:** validation inside an H100/H200/B200 confidential VM, with signed NVIDIA attestation.
 - **Smarter search:** `top_p` / `top_k` sampling for branches, then K=4 and K=8 sweeps on the full benchmark.
 - **Defaults:** making `--gpu-only` the default and promoting native `git` and `cc` out of experimental.
-
----
-
-## Repository layout
-
-| Path | What's there |
-|---|---|
-| `core/` | Resident CUDA graph engine, encrypted lanes, RDMA, vLLM and HF adapters |
-| `sandbox/` | `agentd`, GPU userland, REST API, Python SDK, MCP server, console |
-| `vm/` | `rvvm` and native CPython tooling |
-| `examples/` | Six runnable examples that need no model weights |
-| `bench/` | The 100-task coding benchmark and the GPU-vs-host sandbox benchmarks |
-| `docs/` | [Confidential agents](docs/CONFIDENTIAL_AGENTS.md) · [Sandbox benchmark](docs/SANDBOX_BENCHMARK.md) · [Security deployment](docs/SECURITY_DEPLOYMENT.md) · [Running](docs/RUNNING.md) · [Status](docs/STATUS.md) |
 
 ## License
 
