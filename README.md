@@ -28,7 +28,7 @@
 
 ## The console
 
-![GCPU hacker-mode console: live agent log (sample data)](docs/img/console_log.png)
+![GCPU hacker-mode console: live agent log (sample data)](docs/img/console_live_log.png)
 
 A live 160×50 console shows every agent turn, tool placement, GPU utilization, memory pool, inference rate, and host CPU
 budget. Use it in a terminal (`gcpu_console.py`), in a browser (`/console`, with HUD controls, `F4` CRT toggle, and
