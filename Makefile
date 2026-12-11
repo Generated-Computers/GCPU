@@ -102,10 +102,17 @@ demo: sandbox-gpu $(S)/vfs_fork_bench
 bench-sandbox: sandbox-gpu $(S)/vfs_fork_bench
 	python3 bench/sandbox_vs_host.py --gpu $(or $(GPU),0)
 
+bench-scale: sandbox-gpu $(S)/vfs_fork_bench
+	python3 bench/sandbox_scale_bench.py --gpu $(or $(GPU),0)
+
+test-core-cc: core
+	$(NVCC) -O2 -std=c++17 -arch=$(ARCH) -o /tmp/test_cc_explicit_lane core/tests/test_cc_explicit_lane.cu -Lcore/gcpu_core -Xlinker -rpath,$(abspath core/gcpu_core) -lgcpu_core
+	CUDA_VISIBLE_DEVICES=$(or $(GPU),0) /tmp/test_cc_explicit_lane
+
 stack-check:
 	cd sandbox && python3 tests/stack_budget.py $(if $(LOG),--log $(abspath $(LOG)),)
 
 clean:
 	rm -rf $(S)/obj; $(MAKE) -C vm clean; rm -f $(S)/*.so $(S)/sh_gpu_test $(S)/tok_gpu_test core/gcpu_core/*.so core/gcpu_core/gcpu-rdma
 
-.PHONY: all core sandbox sandbox-gpu vm stack-check gpu-tests tokenizer test demo bench-sandbox clean
+.PHONY: all core sandbox sandbox-gpu vm stack-check gpu-tests tokenizer test demo bench-sandbox bench-scale test-core-cc clean

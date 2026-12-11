@@ -47,9 +47,9 @@ separate container fleet. GCPU puts the inference control plane and the agent's 
 |---|---|---|
 | **Server host CPU under load** | 1.21–1.49 CPU cores/GPU (`vllm serve` loop + HTTP) | **0.00 CPU cores** up to **2,471 tok/s** (boot & RDMA processes `SIGSTOP`ped; **~56 µs** GPU scheduler) |
 | **Multi-turn agent TTFT** | Full-history resubmit over HTTP + host orchestrator | **−35% to −38% resume TTFT** (and **−71%** with hybrid prompt cache); parked KV stays resident in the graph |
-| **Sandbox & tool execution** | Docker / Firecracker / gVisor / `bwrap` on CPU nodes | **Zero container fleet** — **100%** of coding calls on GPU; standalone `/v1/sandbox/*` API + SDK + MCP (**0.75 ms** vs. **78.3 ms** `bwrap`, **104× faster**; **83.5 ms** GPU Python 3.12 vs. **98.1 ms** `bwrap`); **72/72** attacks blocked |
-| **Workspace branching & reset** | OverlayFS / `git worktree` / container clone | **0.008 ms** for **256 CoW forks** of a 128 MiB repo (**0.03 µs/branch**, **30 B** overlay); **128× faster** than `git worktree` (**14.7 ms** vs. **1,885 ms** for 32 branches) |
-| **Remote & encrypted transport** | HTTP / gRPC plaintext on server CPU | One-sided RoCE/IB RDMA (**6 ms** task, **0.000 s** server CPU) **+** E2E encrypted GPU enclave (`X25519` + `ChaCha20-Poly1305` in HBM: **0.78 ms** shell / **83.5 ms** Python 3.12, **0 plaintext bytes** on host) |
+| **Sandbox & tool execution** | Docker / Firecracker / gVisor / `bwrap` on CPU nodes | **Zero container fleet** — **100%** of coding calls on GPU; **1,000 isolated turns in 0.72 s** vs. **94.0 s** `bwrap` (**130.5× faster**; **1.2 min vs. 2.61 hr** at 100k turns); **72/72** attacks blocked |
+| **Workspace branching & reset** | OverlayFS / `git worktree` / container clone | **0.008 ms** for **256 CoW forks** of a 128 MiB repo (**30 B** overlay); **128-branch 500-file patch+diff in 0.33 s** vs. **24.4 s** `bwrap` (**73.5× faster**; **382× faster** fork than `git worktree`) |
+| **Remote & encrypted transport** | HTTP / gRPC plaintext on server CPU | One-sided RoCE/IB RDMA (**6 ms** task, **0.000 s** server CPU) **+** E2E encrypted GPU enclave & explicit-DMA core lanes (`X25519` + `ChaCha20-Poly1305` in HBM: **1,000 sealed turns in 0.78 s**, **0 B host plaintext**) |
 
 ### Why this matters for systems & agent engineers
 
@@ -136,20 +136,20 @@ tokens), scaling **128 concurrent agents** on one A100 from 100/128 timed-out to
   **7/7 PASS in 0.74 s** (`4,128 MiB` peak total VRAM in `test_npyvm_mps.py`).
 - **Standalone Zero-Container GPU Sandbox, Python SDK & MCP Server (`make sandbox-gpu`, `gcpu_sandbox_serve.py`, `gcpu_sdk.py`, `gcpu_mcp_server.py`):**
   Runs on any NVIDIA GPU with **zero LLM weights** (`libsbx_sandbox_gpu.so`), exposing `/v1/sandbox/*` and `/v1/cc/*`
-  with Bearer API key auth (`auth.py`), strict per-tenant isolation, host-git-free `/diff`, a zero-dependency Python
-  SDK (`with GcpuSandbox(url, api_key=..., encrypted=True) as sbx:`), and a standard JSON-RPC 2.0 MCP stdio server for
-  Claude Code / Cursor / LangGraph. Optionally links native `nvptx64` CPython 3.12 + SQLite 3.55 (`--python-cubin` /
-  `--python-usr`) directly inside GPU HBM. Reproducible head-to-head benchmark vs. Linux `bwrap` + `git worktree` on
-  A100 (`make bench-sandbox`, [bench/sandbox_vs_host.py](bench/sandbox_vs_host.py), 64-file repo × 32 branches):
-  - **Shell exec:** **0.752 ms** plain / **0.783 ms** E2E encrypted vs. **78.3 ms** `bwrap` (**104× faster**, only 31 µs AEAD overhead).
-  - **32-way workspace fork:** **14.7 ms** API total (**15.4 µs** GPU CoW kernel) vs. **168.9 ms** `copytree` (**11.5×**) and **1,885 ms** `git worktree` (**128×**); 32× edit+verify+diff in **299 ms** vs. **4,357 ms** (**14.5×**).
-  - **Python 3.12 JSON + SQLite in GPU HBM:** **83.5 ms** plain **and** **83.5 ms** E2E encrypted vs. **98.1 ms** in host `bwrap` (**0 plaintext bytes** in host RAM or on the wire; verified in `test_sdk_mcp_python.py`).
-- **End-to-End Encrypted GPU Enclave (`sbx_sandbox_gpu.cu`, `cc_attest.py`):** Uses explicit `cudaMemcpyAsync` DMA only
-  (zero `cudaHostRegisterMapped` zero-copy host pointers—H100/H200/B200 CC-compliant) with in-GPU RFC 7748 X25519,
-  HKDF-SHA256, and RFC 8439 ChaCha20-Poly1305 AEAD. Live-verified on A100 (`test_sandbox_cc.py`, `test_sdk_mcp_python.py`):
-  RFC 8439/7748 GPU self-test **PASS**, sealed shell/Python/SQLite execution with **0 plaintext bytes** on host wire,
-  1-bit ciphertext tamper rejected (**HTTP 403**), replay attack rejected (**HTTP 400**), and live NVML CC posture via
-  `/v1/cc/attestation`.
+  with Bearer API key auth (`auth.py`), strict per-tenant isolation, O(dirty) host-git-free `/diff`, a zero-dependency
+  Python SDK (`with GcpuSandbox(url, api_key=..., encrypted=True) as sbx:`), and a standard JSON-RPC 2.0 MCP stdio
+  server for Claude Code / Cursor / LangGraph. Optionally links native `nvptx64` CPython 3.12 + SQLite 3.55
+  (`--python-cubin` / `--python-usr`) directly inside GPU HBM. Practical scale benchmarks vs. Linux `bwrap` +
+  `git worktree` on A100 (`make bench-scale`, full report in [docs/SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md)):
+  - **128-branch patch matrix (500-file / 3.9 MiB repo: fork → patch → verify → diff):** **0.33 s** (`0.035 s` CoW fork) vs. **24.36 s** `bwrap`+`copytree` (**73.5× faster**, **381.7× faster** fork than `git worktree`'s `13.33 s`) — at 16,000 candidate branches, **~41 s vs. ~51 min**.
+  - **1,000 isolated agent tool turns:** **0.72 s** plain (`1,389 turns/s`, **130.5× faster**) / **0.78 s** E2E encrypted (**120.8× faster**) vs. **93.96 s** (`1.57 min`) `bwrap` — at 100k daily turns, **1.2 min (1.3 min encrypted) vs. 2.61 hours**.
+  - **100 E2E encrypted Python 3.12 + SQLite enclaves (full lifecycle, 0 B host plaintext):** **12.77 s** (`127.7 ms/job`, 1 GPU slot) vs. **12.03 s** unencrypted host `bwrap` (throughput parity while fully encrypted in HBM).
+- **End-to-End Encrypted GPU Enclave & Explicit-DMA Inference Lanes (`core/csrc/engine.cu`, `sbx_sandbox_gpu.cu`, `cc_attest.py`):**
+  Both `core/csrc/engine.cu` (`GCPU_CC_EXPLICIT=1`) and `libsbx_sandbox_gpu.so` run with **zero `cudaHostRegisterMapped`
+  zero-copy host pointers**, transferring only **X25519 (RFC 7748) + HKDF-SHA256 + ChaCha20-Poly1305 (RFC 8439)**
+  ciphertext over explicit `cudaMemcpyAsync` DMA (H100/H200/B200 CC-compliant). Live-verified on A100:
+  - **Core resident CUDA graph (`make test-core-cc`, `core/tests/test_cc_explicit_lane.cu` 5/5 PASS):** `gcpu_engine_shm == nullptr`, RFC 8439 self-test PASS, exact 8/8 sealed tokens, 1-bit tamper (`-13`) and replay (`-2`) rejected in HBM, and sealed multi-turn `PARK`/`RESUME`.
+  - **GPU sandbox enclave (`test_sandbox_cc.py` 5/5 PASS, `test_sdk_mcp_python.py` 4/4 PASS):** sealed shell/Python/SQLite execution with 0 plaintext on wire, tamper (`403`) & replay (`400`) blocked, and NVML CC posture via `/v1/cc/attestation`.
 - **One-sided RDMA `agentd` (`make agentd-rdma`, `sandbox/py/agentd_rdma.py`):** `RdmaAgentClient` is a drop-in
   replacement for `agentd_host.Client` over RoCE / InfiniBand. Verified live on ConnectX-6 `mlx5_1`
   (`test_agentd_rdma.py`): **6–10 ms** single GPU task + workspace export and **97.2 ms** K=4 branching with early
@@ -199,7 +199,8 @@ launch ONE resident CUDA graph              IF(g_k) { model step }       vLLM ke
 
 ```bash
 make demo GPU=0          # builds libsbx_sandbox_gpu.so + runs CoW fork, GPU sandbox & E2E encrypted enclave demo
-make bench-sandbox GPU=0 # head-to-head benchmark vs. host bwrap / copytree / git worktree
+make bench-scale GPU=0   # practical scale benchmark (500-file x 128 branches, 1,000 turns vs. host bwrap / git worktree)
+make test-core-cc GPU=0  # live test of core/csrc/engine.cu in GCPU_CC_EXPLICIT=1 explicit-DMA encrypted lane mode
 ```
 
 ### 2. Standalone GPU Sandbox, Python SDK & MCP Server
@@ -262,11 +263,11 @@ Detailed status and backlog: [docs/STATUS.md](docs/STATUS.md).
   fatal faults across clients).
 - **GPU networking:** GPU TCP/IP, TLS 1.3, HTTP/1.1, `curl`, and `git clone` pass over a test link. Next: wire `python3`
   sockets/`ssl` (`pip install`) and enable DOCA GPUNetIO + `nvidia-peermem` (needs admin setup).
-- **Confidential Computing & auth:** Multi-tenant Bearer API key auth (`auth.py`), standalone GPU Sandbox API
-  (`gcpu_sandbox_serve.py`), and explicit-copy `cudaMemcpyAsync` DMA + in-GPU X25519/HKDF-SHA256/ChaCha20-Poly1305
-  enclave (`libsbx_sandbox_gpu.so`, `cc_attest.py`, `test_sandbox_cc.py`) are live-verified on A100. Next: migrate
-  `core/csrc/engine.cu` inference rings from zero-copy to explicit encrypted copies and validate signed NVIDIA hardware
-  CC attestation on H100/H200/B200.
+- **Confidential Computing & auth:** Multi-tenant Bearer API key auth (`auth.py`), standalone GPU Sandbox API + SDK +
+  MCP server, and explicit-copy `cudaMemcpyAsync` DMA + in-GPU X25519/HKDF-SHA256/ChaCha20-Poly1305 encrypted lanes
+  across **both** `core/csrc/engine.cu` (`GCPU_CC_EXPLICIT=1`, `test_cc_explicit_lane.cu` 5/5 PASS) and
+  `libsbx_sandbox_gpu.so` (`test_sandbox_cc.py` 5/5 PASS, `test_sdk_mcp_python.py` 4/4 PASS) are live-verified on A100.
+  Next: validate inside an H100/H200/B200 Confidential VM with signed NVIDIA hardware remote attestation.
 - **Toolchains & hardware:** Make `--gpu-only` the default, promote native `git` (401/403 vs. git 2.50) and `cc`
   (85/85 vs. gcc/make) out of experimental, and validate on H100/B200 and more model families.
 
@@ -278,7 +279,7 @@ Detailed status and backlog: [docs/STATUS.md](docs/STATUS.md).
 - `sandbox/` — Agent layer: `agentd`, GPU userland, policy, CoW VFS benchmark, `branch_runner.py`, `agentd-rdma`, `npyvm-mps`, HTTP front end, hacker-mode console.
 - `vm/` — `rvvm` (RV32IMA/RV64 + Linux syscall layer, interpreter & JIT) and native `nvptx64` CPython tooling.
 - `bench/agentic/` — 100 test-verified coding tasks, single-branch & K-way branching harnesses, full report.
-- `docs/` — Setup ([QWEN4_SETUP.md](docs/QWEN4_SETUP.md)), running ([RUNNING.md](docs/RUNNING.md)), [STATUS.md](docs/STATUS.md), [SECURITY_DEPLOYMENT.md](docs/SECURITY_DEPLOYMENT.md).
+- `docs/` — Setup ([QWEN4_SETUP.md](docs/QWEN4_SETUP.md)), running ([RUNNING.md](docs/RUNNING.md)), [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md), [STATUS.md](docs/STATUS.md), [SECURITY_DEPLOYMENT.md](docs/SECURITY_DEPLOYMENT.md).
 - `scripts/` — Model view generator and test runners.
 
 ## License

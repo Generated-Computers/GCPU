@@ -35,6 +35,7 @@
 // preempted, lowest priority first: their blocks become ordinary cached blocks, and on resume the request finds
 // them again by lookup (recomputing only what was evicted).
 #include "abi.h"
+#include "../../sandbox/csrc/sbx_net_crypto.h"
 
 #include <cuda/atomic>
 #include <cuda_runtime.h>
@@ -1956,6 +1957,161 @@ static int classify_drafts(const GcpuBoot &b, uint32_t *dr_size, uint32_t *dr_gr
     return 0;
 }
 
+struct CoreCcLane {
+    uint8_t k_c2g[32];
+    uint8_t k_g2c[32];
+    uint64_t last_seq_in;
+    uint64_t req_tail;
+    uint64_t tok_head;
+    uint32_t ready;
+    uint32_t pad;
+    NetCcp ccp;
+    NetX25519 x25519_ws;
+    NetHmac hmac_ws;
+};
+
+__device__ static inline void core_cc_nonce(uint8_t out12[12], uint8_t dir, uint64_t seq) {
+    out12[0] = dir; out12[1] = 0; out12[2] = 0; out12[3] = 0;
+    for (int i = 0; i < 8; i++) out12[4 + i] = (uint8_t)(seq >> (8 * i));
+}
+
+__global__ void k_core_cc_seed(NetRng *drbg, const uint8_t *seed32) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && drbg) rng_seed(drbg, seed32);
+}
+
+__global__ void k_core_cc_selftest(uint32_t *ok_out) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !ok_out) return;
+    const uint8_t key[32] = {
+        0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+        0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f};
+    const uint8_t nonce[12] = {0x07,0x00,0x00,0x00,0x40,0x41,0x42,0x43,0x44,0x45,0x46,0x47};
+    const uint8_t aad[12] = {0x50,0x51,0x52,0x53,0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7};
+    const char pt_str[] = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    const uint8_t exp_tag[16] = {
+        0x1a,0xe1,0x0b,0x59,0x4f,0x09,0xe2,0x6a,0x7e,0x90,0x2e,0xcb,0xd0,0x60,0x06,0x91};
+    NetCcp ccp;
+    uint8_t ct[120], dec[120], tag[16], tag2[16];
+    chacha_setkey(&ccp.c, key);
+    ccp_crypt(&ccp, nonce, aad, 12, (const uint8_t *)pt_str, ct, 114, false, tag);
+    bool ok = nc_ct_eq(tag, exp_tag, 16);
+    chacha_setkey(&ccp.c, key);
+    ccp_crypt(&ccp, nonce, aad, 12, ct, dec, 114, true, tag2);
+    ok = ok && nc_ct_eq(tag2, exp_tag, 16) && nc_ct_eq(dec, (const uint8_t *)pt_str, 114);
+    *ok_out = ok ? 0u : 1u;
+}
+
+__global__ void k_core_cc_handshake(CoreCcLane *lanes, GcpuCtrl *ctrl, NetRng *drbg, uint32_t lane,
+                                    const uint8_t *client_pub32, uint8_t *out48, uint32_t *meta) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !lanes) return;
+    CoreCcLane &L = lanes[lane];
+    uint8_t priv[32], pub[32], shared[32], salt[16], prk[32];
+    rng_bytes(drbg, priv, 32);
+    rng_bytes(drbg, salt, 16);
+    bool ok = x25519_base(&L.x25519_ws, pub, priv);
+    if (ok) ok = x25519(&L.x25519_ws, shared, priv, client_pub32);
+    if (ok) {
+        hkdf_extract(&L.hmac_ws, NH_SHA256, salt, 16, shared, 32, prk);
+        hkdf_expand(&L.hmac_ws, NH_SHA256, prk, 32, (const uint8_t *)"gcpu-core-c2g", 13, L.k_c2g, 32);
+        hkdf_expand(&L.hmac_ws, NH_SHA256, prk, 32, (const uint8_t *)"gcpu-core-g2c", 13, L.k_g2c, 32);
+        L.last_seq_in = 0;
+        L.req_tail = ctrl->lane_out[lane].req_head;
+        L.tok_head = ctrl->lane_out[lane].tok_tail;
+        L.ready = 1;
+        st_release_sys(&ctrl->lane_in[lane].req_tail, L.req_tail);
+        st_release_sys(&ctrl->lane_in[lane].tok_head, L.tok_head);
+        nc_cpy(out48, pub, 32);
+        nc_cpy(out48 + 32, salt, 16);
+        meta[0] = 0;
+    } else {
+        meta[0] = 1;
+    }
+    nc_zero(priv, 32); nc_zero(shared, 32); nc_zero(prk, 32);
+}
+
+// Decrypt a sealed GcpuReq + prompt token IDs inside GPU HBM, write directly into HBM req_ring, and bump req_tail.
+__global__ void k_core_cc_submit(CoreCcLane *lanes, GcpuCtrl *ctrl, uint8_t *req_ring, uint32_t req_cap,
+                                 uint32_t req_rec_bytes, uint32_t lane, uint64_t seq, const uint8_t *ct_in,
+                                 uint32_t ct_len, const uint8_t *tag_in16, uint8_t *pt_buf, uint32_t *meta) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !lanes) return;
+    CoreCcLane &L = lanes[lane];
+    if (!L.ready || seq == 0 || seq <= L.last_seq_in || ct_len < sizeof(GcpuReq) || ct_len > req_rec_bytes) {
+        meta[0] = 2; return;
+    }
+    uint8_t nonce[12], calc_tag[16];
+    core_cc_nonce(nonce, 0, seq);
+    chacha_setkey(&L.ccp.c, L.k_c2g);
+    ccp_crypt(&L.ccp, nonce, (const uint8_t *)"GCPU-CORE-REQ", 13, ct_in, pt_buf, ct_len, true, calc_tag);
+    if (!nc_ct_eq(calc_tag, tag_in16, 16)) {
+        nc_zero(pt_buf, ct_len);
+        meta[0] = 13; return; // EACCES: tampered ciphertext or wrong key/nonce
+    }
+    // Check ring capacity before committing
+    const uint64_t head = ld_acquire_sys(&ctrl->lane_out[lane].req_head);
+    if (L.req_tail - head >= req_cap) {
+        nc_zero(pt_buf, ct_len);
+        meta[0] = 11; return; // EAGAIN: request ring full
+    }
+    L.last_seq_in = seq;
+    // Stamp authoritative ring seq and compute exact GcpuReq checksum inside HBM
+    GcpuReq *rec = (GcpuReq *)pt_buf;
+    const uint32_t ntok = rec->n_tokens;
+    if (sizeof(GcpuReq) + (size_t)ntok * 4u > ct_len) {
+        nc_zero(pt_buf, ct_len);
+        meta[0] = 3; return;
+    }
+    rec->magic = GCPU_REQ_MAGIC;
+    rec->seq = L.req_tail;
+    const uint32_t *w = (const uint32_t *)pt_buf;
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < GCPU_REQ_CHECK_WORDS; ++i) sum += check_term(w[i], i);
+    const uint32_t *toks = (const uint32_t *)(pt_buf + sizeof(GcpuReq));
+    for (uint32_t i = 0; i < ntok; ++i) sum += check_term(toks[i], GCPU_REQ_CHECK_WORDS + i);
+    rec->check = fmix32(sum);
+
+    uint8_t *dst = req_ring + ((size_t)lane * req_cap + (L.req_tail % req_cap)) * req_rec_bytes;
+    nc_cpy(dst, pt_buf, ct_len);
+    nc_zero(pt_buf, ct_len);
+    L.req_tail++;
+    __threadfence_system();
+    st_release_sys(&ctrl->lane_in[lane].req_tail, L.req_tail);
+    meta[0] = 0;
+}
+
+// Read available GcpuTok records from HBM tok_ring, seal them with ChaCha20-Poly1305 inside HBM, and advance tok_head.
+__global__ void k_core_cc_poll(CoreCcLane *lanes, GcpuCtrl *ctrl, const GcpuTok *tok_ring, uint32_t tok_cap,
+                               uint32_t lane, uint64_t seq, uint32_t max_toks, uint8_t *pt_buf, uint8_t *ct_out,
+                               uint32_t *meta) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !lanes) return;
+    CoreCcLane &L = lanes[lane];
+    if (!L.ready || seq == 0) { meta[0] = 2; meta[1] = 0; return; }
+    const uint64_t tail = ld_acquire_sys(&ctrl->lane_out[lane].tok_tail);
+    uint64_t avail = tail > L.tok_head ? (tail - L.tok_head) : 0ull;
+    uint32_t n = avail < (uint64_t)max_toks ? (uint32_t)avail : max_toks;
+    if (n == 0) { meta[0] = 0; meta[1] = 0; return; }
+    const GcpuTok *base = tok_ring + (size_t)lane * tok_cap;
+    GcpuTok *pt = (GcpuTok *)pt_buf;
+    for (uint32_t i = 0; i < n; ++i) {
+        pt[i] = base[(L.tok_head + i) % tok_cap];
+    }
+    L.tok_head += n;
+    __threadfence_system();
+    st_release_sys(&ctrl->lane_in[lane].tok_head, L.tok_head);
+    const uint32_t nbytes = n * (uint32_t)sizeof(GcpuTok);
+    uint8_t nonce[12];
+    core_cc_nonce(nonce, 1, seq);
+    chacha_setkey(&L.ccp.c, L.k_g2c);
+    ccp_crypt(&L.ccp, nonce, (const uint8_t *)"GCPU-CORE-TOK", 13, pt_buf, ct_out, nbytes, false, ct_out + nbytes);
+    nc_zero(pt_buf, nbytes);
+    meta[0] = 0;
+    meta[1] = n;
+}
+
+__global__ void k_core_cc_stop(GcpuCtrl *ctrl, CoreCcLane *lanes, uint32_t nlanes) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !ctrl) return;
+    asm volatile("st.release.sys.u32 [%0], %1;" :: "l"(&ctrl->stop), "r"(1u) : "memory");
+    if (lanes) nc_zero(lanes, nlanes * (uint32_t)sizeof(CoreCcLane));
+}
+
 struct Engine {
     Dev h;
     Dev *d_dev = nullptr;
@@ -1971,6 +2127,17 @@ struct Engine {
     void *peer = nullptr;      // follower: rank 0's plan, opened over CUDA IPC
     FDev *d_fdev = nullptr;
     uint64_t *fst = nullptr;
+    // Confidential Computing explicit-DMA HBM-only lanes (GCPU_CC_EXPLICIT=1, zero cudaHostRegisterMapped)
+    bool cc_explicit = false;
+    uint8_t *d_shm = nullptr;
+    CoreCcLane *d_cc_lanes = nullptr;
+    NetRng *d_cc_drbg = nullptr;
+    uint8_t *d_cc_in = nullptr;
+    uint8_t *d_cc_out = nullptr;
+    uint8_t *d_cc_pt = nullptr;
+    uint32_t *d_cc_meta = nullptr;
+    size_t cc_buf_bytes = 0;
+    cudaStream_t cc_stream = nullptr;
 };
 
 extern "C" const char *gcpu_engine_error() { return g_err; }
@@ -2106,26 +2273,71 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     const size_t page = 4096, req_off = page, tok_off = req_off + (size_t)b.nlanes * b.req_cap * d.req_rec_bytes;
     E->shm_bytes = ((tok_off + (size_t)b.nlanes * b.tok_cap * sizeof(GcpuTok)) + page - 1) / page * page;
     snprintf(E->name, sizeof E->name, "%s", shm_name);
-    const char *smode = getenv("GCPU_SHM_MODE");
-    const mode_t mode = smode ? (mode_t)strtol(smode, nullptr, 8) : (mode_t)0600;   // not world-writable
-    int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_TRUNC, mode);
-    CHECK(fd >= 0, "shm_open failed");
-    CHECK(ftruncate(fd, E->shm_bytes) == 0, "ftruncate failed");
-    E->shm = mmap(nullptr, E->shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    CHECK(E->shm != MAP_FAILED, "mmap failed");
-    memset(E->shm, 0, E->shm_bytes);
-    GcpuCtrl *c = (GcpuCtrl *)E->shm;
-    c->version = GCPU_ABI_VERSION; c->req_cap = b.req_cap; c->req_rec_bytes = d.req_rec_bytes;
-    c->tok_cap = b.tok_cap; c->tok_rec_bytes = sizeof(GcpuTok); c->req_off = req_off; c->tok_off = tok_off;
-    c->max_prompt = b.max_prompt; c->vocab = b.vocab_total; c->max_model_len = b.max_model_len; c->nslots = b.nslots;
-    c->block_size = b.block_size; c->nblocks = b.nblocks; c->prefix_cache = b.prefix_cache ? 1u : 0u;
-    c->nlanes = b.nlanes;
-    for (int i = 0; i < GCPU_MAX_CLIENTS; ++i) c->lane_in[i].tok_head = GCPU_CLIENT_OFF;
-    c->state = GCPU_STATE_BOOTING;
-    TRY(cudaHostRegister(E->shm, E->shm_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable));
-    uint8_t *dshm; TRY(cudaHostGetDevicePointer((void **)&dshm, E->shm, 0));
-    d.ctrl = (GcpuCtrl *)dshm; d.req_ring = dshm + req_off; d.tok_ring = (GcpuTok *)(dshm + tok_off);
+    const char *cc_env = getenv("GCPU_CC_EXPLICIT");
+    E->cc_explicit = (cc_env && atoi(cc_env) != 0);
+    if (E->cc_explicit) {
+        // Confidential Computing explicit-copy DMA mode: rings live ONLY in GPU HBM (zero cudaHostRegisterMapped!).
+        TRY(cudaDeviceSetLimit(cudaLimitStackSize, 4096));
+        TRY(cudaMalloc(&E->d_shm, E->shm_bytes));
+        TRY(cudaMemset(E->d_shm, 0, E->shm_bytes));
+        GcpuCtrl hctrl{};
+        hctrl.version = GCPU_ABI_VERSION; hctrl.req_cap = b.req_cap; hctrl.req_rec_bytes = d.req_rec_bytes;
+        hctrl.tok_cap = b.tok_cap; hctrl.tok_rec_bytes = sizeof(GcpuTok); hctrl.req_off = req_off; hctrl.tok_off = tok_off;
+        hctrl.max_prompt = b.max_prompt; hctrl.vocab = b.vocab_total; hctrl.max_model_len = b.max_model_len; hctrl.nslots = b.nslots;
+        hctrl.block_size = b.block_size; hctrl.nblocks = b.nblocks; hctrl.prefix_cache = b.prefix_cache ? 1u : 0u;
+        hctrl.nlanes = b.nlanes;
+        for (int i = 0; i < GCPU_MAX_CLIENTS; ++i) hctrl.lane_in[i].tok_head = GCPU_CLIENT_OFF;
+        hctrl.state = GCPU_STATE_BOOTING;
+        hctrl.magic = GCPU_MAGIC;
+        TRY(cudaMemcpy(E->d_shm, &hctrl, sizeof(hctrl), cudaMemcpyHostToDevice));
+        d.ctrl = (GcpuCtrl *)E->d_shm; d.req_ring = E->d_shm + req_off; d.tok_ring = (GcpuTok *)(E->d_shm + tok_off);
+
+        E->cc_buf_bytes = std::max<size_t>(d.req_rec_bytes + 64, (size_t)256 * sizeof(GcpuTok) + 64);
+        TRY(cudaMalloc(&E->d_cc_lanes, sizeof(CoreCcLane) * b.nlanes));
+        TRY(cudaMemset(E->d_cc_lanes, 0, sizeof(CoreCcLane) * b.nlanes));
+        TRY(cudaMalloc(&E->d_cc_drbg, sizeof(NetRng)));
+        TRY(cudaMalloc(&E->d_cc_in, E->cc_buf_bytes));
+        TRY(cudaMalloc(&E->d_cc_out, E->cc_buf_bytes));
+        TRY(cudaMalloc(&E->d_cc_pt, E->cc_buf_bytes));
+        TRY(cudaMalloc(&E->d_cc_meta, 16));
+        TRY(cudaStreamCreateWithFlags(&E->cc_stream, cudaStreamNonBlocking));
+        uint8_t seed[32];
+        int rfd = open("/dev/urandom", O_RDONLY);
+        CHECK(rfd >= 0 && read(rfd, seed, 32) == 32, "urandom seed failed");
+        close(rfd);
+        TRY(cudaMemcpyAsync(E->d_cc_in, seed, 32, cudaMemcpyHostToDevice, E->cc_stream));
+        k_core_cc_seed<<<1, 1, 0, E->cc_stream>>>(E->d_cc_drbg, E->d_cc_in);
+        TRY(cudaMemsetAsync(E->d_cc_in, 0, 32, E->cc_stream));
+        // Force-load CC gateway kernels BEFORE the resident graph starts (CUDA 12 lazy-load safety).
+        k_core_cc_handshake<<<1, 1, 0, E->cc_stream>>>(nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+        k_core_cc_submit<<<1, 1, 0, E->cc_stream>>>(nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr, 0, nullptr, nullptr, nullptr);
+        k_core_cc_poll<<<1, 1, 0, E->cc_stream>>>(nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr);
+        k_core_cc_stop<<<1, 1, 0, E->cc_stream>>>(nullptr, nullptr, 0);
+        k_core_cc_selftest<<<1, 1, 0, E->cc_stream>>>(nullptr);
+        TRY(cudaStreamSynchronize(E->cc_stream));
+        nc_zero(seed, 32);
+    } else {
+        const char *smode = getenv("GCPU_SHM_MODE");
+        const mode_t mode = smode ? (mode_t)strtol(smode, nullptr, 8) : (mode_t)0600;   // not world-writable
+        int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_TRUNC, mode);
+        CHECK(fd >= 0, "shm_open failed");
+        CHECK(ftruncate(fd, E->shm_bytes) == 0, "ftruncate failed");
+        E->shm = mmap(nullptr, E->shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        CHECK(E->shm != MAP_FAILED, "mmap failed");
+        memset(E->shm, 0, E->shm_bytes);
+        GcpuCtrl *c = (GcpuCtrl *)E->shm;
+        c->version = GCPU_ABI_VERSION; c->req_cap = b.req_cap; c->req_rec_bytes = d.req_rec_bytes;
+        c->tok_cap = b.tok_cap; c->tok_rec_bytes = sizeof(GcpuTok); c->req_off = req_off; c->tok_off = tok_off;
+        c->max_prompt = b.max_prompt; c->vocab = b.vocab_total; c->max_model_len = b.max_model_len; c->nslots = b.nslots;
+        c->block_size = b.block_size; c->nblocks = b.nblocks; c->prefix_cache = b.prefix_cache ? 1u : 0u;
+        c->nlanes = b.nlanes;
+        for (int i = 0; i < GCPU_MAX_CLIENTS; ++i) c->lane_in[i].tok_head = GCPU_CLIENT_OFF;
+        c->state = GCPU_STATE_BOOTING;
+        TRY(cudaHostRegister(E->shm, E->shm_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable));
+        uint8_t *dshm; TRY(cudaHostGetDevicePointer((void **)&dshm, E->shm, 0));
+        d.ctrl = (GcpuCtrl *)dshm; d.req_ring = dshm + req_off; d.tok_ring = (GcpuTok *)(dshm + tok_off);
+    }
 
     // engine state in device memory
     const uint32_t MB = b.max_blocks_per_seq, NB = b.nblocks;
@@ -2250,10 +2462,97 @@ extern "C" size_t gcpu_engine_shm_bytes(void *e) { return ((Engine *)e)->shm_byt
 extern "C" int gcpu_engine_launch(void *e) {
     Engine *E = (Engine *)e;
     if (E->follower) { TRY(cudaGraphLaunch(E->exec, E->stream)); return 0; }
+    if (E->cc_explicit) {
+        uint32_t running = GCPU_STATE_RUNNING;
+        TRY(cudaMemcpyAsync((uint8_t *)E->d_shm + offsetof(GcpuCtrl, state), &running, 4,
+                            cudaMemcpyHostToDevice, E->cc_stream));
+        TRY(cudaStreamSynchronize(E->cc_stream));
+        TRY(cudaGraphLaunch(E->exec, E->stream));
+        return 0;
+    }
     ((GcpuCtrl *)E->shm)->magic = GCPU_MAGIC;
     __sync_synchronize();
     TRY(cudaGraphLaunch(E->exec, E->stream));
     ((volatile GcpuCtrl *)E->shm)->state = GCPU_STATE_RUNNING;
+    return 0;
+}
+
+// ---- Confidential Computing explicit-DMA + X25519/ChaCha20-Poly1305 lane C API ----
+
+extern "C" int gcpu_engine_cc_enabled(void *e) {
+    return (e && ((Engine *)e)->cc_explicit) ? 1 : 0;
+}
+
+extern "C" int gcpu_cc_selftest(void *e) {
+    Engine *E = (Engine *)e;
+    if (!E || !E->cc_explicit) return -1;
+    uint32_t ok = 1;
+    k_core_cc_selftest<<<1, 1, 0, E->cc_stream>>>(E->d_cc_meta);
+    TRY(cudaMemcpyAsync(&ok, E->d_cc_meta, 4, cudaMemcpyDeviceToHost, E->cc_stream));
+    TRY(cudaStreamSynchronize(E->cc_stream));
+    return (int)ok;
+}
+
+extern "C" int gcpu_cc_handshake(void *e, uint32_t lane, const uint8_t client_pub32[32],
+                                 uint8_t gpu_pub32[32], uint8_t salt16[16]) {
+    Engine *E = (Engine *)e;
+    if (!E || !E->cc_explicit || lane >= E->h.b.nlanes) return -1;
+    uint8_t out48[48]; uint32_t st = 1;
+    TRY(cudaMemcpyAsync(E->d_cc_in, client_pub32, 32, cudaMemcpyHostToDevice, E->cc_stream));
+    k_core_cc_handshake<<<1, 1, 0, E->cc_stream>>>(E->d_cc_lanes, E->h.ctrl, E->d_cc_drbg, lane,
+                                                    E->d_cc_in, E->d_cc_out, E->d_cc_meta);
+    TRY(cudaMemcpyAsync(out48, E->d_cc_out, 48, cudaMemcpyDeviceToHost, E->cc_stream));
+    TRY(cudaMemcpyAsync(&st, E->d_cc_meta, 4, cudaMemcpyDeviceToHost, E->cc_stream));
+    TRY(cudaStreamSynchronize(E->cc_stream));
+    if (st != 0) return -(int)st;
+    memcpy(gpu_pub32, out48, 32);
+    memcpy(salt16, out48 + 32, 16);
+    return 0;
+}
+
+extern "C" int gcpu_cc_submit_sealed(void *e, uint32_t lane, uint64_t seq, const uint8_t *ct, uint32_t ct_len,
+                                     const uint8_t tag16[16]) {
+    Engine *E = (Engine *)e;
+    if (!E || !E->cc_explicit || lane >= E->h.b.nlanes || ct_len + 16 > E->cc_buf_bytes) return -1;
+    uint32_t st = 1;
+    TRY(cudaMemcpyAsync(E->d_cc_in, ct, ct_len, cudaMemcpyHostToDevice, E->cc_stream));
+    TRY(cudaMemcpyAsync(E->d_cc_in + ct_len, tag16, 16, cudaMemcpyHostToDevice, E->cc_stream));
+    k_core_cc_submit<<<1, 1, 0, E->cc_stream>>>(E->d_cc_lanes, E->h.ctrl, (uint8_t *)E->h.req_ring, E->h.b.req_cap,
+                                                 E->h.req_rec_bytes, lane, seq, E->d_cc_in, ct_len, E->d_cc_in + ct_len,
+                                                 E->d_cc_pt, E->d_cc_meta);
+    TRY(cudaMemcpyAsync(&st, E->d_cc_meta, 4, cudaMemcpyDeviceToHost, E->cc_stream));
+    TRY(cudaStreamSynchronize(E->cc_stream));
+    return -(int)st;
+}
+
+extern "C" int gcpu_cc_poll_sealed(void *e, uint32_t lane, uint64_t seq, uint8_t *ct_out, uint32_t max_toks,
+                                   uint32_t *n_toks_out, uint8_t tag16_out[16]) {
+    Engine *E = (Engine *)e;
+    if (!E || !E->cc_explicit || lane >= E->h.b.nlanes) return -1;
+    const uint32_t cap_toks = (uint32_t)((E->cc_buf_bytes - 16) / sizeof(GcpuTok));
+    if (max_toks > cap_toks) max_toks = cap_toks;
+    uint32_t meta[2] = {1, 0};
+    k_core_cc_poll<<<1, 1, 0, E->cc_stream>>>(E->d_cc_lanes, E->h.ctrl, E->h.tok_ring, E->h.b.tok_cap,
+                                               lane, seq, max_toks, E->d_cc_pt, E->d_cc_out, E->d_cc_meta);
+    TRY(cudaMemcpyAsync(meta, E->d_cc_meta, 8, cudaMemcpyDeviceToHost, E->cc_stream));
+    TRY(cudaStreamSynchronize(E->cc_stream));
+    if (meta[0] != 0) return -(int)meta[0];
+    const uint32_t n = meta[1];
+    if (n_toks_out) *n_toks_out = n;
+    if (n > 0) {
+        const uint32_t nb = n * (uint32_t)sizeof(GcpuTok);
+        TRY(cudaMemcpyAsync(ct_out, E->d_cc_out, nb, cudaMemcpyDeviceToHost, E->cc_stream));
+        TRY(cudaMemcpyAsync(tag16_out, E->d_cc_out + nb, 16, cudaMemcpyDeviceToHost, E->cc_stream));
+        TRY(cudaStreamSynchronize(E->cc_stream));
+    }
+    return 0;
+}
+
+extern "C" int gcpu_cc_stop(void *e) {
+    Engine *E = (Engine *)e;
+    if (!E || !E->cc_explicit) return -1;
+    k_core_cc_stop<<<1, 1, 0, E->cc_stream>>>(E->h.ctrl, E->d_cc_lanes, E->h.b.nlanes);
+    TRY(cudaStreamSynchronize(E->cc_stream));
     return 0;
 }
 
@@ -2364,8 +2663,19 @@ extern "C" void gcpu_engine_destroy(void *e, int unlink_shm) {
     Engine *E = (Engine *)e;
     if (E->exec) cudaGraphExecDestroy(E->exec);
     if (E->graph) cudaGraphDestroy(E->graph);
-    if (E->shm) { cudaHostUnregister(E->shm); munmap(E->shm, E->shm_bytes); }
-    if (unlink_shm && !E->follower) shm_unlink(E->name);
+    if (E->cc_explicit) {
+        if (E->cc_stream) cudaStreamDestroy(E->cc_stream);
+        if (E->d_shm) cudaFree(E->d_shm);
+        if (E->d_cc_lanes) cudaFree(E->d_cc_lanes);
+        if (E->d_cc_drbg) cudaFree(E->d_cc_drbg);
+        if (E->d_cc_in) cudaFree(E->d_cc_in);
+        if (E->d_cc_out) cudaFree(E->d_cc_out);
+        if (E->d_cc_pt) cudaFree(E->d_cc_pt);
+        if (E->d_cc_meta) cudaFree(E->d_cc_meta);
+    } else {
+        if (E->shm) { cudaHostUnregister(E->shm); munmap(E->shm, E->shm_bytes); }
+        if (unlink_shm && !E->follower) shm_unlink(E->name);
+    }
     if (E->peer) cudaIpcCloseMemHandle(E->peer);
     if (E->plan_mem) cudaFree(E->plan_mem);
     if (E->parts_mem) cudaFree(E->parts_mem);

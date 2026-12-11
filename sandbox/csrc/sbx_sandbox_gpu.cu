@@ -297,6 +297,41 @@ __global__ void k_del_file(GpuSessionDev *S, const uint8_t *path, uint32_t plen)
     S->status_out = 0;
 }
 
+// Export only CoW-modified/added/deleted /workspace entries:
+//   [u32 mode (1=dirty_delta, 0=full_export)][u32 nentries] then
+//   [u32 flags (0=modified/new, 1=deleted)][u32 plen][path][u32 dlen][data]...
+__global__ void k_export_dirty(GpuSessionDev *S, uint8_t *out_buf, uint32_t cap) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
+    const SbxVfs *V = &S->V;
+    const bool cow = (V->base_data != nullptr && V->base_data_len > 0);
+    uint32_t o = 8, nf = 0;
+    for (uint32_t i = 0; i < V->n_ino; i++) {
+        const SbxInode &I = V->ino[i];
+        if (!(I.flags & SBX_I_USED) || (I.flags & SBX_I_DIR)) continue;
+        if (I.path_len && SBX_RESERVED(V->paths[I.path_off])) continue;
+        const bool dead = (I.flags & SBX_I_DEAD) != 0;
+        if (cow) {
+            if (!dead && I.data_off < V->base_data_len) continue; // unchanged base file: skip!
+        } else {
+            if (dead) continue;
+        }
+        const uint32_t dl = dead ? 0u : I.size;
+        if (o + 12u + I.path_len + dl > cap) break;
+        nc_putle32(out_buf + o, dead ? 1u : 0u); o += 4;
+        nc_putle32(out_buf + o, I.path_len); o += 4;
+        nc_cpy(out_buf + o, V->paths + I.path_off, I.path_len); o += I.path_len;
+        nc_putle32(out_buf + o, dl); o += 4;
+        if (dl) {
+            nc_cpy(out_buf + o, sbx_vfs_data(V, (int)i), dl);
+            o += dl;
+        }
+        nf++;
+    }
+    nc_putle32(out_buf, cow ? 1u : 0u);
+    nc_putle32(out_buf + 4, nf);
+    S->out_len = o;
+}
+
 // Export all live /workspace files into io_out as: [u32 nfiles] then [u32 plen][path][u32 dlen][data]...
 __global__ void k_export_files(GpuSessionDev *S, uint8_t *out_buf, uint32_t cap) {
     if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
@@ -499,9 +534,11 @@ GpuSession *alloc_session_mem(uint32_t ino_cap, uint64_t data_cap, uint64_t aren
     auto *s = new GpuSession();
     memset(&s->dev, 0, sizeof(GpuSession) - sizeof(std::mutex));
     s->ino_cap = ino_cap; s->data_cap = data_cap; s->arena_cap = arena_cap;
+    // Reuse a dedicated non-blocking worker stream (avoids CUDA hardware work-queue hash collision
+    // against persistent gcpu_serve when >32 sessions are active simultaneously).
+    s->stream = g_util_stream;
     size_t vbytes = vfs_slab_bytes(ino_cap, data_cap);
-    if (cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaMallocAsync(&s->dev, sizeof(GpuSessionDev), s->stream) != cudaSuccess ||
+    if (cudaMallocAsync(&s->dev, sizeof(GpuSessionDev), s->stream) != cudaSuccess ||
         cudaMallocAsync(&s->vfs_slab, vbytes, s->stream) != cudaSuccess ||
         cudaMallocAsync(&s->arena_mem, arena_cap + SBX_ARENA_RESERVE, s->stream) != cudaSuccess ||
         cudaMallocAsync(&s->out_mem, kMaxOutBuf, s->stream) != cudaSuccess ||
@@ -515,7 +552,7 @@ GpuSession *alloc_session_mem(uint32_t ino_cap, uint64_t data_cap, uint64_t aren
         if (s->io_in) cudaFreeAsync(s->io_in, s->stream);
         if (s->io_out) cudaFreeAsync(s->io_out, s->stream);
         if (s->pt_scratch) cudaFreeAsync(s->pt_scratch, s->stream);
-        if (s->stream) { cudaStreamSynchronize(s->stream); cudaStreamDestroy(s->stream); }
+        cudaStreamSynchronize(s->stream);
         delete s;
         return nullptr;
     }
@@ -531,6 +568,7 @@ void warmup_sandbox_kernels() {
     k_put_file<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, 0, nullptr, 0);
     k_del_file<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, 0);
     k_export_files<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, 0);
+    k_export_dirty<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, 0);
     k_cc_handshake<<<1, 1, 0, g_util_stream>>>(nullptr, nullptr, nullptr, nullptr);
     k_cc_exec_sealed<<<1, 1, 0, g_util_stream>>>(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr);
     k_cc_put_sealed<<<1, 1, 0, g_util_stream>>>(nullptr, 0, nullptr, 0, nullptr, nullptr);
@@ -655,6 +693,15 @@ extern "C" int sbx_gpu_init(int gpu_id) {
     if (g_inited) return 0;
     if (gpu_id >= 0 && cudaSetDevice(gpu_id) != cudaSuccess) return -1;
     if (cudaDeviceSetLimit(cudaLimitStackSize, 8192) != cudaSuccess) return -2;
+    {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaMemPool_t pool = nullptr;
+        if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
+            uint64_t thresh = UINT64_MAX;
+            cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thresh);
+        }
+    }
     if (cudaStreamCreateWithFlags(&g_util_stream, cudaStreamNonBlocking) != cudaSuccess) return -5;
     uint8_t seed[32];
     int fd = open("/dev/urandom", O_RDONLY);
@@ -791,6 +838,22 @@ extern "C" int sbx_gpu_exec(void *hp, const char *cmd, uint32_t cmd_len, uint8_t
     return 0;
 }
 
+extern "C" int sbx_gpu_export_dirty(void *hp, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) {
+    GpuSession *s = (GpuSession *)hp;
+    if (!s) return -1;
+    std::lock_guard<std::mutex> lk(s->mu);
+    uint32_t cap = out_cap < kMaxOutBuf ? out_cap : kMaxOutBuf;
+    k_export_dirty<<<1, 1, 0, s->stream>>>(s->dev, s->io_out, cap);
+    uint32_t olen = 0;
+    cudaMemcpyAsync(&olen, &s->dev->out_len, 4, cudaMemcpyDeviceToHost, s->stream);
+    cudaStreamSynchronize(s->stream);
+    if (olen > cap) olen = cap;
+    if (olen) cudaMemcpyAsync(out_buf, s->io_out, olen, cudaMemcpyDeviceToHost, s->stream);
+    cudaStreamSynchronize(s->stream);
+    if (out_len) *out_len = olen;
+    return 0;
+}
+
 extern "C" int sbx_gpu_export(void *hp, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) {
     GpuSession *s = (GpuSession *)hp;
     if (!s) return -1;
@@ -818,7 +881,6 @@ extern "C" void sbx_gpu_destroy(void *hp) {
         cudaFreeAsync(s->io_in, s->stream); cudaFreeAsync(s->io_out, s->stream);
         cudaFreeAsync(s->pt_scratch, s->stream);
         cudaStreamSynchronize(s->stream);
-        cudaStreamDestroy(s->stream);
     }
     delete s;
 }

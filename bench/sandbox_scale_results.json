@@ -1,0 +1,42 @@
+{
+  "gpu": "NVIDIA A100-SXM4-80GB",
+  "repo_files": 500,
+  "repo_mib": 3.88,
+  "branches": 128,
+  "turns": 1000,
+  "enclave_jobs": 100,
+  "gpu_python3": true,
+  "workload1_patch_matrix": {
+    "gcpu_fork_s": 0.035,
+    "gcpu_eval_diff_s": 0.296,
+    "gcpu_total_s": 0.331,
+    "host_copy_s": 5.535,
+    "host_eval_diff_s": 18.821,
+    "host_total_s": 24.357,
+    "git_worktree_fork_s": 13.333,
+    "fork_speedup_vs_copy": 158.5,
+    "fork_speedup_vs_worktree": 381.7,
+    "total_speedup": 73.5
+  },
+  "workload2_1000_turns": {
+    "gcpu_plain_s": 0.72,
+    "gcpu_encrypted_s": 0.778,
+    "host_bwrap_s": 93.959,
+    "speedup_plain": 130.5,
+    "speedup_encrypted": 120.8,
+    "gcpu_turns_per_sec": 1389.3,
+    "host_turns_per_sec": 10.6
+  },
+  "workload3_100_enclave_python": {
+    "gcpu_e2e_encrypted_s": 12.771,
+    "host_bwrap_plaintext_s": 12.029,
+    "speedup": 0.94,
+    "gcpu_ms_per_job": 127.7,
+    "host_ms_per_job": 120.3
+  },
+  "workload4_cow_256_128mib": [
+    "1 -> 256 parallel VRAM fork:   0.008 ms total (0.03 us/branch), branch0 overlay=30 B (base=134217759 B)",
+    "256 parallel edit+verify runs: 146.234 ms total (571.2 us/branch)",
+    "isolation check: forks=256/256, valid_branches_passed=128/128, broken_branches_rejected=128/128, parent_untouched=1 (rc0=0 rc1=1)"
+  ]
+}

@@ -55,6 +55,8 @@ class GpuSandboxLib:
         L.sbx_gpu_exec.restype = ctypes.c_int
         L.sbx_gpu_export.argtypes = [vp, vp, u32, u32p]
         L.sbx_gpu_export.restype = ctypes.c_int
+        L.sbx_gpu_export_dirty.argtypes = [vp, vp, u32, u32p]
+        L.sbx_gpu_export_dirty.restype = ctypes.c_int
         L.sbx_gpu_destroy.argtypes = [vp]
         L.sbx_gpu_destroy.restype = None
 
@@ -218,7 +220,48 @@ class SandboxService:
         return files
 
     def diff(self, rec: SessionRecord):
-        cur = self.export_files(rec)
+        buf = ctypes.create_string_buffer(self._out_cap)
+        olen = ctypes.c_uint32(0)
+        rc = self.lib.L.sbx_gpu_export_dirty(rec.handle, buf, self._out_cap, ctypes.byref(olen))
+        if rc != 0:
+            raise SandboxError("GPU dirty export failed", 500)
+        raw = buf.raw[:olen.value]
+        if len(raw) < 8:
+            return dict(diff="", changed=[], deleted=[])
+        mode, nf = struct.unpack_from("<II", raw, 0)
+        o = 8
+        if mode == 1:
+            # O(dirty) CoW delta: only modified/added/deleted files crossed PCIe!
+            changed, deleted = {}, []
+            for _ in range(nf):
+                if o + 12 > len(raw):
+                    break
+                fl, pl = struct.unpack_from("<II", raw, o); o += 8
+                path = raw[o:o + pl].decode("utf-8", "surrogateescape"); o += pl
+                (dl,) = struct.unpack_from("<I", raw, o); o += 4
+                data = raw[o:o + dl]; o += dl
+                if fl == 1:
+                    if path in rec.base_files:
+                        deleted.append(path)
+                else:
+                    if rec.base_files.get(path) != data:
+                        changed[path] = data
+            deleted.sort()
+            return dict(
+                diff=gpu_diff.unified_diff(rec.base_files, changed, deleted),
+                changed=sorted(changed),
+                deleted=deleted,
+            )
+        cur = {}
+        for _ in range(nf):
+            if o + 12 > len(raw):
+                break
+            fl, pl = struct.unpack_from("<II", raw, o); o += 8
+            path = raw[o:o + pl].decode("utf-8", "surrogateescape"); o += pl
+            (dl,) = struct.unpack_from("<I", raw, o); o += 4
+            data = raw[o:o + dl]; o += dl
+            if fl == 0:
+                cur[path] = data
         deleted = sorted(set(rec.base_files) - set(cur))
         changed = {k: v for k, v in cur.items() if rec.base_files.get(k) != v}
         return dict(

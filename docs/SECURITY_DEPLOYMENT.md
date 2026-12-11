@@ -4,11 +4,13 @@ GCPU runs inference and agents on the GPU. Its threat model is **protect the hos
 tool calls and the content tools return are untrusted. This guide covers what changes when several *tenants*
 (users, customers, trust levels) share hardware. It also says plainly what GCPU does not protect against today.
 
-Facts checked on this machine are marked as such. The standalone GPU sandbox & end-to-end encrypted GPU enclave
-(`libsbx_sandbox_gpu.so`, explicit `cudaMemcpyAsync` DMA + in-GPU X25519 / HKDF-SHA256 / ChaCha20-Poly1305) and
-multi-tenant Bearer API key authentication (`auth.py`) were implemented and live-verified on this machine's A100 GPUs.
-Hardware MIG and NVIDIA Confidential Computing (CC) hardware mode come from NVIDIA's documentation and have **not**
-been tested on hardware with GCPU yet (this machine has A100s with MIG disabled, and A100s have no hardware CC mode).
+Facts checked on this machine are marked as such. Both the **LLM inference engine CC explicit-DMA encrypted lanes**
+(`core/csrc/engine.cu`, `GCPU_CC_EXPLICIT=1`, zero `cudaHostRegisterMapped`) and the **standalone GPU sandbox &
+end-to-end encrypted GPU enclave** (`libsbx_sandbox_gpu.so`, explicit `cudaMemcpyAsync` DMA + in-GPU X25519 /
+HKDF-SHA256 / ChaCha20-Poly1305 + GPU Python 3.12) plus multi-tenant Bearer API key authentication (`auth.py`) were
+implemented and live-verified on this machine's A100 GPUs. Hardware MIG and NVIDIA Confidential Computing (CC) hardware
+mode come from NVIDIA's documentation and have **not** been tested on hardware with GCPU yet (this machine has A100s
+with MIG disabled, and A100s have no hardware CC mode).
 
 ## 1. The isolation GCPU has today, and its limits
 
@@ -127,11 +129,11 @@ Each instance appears to CUDA as a separate device (`CUDA_VISIBLE_DEVICES=MIG-<u
 **What CC changes for GCPU:**
 - The **hypervisor and host OS become untrusted**, which removes "host root can read GPU memory".
   - The trusted computing base becomes the CVM's kernel and userland (including GCPU's boot process and jail), the GPU firmware, and NVIDIA's and the CPU vendor's attestation keys.
-- **Explicit-copy DMA & in-GPU AEAD enclave (implemented & A100-verified for the GPU sandbox; pending for `core` inference lanes).**
-  - The standalone GPU sandbox & enclave library (`sandbox/csrc/libsbx_sandbox_gpu.so`, exposed by `sandbox/py/frontend/gcpu_sandbox_serve.py`) uses **explicit `cudaMemcpyAsync` DMA exclusively** (zero `cudaHostRegisterMapped` zero-copy pointers) and terminates an end-to-end **X25519 (RFC 7748) + HKDF-SHA256 + ChaCha20-Poly1305 (RFC 8439)** session directly inside GPU HBM (`sbx_net_crypto.h`, `sbx_sandbox_gpu.cu`).
-  - Sealed file uploads (`cc/put_sealed`), commands (`cc/exec_sealed`), and file reads (`cc/read_sealed`) decrypt inside the GPU kernel and re-encrypt outputs before `cudaMemcpyAsync` D2H, with monotonic sequence-number replay rejection and 1-bit ciphertext tamper rejection verified live on A100 (`sandbox/tests/test_sandbox_cc.py`, **506 µs** GPU / **0.88 ms** HTTP round trip, RFC 8439/7748 GPU self-test PASS).
+- **Explicit-copy DMA & in-GPU AEAD across BOTH `core` inference lanes and the GPU sandbox (implemented & A100-verified).**
+  - **Inference engine (`core/csrc/engine.cu`, `GCPU_CC_EXPLICIT=1`):** Allocates `GcpuCtrl`, `req_ring`, and `tok_ring` directly in pure GPU HBM via `cudaMalloc` (**zero `cudaHostRegisterMapped` zero-copy host pointers**). Dedicated `gcpu_cc_{selftest,handshake,submit_sealed,poll_sealed,stop}` endpoints run over an independent non-blocking stream (`cc_stream`) using **explicit `cudaMemcpyAsync` DMA only** and terminate **X25519 (RFC 7748) + HKDF-SHA256 + ChaCha20-Poly1305 (RFC 8439)** inside GPU HBM, stamping ring checksums in HBM and wiping plaintext scratch immediately. Live-verified on A100 with a resident CUDA graph (`core/tests/test_cc_explicit_lane.cu`, **5/5 PASS**: `gcpu_engine_shm == nullptr`, RFC 8439 self-test PASS, exact 8/8 sealed tokens, 1-bit tamper rejected with `-13`, replay rejected with `-2`, and sealed multi-turn `PARK`/`RESUME`).
+  - **GPU sandbox & enclave (`sandbox/csrc/libsbx_sandbox_gpu.so`, `gcpu_sandbox_serve.py`):** Uses **explicit `cudaMemcpyAsync` DMA exclusively** and terminates X25519 + HKDF-SHA256 + ChaCha20-Poly1305 inside GPU HBM for sealed file uploads (`cc/put_sealed`), shell / GPU Python 3.12 / SQLite commands (`cc/exec_sealed`), and file reads (`cc/read_sealed`), verified live on A100 (`test_sandbox_cc.py` 5/5 PASS, `test_sdk_mcp_python.py` 4/4 PASS).
   - `/v1/cc/attestation` (`sandbox/py/cc_attest.py`) queries NVML (`nvmlSystemGetConfComputeState`) and `nvidia-smi` for hardware CC posture and reports honest `cc_mode` status alongside the GPU crypto self-test.
-  - **What remains for full-engine CC:** `core/csrc/engine.cu` inference lanes still use `cudaHostRegisterMapped` zero-copy host rings. Moving those inference rings to explicit `cudaMemcpyAsync` / AEAD lanes and verifying signed NVIDIA remote attestation reports on H100/H200/B200 in hardware CC mode is still required before claiming hardware-attested end-to-end LLM inference.
+  - **What remains for hardware-attested CC:** Validating the explicit-DMA path inside an actual H100/H200/B200 Confidential VM (SEV-SNP/TDX) and verifying NVIDIA signed remote attestation reports before releasing weights or client keys.
 - **RDMA lanes.** GPUDirect RDMA, with the NIC writing straight into GPU memory, is not available in CC mode on H100 according to NVIDIA's current documentation. Client traffic has to come through the CVM.
 - **The jail still runs on the CPU, inside the CVM.**
   - It protects the CVM from the agents, as today.
@@ -176,6 +178,6 @@ root take this role, and the hypervisor drops out.
 - [ ] `kernel.yama.ptrace_scope` ≥ 1; host kernel patched (user namespaces are exposed to the jail).
 - [ ] Hashes of weights, tokenizer tables and policies pinned at boot.
 - [x] Multi-tenant API key auth (`--api-keys` / `GCPU_API_KEYS`, constant-time `hmac.compare_digest`, per-tenant session/task ownership & quotas) enforced at HTTP front end (`sandbox/py/frontend/auth.py`).
-- [x] Explicit-copy `cudaMemcpyAsync` DMA + in-GPU X25519/HKDF-SHA256/ChaCha20-Poly1305 enclave implemented and verified for the GPU sandbox (`libsbx_sandbox_gpu.so`, `sandbox/tests/test_sandbox_cc.py`).
-- [ ] For full-engine H100/H200/B200 CC: move `core/csrc/engine.cu` inference lanes to explicit encrypted transfers and verify signed NVIDIA hardware CC attestation reports before releasing keys or weights.
+- [x] Explicit-copy `cudaMemcpyAsync` DMA + in-GPU X25519/HKDF-SHA256/ChaCha20-Poly1305 encrypted lanes implemented and verified for BOTH `core/csrc/engine.cu` (`GCPU_CC_EXPLICIT=1`, `core/tests/test_cc_explicit_lane.cu`) and the GPU sandbox (`libsbx_sandbox_gpu.so`, `sandbox/tests/test_sandbox_cc.py`, `sandbox/tests/test_sdk_mcp_python.py`).
+- [ ] For hardware-attested H100/H200/B200 CC: run inside a CVM with NVIDIA CC mode enabled and verify signed NVIDIA remote attestation reports before releasing keys or weights.
 - [ ] `max_new` bounded per turn, which bounds the size of a single command.
