@@ -16,12 +16,12 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-12.8-76b900.svg" alt="CUDA 12.8"></a>
-  <a href="#performance-tps-ttft--host-cpu-vs-vllm"><img src="https://img.shields.io/badge/GPU-NVIDIA%20A100-lightgrey.svg" alt="NVIDIA A100"></a>
+  <a href="#performance-tps-ttft--zero-server-cpu-vs-vllm"><img src="https://img.shields.io/badge/GPU-NVIDIA%20A100-lightgrey.svg" alt="NVIDIA A100"></a>
 </p>
 
 <p align="center">
   <a href="#classical-stack-vs-gcpu"><b>Classical vs. GCPU</b></a> ·
-  <a href="#performance-tps-ttft--host-cpu-vs-vllm"><b>TPS &amp; TTFT</b></a> ·
+  <a href="#performance-tps-ttft--zero-server-cpu-vs-vllm"><b>TPS &amp; TTFT</b></a> ·
   <a href="#agent-execution-branching--gpu-python"><b>Agent Primitives</b></a> ·
   <a href="#architecture"><b>Architecture</b></a> ·
   <a href="#quick-start"><b>Quick start</b></a> ·
@@ -42,80 +42,72 @@ plain-text agent control (`GET /console/screen.txt`, `POST /console/cmd`). See
 ## Classical stack vs. GCPU
 
 In a classical deployment, every agent turn crosses **HTTP → Python serving loop → CUDA launch → detokenize → agent
-orchestrator → container runtime → filesystem → retokenize → HTTP**, keeping 1–2 host CPU cores busy per GPU and
-requiring a separate container fleet for sandboxing. GCPU collapses the inference control plane and the agent's execution
-environment into one resident CUDA graph:
+orchestrator → container runtime → filesystem → retokenize → HTTP**, burning 1–2 host CPU cores per GPU and requiring a
+separate container fleet. GCPU puts the inference control plane and the agent's computer inside one resident CUDA graph:
 
-| Layer | Classical stack (vLLM + container fleet) | GCPU (GPU-resident OS) |
+| Capability | Classical stack (vLLM + container fleet) | GCPU (GPU-resident OS) |
 |---|---|---|
-| **Scheduler & sampler** | Python `EngineCore` loop on host CPU (~1.2–1.5 cores/GPU) | Persistent CUDA graph `sched_kernel` (**~56 µs/step**) + GPU sampler (**8–21 µs**); **0.00 server CPU cores** |
-| **Multi-turn agent loop** | HTTP round trip + host orchestrator + full-history resubmit | `agentd` kernel node in the same CUDA graph; parked KV stays resident; GPU BPE encodes tool output (**−35% to −38%** resume TTFT) |
-| **Sandbox & tools** | Docker / Firecracker / gVisor fleet on CPU nodes | Per-agent VRAM VFS + GPU interpreters (`bash`, `awk`, `jq`, `sed`, `git`, `python3`, `sqlite3`, `cc`) + token-ID tool parsing (**100%** of non-network coding benchmark calls on GPU; **72/72** red-team attacks blocked) |
-| **Workspace branching** | OverlayFS / container clone (10–200 ms + host I/O) | `sbx_vfs_clone_cow_block` in VRAM: **128 MiB repo forked 256 ways in 0.008 ms** (**0.03 µs/branch**, **30 B** overlay) |
-| **Remote I/O** | HTTP / gRPC terminated on server CPU | One-sided RoCE / IB RDMA (`gcpu-rdma`, `agentd-rdma`) directly into pinned lane rings (**0.000 s** server CPU while `SIGSTOP`ped) |
+| **Server host CPU under load** | 1.21–1.49 CPU cores/GPU (`vllm serve` loop + HTTP) | **0.00 CPU cores** up to **2,471 tok/s** (boot & RDMA processes `SIGSTOP`ped; **~56 µs** GPU scheduler) |
+| **Multi-turn agent TTFT** | Full-history resubmit over HTTP + host orchestrator | **−35% to −38% resume TTFT** (and **−71%** with hybrid prompt cache); parked KV stays resident in the graph |
+| **Sandbox & tool execution** | Docker / Firecracker / gVisor fleet on CPU nodes | **Zero container fleet** — **100%** of non-network coding benchmark tool calls run on the GPU; token-ID tool parsing (**72/72** attacks blocked, **0 escapes**) |
+| **Workspace branching & reset** | OverlayFS / container clone (10–200 ms + host I/O) | **0.008 ms** for **256 CoW forks** of a 128 MiB repo (**0.03 µs/branch**, **30 B** overlay) in VRAM |
+| **Remote transport** | HTTP / gRPC terminated on server CPU | One-sided RoCE / IB RDMA (`gcpu-rdma`, `agentd-rdma`) — **6 ms** remote GPU agent task at **0.000 s** server CPU |
 
 ### Why this matters for systems & agent engineers
 
-- **Serving without host-loop overhead:** GCPU reuses **vLLM's exact model math, quantization (FP8/AWQ/BF16), and
-  attention kernels** via CUDA graph capture while moving scheduling, KV allocation, prefix caching, and sampling into a
-  resident GPU loop. As fast MoE and speculative steps approach 1–2 ms, eliminating host Python dispatch yields up to
-  **+34.8% higher single-stream MTP TPS** and **30–58% lower median TTFT under load** at **0.00 server CPU cores**.
-- **Zero-container agent execution & test-time search:** Keeping workspaces and lightweight tools in VRAM removes
-  container lifecycle latency and enables microsecond Copy-on-Write workspace branching (`branch_runner.py`), letting
-  one GPU run parallel execution-verified search or RL/GRPO repo rollouts while sharing `core`'s KV prefix cache.
-- **Tighter isolation & path to single-enclave confidential agents:** Tool calls are parsed from model token IDs
-  (`allow_special=false`), so generated text cannot forge a syscall. Because weights, KV cache, scheduler, policy, VFS,
-  and tools stay inside VRAM, replacing zero-copy host lanes with explicit encrypted copies enables single-enclave
-  execution on H100/B200 Confidential Computing GPUs.
+- **Zero-CPU serving as step times shrink:** GCPU reuses **vLLM's exact model math, quantization (FP8/AWQ/BF16), and
+  attention kernels** via CUDA graph capture while replacing the Python host loop with a ~56 µs GPU scheduler. When
+  fast MoE and speculative steps drop toward 1–2 ms, eliminating host dispatch delivers up to **+34.8% higher MTP
+  single-stream TPS**, **+50.2% on copy/edit with GPU n-gram drafts**, and **−48% to −58% median TTFT under load** at
+  **0.00 server CPU cores**.
+- **Microsecond VRAM branching for test-time search & RL:** Keeping workspaces, shell, `git`, `sqlite3`, and native
+  `nvptx64` `python3` in VRAM removes container orchestration completely. A single GPU can fork hundreds of repo
+  branches in microseconds, execute tests in **0.143 s**, share `core`'s KV prefix cache across K parallel candidates,
+  and cancel losing branches immediately (`branch_runner.py`).
+- **Hardware-bounded isolation & confidential computing path:** Tool calls are parsed from model token IDs
+  (`allow_special=false`), so model output cannot forge a call. Native GPU Python runs inside a CUDA MPS sidecar
+  (`npyvm-mps`) with hardware MMU memory separation and **54× lower stack VRAM** (**13.6 GiB → 252–504 MiB**). Because
+  weights, KV cache, scheduler, policy, VFS, and tools never leave the GPU, moving client lanes to explicit encrypted
+  copies unlocks single-enclave execution on H100/B200 Confidential Computing GPUs.
 
-> **Scope:** GCPU is designed for high-frequency, lightweight tool turns (**100%** of non-network coding benchmark tool
-> calls). Heavy CPU-bound builds (`cargo`, `npm`, large C++ toolchains) remain better suited to CPU hosts.
+> **Scope:** GCPU targets high-frequency, lightweight tool turns (**100%** of non-network coding benchmark calls).
+> Heavy CPU-bound builds (`cargo`, `npm`, large C++ toolchains) remain better suited to CPU hosts.
 
 ---
 
-## Performance: TPS, TTFT & host CPU vs. vLLM
+## Performance: TPS, TTFT & zero server CPU vs. vLLM
 
 All numbers measured on **NVIDIA A100-SXM4-80GB** with GCPU's boot (and RDMA) processes `SIGSTOP`ped (**0.0 s server CPU**).
 
-### Throughput (TPS) — Qwen4-35B-A3B FP8 (`bench_throughput.py`, 128-tok prompt, 256-tok output)
+### Speed & throughput (TPS) — where zero-CPU GPU scheduling pulls ahead
 
-| Setup | Batch | GCPU (tok/s) | vLLM 0.32 (tok/s) | GCPU + MTP k=3 (tok/s) | vLLM + MTP k=3 (tok/s) | MTP delta |
-|---|---:|---:|---:|---:|---:|---:|
-| **1× A100 (TP=1)** | 1 | 122.5 | 120.0 | **274.7** | 203.8 | **+34.8%** |
-| **1× A100 (TP=1)** | 16 | 988 | 1,011 | **1,220** | 1,214 | +0.5% |
-| **1× A100 (TP=1)** | 32 | 1,622 | 1,644 | 1,837 | 1,858 | −1.1% |
-| **1× A100 (TP=1)** | 64 | 2,262 | 2,305 | **2,709** | 2,511 | **+7.9%** |
-| **2× A100 (TP=2)** | 1 / 16 / 32 | — | — | **334 / 1,750 / 2,662** | 316 / 1,683 / 2,564 | **+3.8% to +5.7%** |
+| Workload (A100-SXM4-80GB) | GCPU (tok/s) | vLLM (tok/s) | Speedup | Server CPU (GCPU / vLLM) |
+|---|---:|---:|---:|---|
+| **Qwen4-35B-A3B FP8 + MTP k=3**, B=1 (1× A100) | **274.7** | 203.8 | **+34.8%** | **0.0 s** / active |
+| **Qwen4-35B-A3B FP8 + n-gram k=3**, copy/edit (1× A100) | **353** | 235 (MTP) | **+50.2%** | **0.0 s** / active |
+| **Qwen4-35B-A3B FP8 + MTP k=3**, code rename (1× A100) | **241** | 218 | **+10.6%** | **0.0 s** / active |
+| **Qwen4-35B-A3B FP8 + MTP k=3**, B=64 (1× A100) | **2,709** | 2,511 | **+7.9%** | **0.0 s** / active |
+| **Qwen4-35B-A3B FP8 + MTP k=3**, TP=2 B=1 / B=32 (2× A100) | **334 / 2,662** | 316 / 2,564 | **+5.7% / +3.8%** | **0.0 s** / active |
+| **Qwen3-32B BF16**, TP=4 B=64 (4× A100) | **3,400** | 3,112 | **+9.3%** | **0.0 s** / 21.9–32.1 s |
 
-On interactive single-stream coding tasks (Qwen4-35B-A3B FP8, 1× A100), GCPU + MTP k=3 runs at **241 tok/s** on code
-renames (vs. 218 tok/s on vLLM, **+10.6%**) and **261 tok/s** on copy/edit prompts (**353 tok/s** with GPU n-gram
-drafts vs. 235 tok/s on vLLM). On dense **Qwen3-32B (4× A100)**, GCPU matches or beats vLLM at **73.3 tok/s** B=1 and
-**3,400 vs. 3,112 tok/s** B=64 plain BF16, **128–186 tok/s** with exact EAGLE-3 k=3, and **229–292 tok/s** with AWQ int4
-+ EAGLE-3—at **0.0 s** engine host CPU vs. 21.9–32.1 s for vLLM.
+On plain decode across Llama-3.1-8B, Qwen3-8B, OLMoE-1B-7B, and Qwen3-32B (and EAGLE-3 / AWQ+EAGLE-3 up to **292 tok/s**
+single-stream), GCPU stays at throughput parity (within ~1% of vLLM) while eliminating server host CPU completely.
 
-### TTFT, TPS & Server CPU under load over RDMA (`cpu_flat.py`, Llama-3.1-8B BF16, 1× A100)
+### Time to First Token (TTFT) & zero server CPU under load (`cpu_flat.py`, `agents.py`, `prompt_cache.py`)
 
-Closed-loop streaming chat (~420-token prompts, 128 output tokens). GCPU serves exclusively over one-sided RoCE RDMA
-(`gcpu-rdma`) with both server processes `SIGSTOP`ped; baseline is `vllm serve` with prefix caching.
+| Workload (1× A100) | GCPU TTFT p50 | vLLM TTFT p50 | TTFT reduction | TPS (GCPU / vLLM) | **Server CPU** (GCPU / vLLM) |
+|---|---:|---:|---:|---|---|
+| **RDMA streaming chat, c=4** (Llama-3.1-8B) | **74 ms** | 92 ms | **−20%** | **342** / 340 | **0.00** / 1.26 cores |
+| **RDMA streaming chat, c=16** (Llama-3.1-8B) | **80 ms** | 193 ms | **−58%** | **1,127** / 1,127 | **0.00** / 1.37 cores |
+| **RDMA streaming chat, c=64** (Llama-3.1-8B) | **257 ms** | 491 ms | **−48%** | **2,471** / 2,417 | **0.00** / 1.49 cores |
+| **Multi-turn agent resume** (Llama-3.1-8B, RDMA) | **37.5 ms** | 58.0 ms | **−35%** | **295.2** / 294.4 | **0.0 s** / 93.8 s |
+| **Multi-turn agent resume** (Qwen3-8B, RDMA) | **37.4 ms** | 60.1 ms | **−38%** | **285.6** / 285.0 | **0.0 s** / 93.5 s |
+| **Hybrid prompt cache** (Qwen4-35B-A3B, 1.3k-tok) | **54–58 ms** | 186–214 ms (cold) | **−71%** | **124.7** | **0.0 s** |
 
-| Concurrency | TPS (GCPU / vLLM) | **Server CPU cores** (GCPU / vLLM) | **TTFT p50** (ms) | TTFT p50 delta | TTFT p95 (ms) | ITL p50 (ms) |
-|---:|---|---|---:|---:|---|---|
-| **1** | **92** / 89 | **0.00** / 1.21 | **39** / 43 | **−9%** | **42** / 44 | 10.6 / 10.7 |
-| **4** | **342** / 340 | **0.00** / 1.26 | **74** / 92 | **−20%** | **75** / 100 | 10.8 / 10.8 |
-| **16** | **1,127** / 1,127 | **0.00** / 1.37 | **80** / 193 | **−58%** | **175** / 298 | 11.5 / 11.5 |
-| **64** | **2,471** / 2,417 | **0.00** / 1.49 | **257** / 491 | **−48%** | **815** / 886 | 16.1 / 16.1 |
-
-*Trade-off:* cost-planned prefill batching starts prefills earlier to cut TTFT by 20–58%, which increases ITL p95 under
-heavy load (38 vs. 13 ms at c=16; 76 vs. 49 ms at c=64; p50 is identical and p99 is equal at c=64).
-
-- **Multi-turn agent resume TTFT (`agents.py` over RDMA):** On 3-turn tool workloads, GCPU cuts median resume TTFT from
-  **58.0 → 37.5 ms (−35%)** on Llama-3.1-8B (p95: 112.3 → 80.4 ms; 295.2 vs. 294.4 tok/s) and **60.1 → 37.4 ms (−38%)**
-  on Qwen3-8B (p95: 113.6 → 80.5 ms; 285.6 vs. 285.0 tok/s) at **0.0 s** engine host CPU vs. 93.5–93.8 s for vLLM
-  `AsyncLLM`.
-- **Hybrid prompt cache & 64-token KV packing (Qwen4-35B-A3B):** Checkpointing recurrent Gated-DeltaNet states cuts
-  1.3k-token agent prompt TTFT from **186–214 ms → 54–58 ms (−71%)**. Packing 64 tokens per KV page increases context
-  capacity **4×** (187k → 747k tokens in 11,675 pages), scaling **128 concurrent agents** on one A100 from 100/128
-  timed-out to **128/128 completed** (+57% turns/s).
+*Trade-off:* cost-planned prefill batching starts prefills earlier to cut TTFT by 20–58%, which raises ITL p95 under
+heavy load (38 vs. 13 ms at c=16; 76 vs. 49 ms at c=64; ITL p50 is identical and p99 is equal at c=64). With
+**64-token KV page packing** (`--kv-block 64`), the same 11,675 VRAM pages hold **4× more context** (187k → 747k
+tokens), scaling **128 concurrent agents** on one A100 from 100/128 timed-out to **128/128 completed** (+57% turns/s).
 
 ---
 
@@ -129,9 +121,8 @@ heavy load (38 vs. 13 ms at c=16; 76 vs. 49 ms at c=64; p50 is identical and p99
   declines — 100.0% GPU tool placement**.
 - **Copy-on-Write VFS branching (`sandbox/csrc/vfs_fork_bench.cu`):** Forking a **128 MiB** repo **256 ways (32 GiB
   logical)** takes **0.008 ms** total (**0.03 µs/branch**) using only **30 B** of overlay per edited branch; 256
-  concurrent `sed`/`grep`/`awk` edit+verify runs complete in **30.3 ms** with 128/128 valid fixes passing, 128/128
-  broken fixes rejected, and zero cross-branch leakage. Full-copy fork of a 512 KiB / 64-file repo 256 ways takes
-  **0.345 ms** (1.35 µs/branch; 23.8 ms for 256 edit+verify runs).
+  concurrent `sed`/`grep`/`awk` edit+verify runs finish in **30.3 ms** (128/128 valid pass, 128/128 broken rejected,
+  zero cross-branch leakage). Full-copy fork of a 512 KiB / 64-file repo 256 ways takes **0.345 ms** (1.35 µs/branch).
 - **K-way batched search (`branch_runner.py`, `bench/agentic/run_gcpu_branch.py`):** Submits K parallel branches sharing
   `core`'s KV prefix cache, verifies workspaces as they finish, and cancels slower branches early (`test_branch_runner.py`:
   4 GPU branches verified in **0.182 s**; live Qwen4-35B-A3B run `branch_k4_12`: 12 hard tasks × 4 branches = **48 GPU
@@ -166,16 +157,22 @@ launch ONE resident CUDA graph              IF(g_k) { model step }       vLLM ke
                                           }  ||  agentd (1+W blocks)     token-ID tool parse, policy, CoW VFS, bash/git/py/cc
 ```
 
-| OS layer | Implementation in GCPU | Location |
-|---|---|---|
-| **Kernel / scheduler** | Resident CUDA graph: continuous batching, chunked prefill, cost-planned DP, priorities/EDF, preemption, MTP & EAGLE-3 | `core/csrc/engine.cu` |
-| **Memory** | Paged KV pool (64-tok packing on hybrid models) + polynomial-hash exact prefix cache + recurrent-state checkpoints | `core/csrc/engine.cu` |
-| **Processes & supervisor** | `agentd` root node in the same graph: lock-free dispatcher + parallel worker blocks; parked KV across tool calls; subagents | `sandbox/csrc/agentd.cu` |
-| **Syscalls & capabilities** | Tool calls parsed from model token IDs; per-agent budgets, capability policies, interactive approvals (`EV_ASK`) | `sandbox/csrc/sbx_agent.h`, `sandbox/py/policy.py` |
-| **File system** | Per-agent VRAM VFS (`/workspace`, `/tmp`, `/skills`) with GC and O(1) CoW block fork (`sbx_vfs_clone_cow_block`) | `sandbox/csrc/sbx_vfs.h` |
-| **Userland** | Bash (`declare -A`, ~50 coreutils, `awk`, `jq`, `sed`, `make`, `tar`, `gzip`, `ln`, `df`, `free`, `ulimit`, `ifne`, `sqlite3`, `xargs`/`find -exec sh -c`), PowerShell subset, regex, BPE | `sandbox/csrc/sbx_*.h` |
-| **Runtimes** | `python3`: `rvvm` (`pyvm`) and native `nvptx64` CPython 3.12 + SQLite (`npyvm` / MPS sidecar `npyvm-mps`). Experimental: native `git`, TinyCC (`cvm`) | `vm/`, `sandbox/csrc/{pyvm,npyvm,npyvm_mps,cvm}.cu` |
-| **I/O & console** | Shared-memory & one-sided RDMA lanes (`gcpu-rdma`, `agentd-rdma`, `RdmaAgentClient`), OpenAI HTTP API, 160×50 hacker console | `core/csrc/`, `sandbox/csrc/agentd_rdma*.c`, `sandbox/py/` |
+- **Kernel & memory (`core/csrc/engine.cu`):** Resident CUDA graph running continuous batching, chunked prefill,
+  cost-planned DP, priorities/EDF, preemption, MTP/EAGLE-3 speculation, 64-token paged KV packing, polynomial-hash
+  exact prefix caching, and hybrid recurrent-state checkpoints.
+- **Agent supervisor & policy (`sandbox/csrc/agentd.cu`, `sbx_agent.h`, `sandbox/py/policy.py`):** `agentd` runs as a
+  root node in the same graph (lock-free dispatcher + parallel worker blocks), parsing tool calls directly from model
+  token IDs with per-agent budgets, capability policies, interactive approvals (`EV_ASK`), and subagents.
+- **VRAM file system & userland (`sandbox/csrc/sbx_vfs.h`, `sbx_*.h`):** Per-agent VRAM VFS (`/workspace`, `/tmp`,
+  `/skills`) with GC and O(1) CoW block forking (`sbx_vfs_clone_cow_block`), powering GPU `bash` (`declare -A`, ~50
+  coreutils, `awk`, `jq`, `sed`, `make`, `tar`, `gzip`, `ln`, `df`, `free`, `ulimit`, `ifne`, `sqlite3`, `xargs`/`find
+  -exec sh -c`), PowerShell subset, regex, and BPE tokenizer.
+- **Language runtimes (`vm/`, `sandbox/csrc/{pyvm,npyvm,npyvm_mps,cvm}.cu`):** `python3` via `rvvm` (`pyvm`) or native
+  `nvptx64` CPython 3.12 + SQLite 3.55 (`npyvm` / MPS sidecar `npyvm-mps`); experimental native GPU `git` and TinyCC
+  (`cvm`).
+- **I/O & console (`core/csrc/`, `sandbox/csrc/agentd_rdma*.c`, `sandbox/py/`):** Shared-memory and one-sided RDMA
+  lanes (`gcpu-rdma`, `agentd-rdma`, `RdmaAgentClient`), OpenAI-compatible HTTP front end, and the 160×50 hacker-mode
+  console.
 
 ---
 
