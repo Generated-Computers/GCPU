@@ -6,8 +6,7 @@
 <h1 align="center">GCPU</h1>
 
 <p align="center">
-  <b>The operating system for AI agents, running entirely on the GPU.</b><br>
-  A secure and fast computer for your AI-generated code.<br>
+  <b>A secure and fast computer for your AI-generated code.</b><br>
   The model, the agent and its sandbox share one GPU, so the code never has to leave it.
 </p>
 
