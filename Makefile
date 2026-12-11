@@ -57,11 +57,16 @@ $(S)/obj/npyvm.o: $(S)/npyvm.cu $(HDR)
 $(S)/obj/vm_fs.o: vm/src/fs.cpp vm/src/vm.h
 	@mkdir -p $(S)/obj
 	$(NVO) -Ivm/src -o $@.tmp $< && mv -f $@.tmp $@
-agentd-npy: $(S)/libsbx_agentd_npy.so
+agentd-npy: $(S)/libsbx_agentd_npy.so $(S)/npyvm-mps
 $(S)/libsbx_agentd_npy.so: $(S)/obj/agentd.o $(RDC_OBJS) $(S)/obj/npyvm.o $(S)/obj/cvm.o $(S)/obj/vm_fs.o
-	$(NVCC) -arch=$(ARCH) -shared -o $@.tmp $^ -lcuda && mv -f $@.tmp $@
+	$(NVCC) -arch=$(ARCH) -shared -o $@.tmp $^ -lcuda -ldl && mv -f $@.tmp $@
+$(S)/npyvm-mps: $(S)/npyvm_mps.cu $(S)/npyvm_mps.h $(S)/obj/vm_fs.o $(HDR)
+	$(NVCC) -O2 -std=c++17 -arch=$(ARCH) $(SUP) -o $@.tmp $(S)/npyvm_mps.cu $(S)/obj/vm_fs.o -lcuda && mv -f $@.tmp $@
 $(S)/agentd-rdma: $(S)/agentd_rdma.c core/csrc/rdma_common.h
 	gcc -O2 -Wall -Icore/csrc -o $@.tmp $(S)/agentd_rdma.c -libverbs && mv -f $@.tmp $@
+$(S)/libagentd_rdma.so: $(S)/agentd_rdma_client.c core/csrc/rdma_common.h
+	gcc -O2 -Wall -fPIC -shared -Icore/csrc -o $@.tmp $(S)/agentd_rdma_client.c -libverbs && mv -f $@.tmp $@
+agentd-rdma: $(S)/agentd-rdma $(S)/libagentd_rdma.so
 
 gpu-tests: $(S)/sh_gpu_test $(S)/tok_gpu_test
 $(S)/obj/sh_gpu_test.o: $(S)/sh_gpu_test.cu $(HDR)

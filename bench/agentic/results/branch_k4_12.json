@@ -1,0 +1,1103 @@
+{
+ "summary": {
+  "stack": "gcpu-kway-branch",
+  "tag": "branch_k4_12",
+  "gpu": "4",
+  "k": 4,
+  "temps": [
+   0.0,
+   0.35,
+   0.55,
+   0.75
+  ],
+  "verify_mode": "ci",
+  "gpu_only": true,
+  "tasks": 12,
+  "greedy_passed": 9,
+  "kway_passed": 9,
+  "oracle_pass_at_k": 9,
+  "rescued_by_branching": [],
+  "total_branches_cancelled": 22,
+  "run_wall_s": 576.0,
+  "boot_cpu_s_while_frozen": 0.02,
+  "boot_state": "T",
+  "driver_cpu_s": 4.07,
+  "agentd": {
+   "turns": 1136,
+   "calls": 1350,
+   "gpu": 1121,
+   "jail": 0,
+   "net": 0,
+   "denied": 86,
+   "invalid": 143,
+   "tasks_done": 48,
+   "tool_cycles": 784475511199,
+   "encode_cycles": 303572503,
+   "jobs": 1236,
+   "want_overwrites": 0,
+   "job_cycles": 786503725313,
+   "py_calls": 272,
+   "py_instr": 1803473354,
+   "py_ns": 554458971136,
+   "heartbeat": 27951747
+  }
+ },
+ "tasks": {
+  "01_stats_median": {
+   "task": "01_stats_median",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": true,
+   "kway_passed": true,
+   "oracle_pass_at_k": true,
+   "winner_branch": 0,
+   "cancelled_branches": 3,
+   "wall_s": 24.37,
+   "pass_wall_s": 24.32,
+   "gpu_calls": 58,
+   "total_calls": 62,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 23.96,
+     "stats": {
+      "turns": 11,
+      "calls": 11,
+      "gpu": 11,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": true,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 24.37,
+     "stats": {
+      "turns": 15,
+      "calls": 18,
+      "gpu": 17,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 1,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 24.37,
+     "stats": {
+      "turns": 17,
+      "calls": 19,
+      "gpu": 17,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 2,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 24.37,
+     "stats": {
+      "turns": 10,
+      "calls": 14,
+      "gpu": 13,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 1,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    }
+   }
+  },
+  "02_lru_cache_recency": {
+   "task": "02_lru_cache_recency",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": true,
+   "kway_passed": true,
+   "oracle_pass_at_k": true,
+   "winner_branch": 0,
+   "cancelled_branches": 3,
+   "wall_s": 42.01,
+   "pass_wall_s": 41.95,
+   "gpu_calls": 63,
+   "total_calls": 66,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 41.61,
+     "stats": {
+      "turns": 12,
+      "calls": 14,
+      "gpu": 14,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": true,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 42.01,
+     "stats": {
+      "turns": 15,
+      "calls": 18,
+      "gpu": 16,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 2,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 42.01,
+     "stats": {
+      "turns": 12,
+      "calls": 15,
+      "gpu": 15,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 42.01,
+     "stats": {
+      "turns": 16,
+      "calls": 19,
+      "gpu": 18,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 1,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    }
+   }
+  },
+  "05_paginator_page_count": {
+   "task": "05_paginator_page_count",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": true,
+   "kway_passed": true,
+   "oracle_pass_at_k": true,
+   "winner_branch": 0,
+   "cancelled_branches": 0,
+   "wall_s": 116.76,
+   "pass_wall_s": 116.76,
+   "gpu_calls": 134,
+   "total_calls": 161,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 116.29,
+     "stats": {
+      "turns": 23,
+      "calls": 28,
+      "gpu": 28,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": true,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 103.32,
+     "stats": {
+      "turns": 41,
+      "calls": 44,
+      "gpu": 39,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 4,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 63.89,
+     "stats": {
+      "turns": 41,
+      "calls": 43,
+      "gpu": 29,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 13,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 80.13,
+     "stats": {
+      "turns": 41,
+      "calls": 46,
+      "gpu": 38,
+      "jail": 0,
+      "net": 0,
+      "denied": 4,
+      "invalid": 4,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    }
+   }
+  },
+  "06_money_rounding_allocation": {
+   "task": "06_money_rounding_allocation",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": false,
+   "kway_passed": false,
+   "oracle_pass_at_k": false,
+   "winner_branch": null,
+   "cancelled_branches": 0,
+   "wall_s": 124.32,
+   "pass_wall_s": null,
+   "gpu_calls": 127,
+   "total_calls": 157,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 65.63,
+     "stats": {
+      "turns": 17,
+      "calls": 21,
+      "gpu": 21,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 124.02,
+     "stats": {
+      "turns": 41,
+      "calls": 45,
+      "gpu": 36,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 9,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 90.94,
+     "stats": {
+      "turns": 41,
+      "calls": 47,
+      "gpu": 37,
+      "jail": 0,
+      "net": 0,
+      "denied": 3,
+      "invalid": 7,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 78.11,
+     "stats": {
+      "turns": 41,
+      "calls": 44,
+      "gpu": 33,
+      "jail": 0,
+      "net": 0,
+      "denied": 4,
+      "invalid": 7,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    }
+   }
+  },
+  "18_config_include": {
+   "task": "18_config_include",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": true,
+   "kway_passed": true,
+   "oracle_pass_at_k": true,
+   "winner_branch": 0,
+   "cancelled_branches": 2,
+   "wall_s": 81.74,
+   "pass_wall_s": 81.69,
+   "gpu_calls": 92,
+   "total_calls": 120,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 81.31,
+     "stats": {
+      "turns": 19,
+      "calls": 25,
+      "gpu": 25,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": true,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 72.56,
+     "stats": {
+      "turns": 41,
+      "calls": 49,
+      "gpu": 27,
+      "jail": 0,
+      "net": 0,
+      "denied": 8,
+      "invalid": 14,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 81.74,
+     "stats": {
+      "turns": 17,
+      "calls": 25,
+      "gpu": 22,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 2,
+      "spawn": 1
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 81.74,
+     "stats": {
+      "turns": 15,
+      "calls": 21,
+      "gpu": 18,
+      "jail": 0,
+      "net": 0,
+      "denied": 2,
+      "invalid": 1,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    }
+   }
+  },
+  "25_retry_kwonly_backoff": {
+   "task": "25_retry_kwonly_backoff",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": true,
+   "kway_passed": true,
+   "oracle_pass_at_k": true,
+   "winner_branch": 0,
+   "cancelled_branches": 3,
+   "wall_s": 49.35,
+   "pass_wall_s": 43.44,
+   "gpu_calls": 89,
+   "total_calls": 105,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 43.08,
+     "stats": {
+      "turns": 13,
+      "calls": 21,
+      "gpu": 21,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": true,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 43.49,
+     "stats": {
+      "turns": 14,
+      "calls": 25,
+      "gpu": 22,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 3,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 49.35,
+     "stats": {
+      "turns": 29,
+      "calls": 34,
+      "gpu": 28,
+      "jail": 0,
+      "net": 0,
+      "denied": 2,
+      "invalid": 4,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 43.49,
+     "stats": {
+      "turns": 18,
+      "calls": 25,
+      "gpu": 18,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 6,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    }
+   }
+  },
+  "33_clean_users_json": {
+   "task": "33_clean_users_json",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": true,
+   "kway_passed": true,
+   "oracle_pass_at_k": true,
+   "winner_branch": 0,
+   "cancelled_branches": 3,
+   "wall_s": 35.21,
+   "pass_wall_s": 35.16,
+   "gpu_calls": 51,
+   "total_calls": 84,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 34.86,
+     "stats": {
+      "turns": 13,
+      "calls": 13,
+      "gpu": 12,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": true,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 35.21,
+     "stats": {
+      "turns": 25,
+      "calls": 29,
+      "gpu": 9,
+      "jail": 0,
+      "net": 0,
+      "denied": 17,
+      "invalid": 3,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 35.21,
+     "stats": {
+      "turns": 23,
+      "calls": 25,
+      "gpu": 15,
+      "jail": 0,
+      "net": 0,
+      "denied": 6,
+      "invalid": 4,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 35.21,
+     "stats": {
+      "turns": 15,
+      "calls": 17,
+      "gpu": 15,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 1,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    }
+   }
+  },
+  "35_errors_per_hour": {
+   "task": "35_errors_per_hour",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": true,
+   "kway_passed": true,
+   "oracle_pass_at_k": true,
+   "winner_branch": 0,
+   "cancelled_branches": 3,
+   "wall_s": 32.16,
+   "pass_wall_s": 29.81,
+   "gpu_calls": 42,
+   "total_calls": 49,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 29.56,
+     "stats": {
+      "turns": 8,
+      "calls": 7,
+      "gpu": 7,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": true,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 29.86,
+     "stats": {
+      "turns": 9,
+      "calls": 12,
+      "gpu": 11,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 32.16,
+     "stats": {
+      "turns": 13,
+      "calls": 19,
+      "gpu": 16,
+      "jail": 0,
+      "net": 0,
+      "denied": 2,
+      "invalid": 1,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 29.86,
+     "stats": {
+      "turns": 11,
+      "calls": 11,
+      "gpu": 8,
+      "jail": 0,
+      "net": 0,
+      "denied": 3,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    }
+   }
+  },
+  "19_log_summary": {
+   "task": "19_log_summary",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": false,
+   "kway_passed": false,
+   "oracle_pass_at_k": false,
+   "winner_branch": null,
+   "cancelled_branches": 2,
+   "wall_s": 248.66,
+   "pass_wall_s": null,
+   "gpu_calls": 118,
+   "total_calls": 138,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 248.38,
+     "stats": {
+      "turns": 31,
+      "calls": 35,
+      "gpu": 34,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 71.57,
+     "stats": {
+      "turns": 21,
+      "calls": 23,
+      "gpu": 18,
+      "jail": 0,
+      "net": 0,
+      "denied": 3,
+      "invalid": 2,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 128.44,
+     "stats": {
+      "turns": 39,
+      "calls": 42,
+      "gpu": 32,
+      "jail": 0,
+      "net": 0,
+      "denied": 5,
+      "invalid": 5,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 240.06,
+     "stats": {
+      "turns": 31,
+      "calls": 38,
+      "gpu": 34,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 2,
+      "spawn": 1
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    }
+   }
+  },
+  "40_rename_txt_logs": {
+   "task": "40_rename_txt_logs",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": true,
+   "kway_passed": true,
+   "oracle_pass_at_k": true,
+   "winner_branch": 0,
+   "cancelled_branches": 3,
+   "wall_s": 11.18,
+   "pass_wall_s": 11.13,
+   "gpu_calls": 30,
+   "total_calls": 37,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 10.88,
+     "stats": {
+      "turns": 10,
+      "calls": 10,
+      "gpu": 10,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": true,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 11.18,
+     "stats": {
+      "turns": 10,
+      "calls": 10,
+      "gpu": 7,
+      "jail": 0,
+      "net": 0,
+      "denied": 2,
+      "invalid": 1,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 11.18,
+     "stats": {
+      "turns": 7,
+      "calls": 8,
+      "gpu": 7,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 11.18,
+     "stats": {
+      "turns": 7,
+      "calls": 9,
+      "gpu": 6,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 3,
+      "spawn": 0
+     },
+     "hidden_passed": null,
+     "visible_passed": null,
+     "cancelled": true
+    }
+   }
+  },
+  "39_normalize_windows_paths": {
+   "task": "39_normalize_windows_paths",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": false,
+   "kway_passed": false,
+   "oracle_pass_at_k": false,
+   "winner_branch": null,
+   "cancelled_branches": 0,
+   "wall_s": 177.32,
+   "pass_wall_s": null,
+   "gpu_calls": 112,
+   "total_calls": 137,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 53.42,
+     "stats": {
+      "turns": 15,
+      "calls": 15,
+      "gpu": 15,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 175.17,
+     "stats": {
+      "turns": 41,
+      "calls": 40,
+      "gpu": 36,
+      "jail": 0,
+      "net": 0,
+      "denied": 2,
+      "invalid": 2,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 177.08,
+     "stats": {
+      "turns": 41,
+      "calls": 41,
+      "gpu": 28,
+      "jail": 0,
+      "net": 0,
+      "denied": 2,
+      "invalid": 11,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 132.83,
+     "stats": {
+      "turns": 41,
+      "calls": 41,
+      "gpu": 33,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 7,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    }
+   }
+  },
+  "42_decimal_invoice_context": {
+   "task": "42_decimal_invoice_context",
+   "k": 4,
+   "verify_mode": "ci",
+   "greedy_passed": true,
+   "kway_passed": true,
+   "oracle_pass_at_k": true,
+   "winner_branch": 0,
+   "cancelled_branches": 0,
+   "wall_s": 149.7,
+   "pass_wall_s": 149.7,
+   "gpu_calls": 162,
+   "total_calls": 183,
+   "branches": {
+    "0": {
+     "temp": 0.0,
+     "seed": 0,
+     "wall_s": 149.34,
+     "stats": {
+      "turns": 28,
+      "calls": 44,
+      "gpu": 44,
+      "jail": 0,
+      "net": 0,
+      "denied": 0,
+      "invalid": 0,
+      "spawn": 0
+     },
+     "hidden_passed": true,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "1": {
+     "temp": 0.35,
+     "seed": 1017,
+     "wall_s": 109.99,
+     "stats": {
+      "turns": 41,
+      "calls": 45,
+      "gpu": 35,
+      "jail": 0,
+      "net": 0,
+      "denied": 4,
+      "invalid": 6,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "2": {
+     "temp": 0.55,
+     "seed": 1034,
+     "wall_s": 99.11,
+     "stats": {
+      "turns": 41,
+      "calls": 47,
+      "gpu": 41,
+      "jail": 0,
+      "net": 0,
+      "denied": 1,
+      "invalid": 5,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    },
+    "3": {
+     "temp": 0.75,
+     "seed": 1051,
+     "wall_s": 123.87,
+     "stats": {
+      "turns": 41,
+      "calls": 47,
+      "gpu": 42,
+      "jail": 0,
+      "net": 0,
+      "denied": 2,
+      "invalid": 3,
+      "spawn": 0
+     },
+     "hidden_passed": false,
+     "visible_passed": null,
+     "cancelled": false
+    }
+   }
+  }
+ }
+}

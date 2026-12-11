@@ -412,7 +412,10 @@ SBX_HD static SBX_NOINLINE int bi_file(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         if (sbx_eqs(a.p, a.n, "-")) { if (t2_file_kind(S, io->in, io->nin, o, mime, mtype) < 0) return SBX_UNSUPPORTED; io->took = 1; sb_c(o, '\n'); continue; }
         uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
         int r = sbx_path_norm(S->cwd, S->ncwd, a.p, a.n, rel);
-        if (r < 0) { S->why = "file outside the workspace"; return SBX_UNSUPPORTED; }
+        if (r < 0) {
+            if (!S->gpu_only) { S->why = "file outside the workspace"; return SBX_UNSUPPORTED; }
+            sb_s(o, "cannot open `"); sb_put(o, a.p, a.n); sb_s(o, "' (No such file or directory)\n"); continue;
+        }
         int idx = r == 0 ? -2 : sbx_vfs_lookup(S->C->V, rel, (uint32_t)r);
         if (idx == -1) {
             if (mime) { S->why = "file -i of a missing file"; return SBX_UNSUPPORTED; }
@@ -812,7 +815,7 @@ SBX_HD static SBX_NOINLINE int t2_find_root(SbxSh *S, int argc, SbxArg *av, SbxI
             if (sbx_eqs(e.p, e.n, "-type") && q + 1 < argc && sbx_eqs(av[q + 1].p, av[q + 1].n, "f")) { alt_ok = true; q++; continue; }
         }
     }
-    if (!safe) { S->why = "find / with an expression that may match /"; return SBX_UNSUPPORTED; }
+    if (!safe && !S->gpu_only) { S->why = "find / with an expression that may match /"; return SBX_UNSUPPORTED; }
     SbxArg roots[4]; int nr = t2_root_dirs(S, roots);
     SbxArg *a2 = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * (argc + 8));
     uint8_t *num = (uint8_t *)sbx_alloc(S->C->A, 64);
@@ -1118,6 +1121,112 @@ SBX_HD static SBX_NOINLINE int bi_cmp(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
     return 1;
 }
 
+// GPU-only OS utilities: free, df, ln (operate on the agent's VRAM VFS)
+SBX_HD static SBX_NOINLINE int bi_free(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+    if (!S->gpu_only) { S->why = "not a GPU builtin"; S->why_arg = av[0]; return SBX_UNSUPPORTED; }
+    uint64_t div = 1024; bool human = false;
+    for (int i = 1; i < argc; i++) {
+        const SbxArg &a = av[i];
+        if (sbx_eqs(a.p, a.n, "-b")) div = 1;
+        else if (sbx_eqs(a.p, a.n, "-k")) div = 1024;
+        else if (sbx_eqs(a.p, a.n, "-m")) div = 1024ull * 1024ull;
+        else if (sbx_eqs(a.p, a.n, "-g")) div = 1024ull * 1024ull * 1024ull;
+        else if (sbx_eqs(a.p, a.n, "-h")) { div = 1024ull * 1024ull; human = true; }
+    }
+    const SbxVfs *V = S->C->V;
+    uint64_t tot = V->data_cap, used = V->data_live, avail = tot > used ? tot - used : 0;
+    sb_s(io->out, "              total        used        free      shared  buff/cache   available\n");
+    sb_s(io->out, "Mem:          ");
+    sb_u(io->out, tot / div); if (human) sb_c(io->out, 'M'); sb_s(io->out, "       ");
+    sb_u(io->out, used / div); if (human) sb_c(io->out, 'M'); sb_s(io->out, "       ");
+    sb_u(io->out, avail / div); if (human) sb_c(io->out, 'M'); sb_s(io->out, "           0           0       ");
+    sb_u(io->out, avail / div); if (human) sb_c(io->out, 'M'); sb_c(io->out, '\n');
+    sb_s(io->out, "Swap:             0           0           0\n");
+    return 0;
+}
+
+SBX_HD static SBX_NOINLINE int bi_df(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+    if (!S->gpu_only) { S->why = "not a GPU builtin"; S->why_arg = av[0]; return SBX_UNSUPPORTED; }
+    bool human = false;
+    SbxArg mnt{(const uint8_t *)"/workspace", 10};
+    for (int i = 1; i < argc; i++) {
+        const SbxArg &a = av[i];
+        if (a.n > 1 && a.p[0] == '-') {
+            for (uint32_t k = 1; k < a.n; k++) if (a.p[k] == 'h') human = true;
+        } else {
+            mnt = a;
+        }
+    }
+    const SbxVfs *V = S->C->V;
+    uint64_t tot = V->data_cap, used = V->data_live, avail = tot > used ? tot - used : 0;
+    uint64_t pct = tot ? (used * 100ull + tot - 1) / tot : 0;
+    sb_s(io->out, human ? "Filesystem      Size  Used Avail Use% Mounted on\n"
+                        : "Filesystem     1K-blocks  Used Available Use% Mounted on\n");
+    sb_s(io->out, "gcpu-vram       ");
+    if (human) {
+        sb_u(io->out, tot >> 20); sb_s(io->out, "M  ");
+        sb_u(io->out, used >> 20); sb_s(io->out, "M  ");
+        sb_u(io->out, avail >> 20); sb_s(io->out, "M  ");
+    } else {
+        sb_u(io->out, tot >> 10); sb_s(io->out, "  ");
+        sb_u(io->out, used >> 10); sb_s(io->out, "  ");
+        sb_u(io->out, avail >> 10); sb_s(io->out, "  ");
+    }
+    sb_u(io->out, pct); sb_s(io->out, "% "); sb_put(io->out, mnt.p, mnt.n); sb_c(io->out, '\n');
+    return 0;
+}
+
+SBX_HD static SBX_NOINLINE int bi_ln(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+    if (!S->gpu_only) { S->why = "not a GPU builtin: ln"; S->why_arg = av[0]; return SBX_UNSUPPORTED; }
+    bool force = false; int ops[64], nops = 0;
+    for (int i = 1; i < argc; i++) {
+        const SbxArg &a = av[i];
+        if (a.n > 1 && a.p[0] == '-') {
+            for (uint32_t k = 1; k < a.n; k++) {
+                if (a.p[k] == 'f') force = true;
+                else if (a.p[k] == 's' || a.p[k] == 'n' || a.p[k] == 'T' || a.p[k] == 'v') {}
+                else { S->why = "ln option"; return SBX_UNSUPPORTED; }
+            }
+        } else if (nops < 64) ops[nops++] = i;
+    }
+    if (nops < 2) { sb_s(io->err, "ln: missing file operand\n"); return 1; }
+    SbxVfs *V = S->C->V;
+    uint8_t *trel = sbx_tmp(S->C->A, SBX_PATH_MAX);
+    uint8_t *lrel = sbx_tmp(S->C->A, SBX_PATH_MAX);
+    int lr = sbx_path_norm(S->cwd, S->ncwd, av[ops[nops - 1]].p, av[ops[nops - 1]].n, lrel);
+    if (lr < 0) { sb_s(io->err, "ln: invalid destination\n"); return 1; }
+    int lidx = lr == 0 ? -2 : sbx_vfs_lookup(V, lrel, (uint32_t)lr);
+    bool ldir = (lidx == -2) || (lidx >= 0 && (V->ino[lidx].flags & SBX_I_DIR));
+    if (nops > 2 && !ldir) { sb_s(io->err, "ln: target is not a directory\n"); return 1; }
+    int st = 0;
+    for (int k = 0; k < nops - 1; k++) {
+        const SbxArg &src = av[ops[k]];
+        // Resolve relative target against link's directory (symlink) or cwd (hard link)
+        int tr = sbx_path_norm(S->cwd, S->ncwd, src.p, src.n, trel);
+        int sidx = tr > 0 ? sbx_vfs_lookup(V, trel, (uint32_t)tr) : -1;
+        uint8_t *dst = sbx_tmp(S->C->A, SBX_PATH_MAX);
+        uint32_t dn = 0;
+        if (ldir) {
+            for (int z = 0; z < lr; z++) dst[dn++] = lrel[z];
+            if (dn) dst[dn++] = '/';
+            uint32_t b = src.n; while (b > 0 && src.p[b - 1] != '/') b--;
+            for (uint32_t z = b; z < src.n && dn < SBX_PATH_MAX - 1; z++) dst[dn++] = src.p[z];
+        } else {
+            for (int z = 0; z < lr; z++) dst[dn++] = lrel[z];
+        }
+        int ex = sbx_vfs_lookup(V, dst, dn);
+        if (ex >= 0 && !force) { sb_s(io->err, "ln: failed to create link: File exists\n"); st = 1; continue; }
+        if (sidx >= 0 && !(V->ino[sidx].flags & SBX_I_DIR)) {
+            int w = sbx_vfs_write(V, dst, dn, sbx_vfs_data(V, sidx), V->ino[sidx].size);
+            if (w >= 0) V->ino[w].mode = V->ino[sidx].mode; else st = 1;
+        } else {
+            // Dangling symlink or missing target: create empty placeholder if -s, else error
+            if (sbx_vfs_write(V, dst, dn, (const uint8_t *)"", 0) < 0) st = 1;
+        }
+    }
+    return st;
+}
+
 // Programs of this header; SBX_T2_NONE: not one of them (sh_run_argv goes on).
 SBX_HD static SBX_NOINLINE int sbx_tools2_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
     const SbxArg &c = av[0];
@@ -1146,6 +1255,9 @@ SBX_HD static SBX_NOINLINE int sbx_tools2_run(SbxSh *S, int argc, SbxArg *av, Sb
         for (int i = 1; i < argc; i++) if (!sbx_eqs(av[i].p, av[i].n, "--all")) { S->why = "nproc option"; return SBX_UNSUPPORTED; }
         sb_s(io->out, "1\n"); return 0;
     }
+    if (is("free")) return bi_free(S, argc, av, io);
+    if (is("df")) return bi_df(S, argc, av, io);
+    if (is("ln")) return bi_ln(S, argc, av, io);
     if (is("id")) return bi_id(S, argc, av, io);
     if (is("file")) return bi_file(S, argc, av, io);
     if (is("comm")) return bi_comm(S, argc, av, io);

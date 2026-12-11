@@ -1654,6 +1654,7 @@ SBX_HD static SBX_NOINLINE bool aw_open_next(AwVm *V) {
                 uint8_t *rel = sbx_tmp(V->A, SBX_PATH_MAX);
                 int r = sbx_path_norm(V->S->cwd, V->S->ncwd, a.p, a.n, rel);
                 if (r > 0 && sbx_vfs_lookup(V->S->C->V, rel, (uint32_t)r) == -1) { V->fatal_open = a; AW_FAIL(V, "awk: cannot open (fatal)"); return false; }
+                if (V->S->gpu_only) { V->fatal_open = a; AW_FAIL(V, "awk: cannot open (fatal)"); return false; }
                 AW_FAIL(V, "awk: unreadable input file"); return false;
             }
         }

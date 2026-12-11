@@ -462,6 +462,10 @@ SBX_HD static inline bool sh_readfile(SbxSh *S, SbxIO *io, const char *cmd, cons
     uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
     if (a.n == 1 && a.p[0] == '-') { *d = io->in; *n = io->nin; return true; }
     if (sbx_eqs(a.p, a.n, "/dev/null")) { *d = (const uint8_t *)""; *n = 0; return true; }
+    if (S->gpu_only && sbx_eqs(a.p, a.n, "/proc/cpuinfo")) {
+        static const char ci[] = "processor\t: 0\nvendor_id\t: GCPU\nmodel name\t: GCPU GPU-OS (CUDA resident worker)\ncpu cores\t: 1\n";
+        *d = (const uint8_t *)ci; *n = sizeof(ci) - 1; return true;
+    }
     if (a.n == 10 && sbx_eq(a.p, 8, (const uint8_t *)"/dev/fd/", 8)) {
         int fd = (a.p[8] - '0') * 10 + (a.p[9] - '0');
         int k = 63 - fd;
@@ -922,8 +926,22 @@ SBX_HD static SBX_NOINLINE void sh_ls_long(SbxSh *S, SbxBuf *o, int idx, const u
     sb_c(o, '\n');
 }
 
+SBX_HD static inline void sh_ls_putname(SbxBuf *o, const uint8_t *name, uint32_t nn, bool esc) {
+    if (!esc) { sb_put(o, name, nn); return; }
+    for (uint32_t i = 0; i < nn; i++) {
+        uint8_t c = name[i];
+        if (c == ' ' || c == '\\') { sb_c(o, '\\'); sb_c(o, (char)c); }
+        else if (c == '\n') sb_s(o, "\\n");
+        else if (c == '\t') sb_s(o, "\\t");
+        else if (c == '\r') sb_s(o, "\\r");
+        else if (c < 0x20 || c >= 0x7f) {
+            sb_c(o, '\\'); sb_c(o, (char)('0' + ((c >> 6) & 7))); sb_c(o, (char)('0' + ((c >> 3) & 7))); sb_c(o, (char)('0' + (c & 7)));
+        } else sb_c(o, (char)c);
+    }
+}
+
 SBX_HD static SBX_NOINLINE int bi_ls(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
-    bool lng = false, all = false, almost = false, rec = false, cls = false, dironly = false, human = false, rev = false, tsort = false;
+    bool lng = false, all = false, almost = false, rec = false, cls = false, dironly = false, human = false, rev = false, tsort = false, esc = false;
     int ops[64], nops = 0;
     for (int i = 1; i < argc; i++) {
         const SbxArg &a = av[i];
@@ -933,6 +951,7 @@ SBX_HD static SBX_NOINLINE int bi_ls(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
                 case 'l': lng = true; break; case 'a': all = true; break; case 'A': almost = true; break;
                 case 'R': rec = true; break; case 'F': cls = true; break; case 'd': dironly = true; break;
                 case 'h': human = true; break; case '1': break; case 'r': rev = true; break; case 't': tsort = true; break;
+                case 'b': esc = true; break;
                 default: S->why = "ls flag"; return SBX_UNSUPPORTED;
                 }
             }
@@ -985,7 +1004,7 @@ SBX_HD static SBX_NOINLINE int bi_ls(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
             int idx = fidx[f];
             bool isdir = idx < 0 || (V->ino[idx].flags & SBX_I_DIR);
             if (lng) sh_ls_long(S, o, idx, a.p, a.n, human, wsz);
-            else { sb_put(o, a.p, a.n); if (cls && isdir) sb_c(o, '/'); sb_c(o, '\n'); }
+            else { sh_ls_putname(o, a.p, a.n, esc); if (cls && isdir) sb_c(o, '/'); sb_c(o, '\n'); }
         }
     }
     int *kids = (int *)sbx_alloc(S->C->A, 4ull * (V->n_ino + 1));
@@ -1057,7 +1076,7 @@ SBX_HD static SBX_NOINLINE int bi_ls(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
                 uint32_t s0 = r ? r + 1 : 0;
                 const uint8_t *nm = V->paths + I.path_off + s0; uint32_t nl = I.path_len - s0;
                 if (lng) sh_ls_long(S, o, kids[k], nm, nl, human, wsz);
-                else { sb_put(o, nm, nl); if (cls && (I.flags & SBX_I_DIR)) sb_c(o, '/'); sb_c(o, '\n'); }
+                else { sh_ls_putname(o, nm, nl, esc); if (cls && (I.flags & SBX_I_DIR)) sb_c(o, '/'); sb_c(o, '\n'); }
             }
             if (rec) {   // push subdirectories in reverse order so they come out sorted
                 for (int k = m - 1; k >= 0; k--) {

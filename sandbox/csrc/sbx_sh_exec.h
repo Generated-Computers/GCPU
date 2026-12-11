@@ -1787,6 +1787,57 @@ SBX_HD static SBX_NOINLINE int sh_run_argv(SbxSh *S, int argc, SbxArg *av, SbxIO
         return bi_subsh_c(S, argc, av, io);
     // git: native GPU git (sbx_git.h); never declines (unsupported forms answer "not available on this GPU system")
     if (is("git") || is("/usr/bin/git")) return bi_git(S, argc, av, io);
+    // sqlite3: routed to GPU CPython's built-in _sqlite3 (SQLite 3.55.0 on the GPU)
+    if ((is("sqlite3") || is("/usr/bin/sqlite3")) && S->gpu_only) {
+#if defined(SBX_PY_RUN) && defined(__CUDA_ARCH__)
+        static const char kSqlCli[] =
+            "import sys, sqlite3, csv\n"
+            "args = sys.argv[1:]\n"
+            "hdr = False; mode = 'list'; sep = '|'; cmds = []; pos = []\n"
+            "i = 0\n"
+            "while i < len(args):\n"
+            "  a = args[i]\n"
+            "  if a in ('-header', '--header'): hdr = True\n"
+            "  elif a in ('-noheader', '--noheader'): hdr = False\n"
+            "  elif a in ('-csv', '--csv'): mode = 'csv'\n"
+            "  elif a in ('-column', '--column'): mode = 'col'\n"
+            "  elif a in ('-list', '--list', '-batch', '--batch'): pass\n"
+            "  elif a in ('-separator', '--separator') and i + 1 < len(args): i += 1; sep = args[i]\n"
+            "  elif a in ('-cmd', '--cmd') and i + 1 < len(args): i += 1; cmds.append(args[i])\n"
+            "  elif a.startswith('-'): pass\n"
+            "  else: pos.append(a)\n"
+            "  i += 1\n"
+            "db = pos[0] if pos else ':memory:'\n"
+            "sqls = cmds + (pos[1:] if len(pos) > 1 else [sys.stdin.read()])\n"
+            "con = sqlite3.connect(db)\n"
+            "cur = con.cursor()\n"
+            "for s in sqls:\n"
+            "  for st in [x.strip() for x in s.split(';') if x.strip()]:\n"
+            "    cur.execute(st)\n"
+            "    if cur.description:\n"
+            "      cols = [d[0] for d in cur.description]\n"
+            "      rows = cur.fetchall()\n"
+            "      if mode == 'csv':\n"
+            "        w = csv.writer(sys.stdout, lineterminator='\\n')\n"
+            "        if hdr: w.writerow(cols)\n"
+            "        for r in rows: w.writerow(['' if v is None else v for v in r])\n"
+            "      else:\n"
+            "        s2 = '  ' if mode == 'col' else sep\n"
+            "        if hdr: print(s2.join(cols))\n"
+            "        for r in rows: print(s2.join('' if v is None else str(v) for v in r))\n"
+            "con.commit(); con.close()\n";
+        SbxArg *pav = (SbxArg *)sbx_alloc(S->C->A, sizeof(SbxArg) * (argc + 3));
+        if (!pav) return SBX_UNSUPPORTED;
+        pav[0] = SbxArg{(const uint8_t *)"python3", 7};
+        pav[1] = SbxArg{(const uint8_t *)"-c", 2};
+        pav[2] = SbxArg{(const uint8_t *)kSqlCli, sizeof(kSqlCli) - 1};
+        for (int k = 1; k < argc; k++) pav[k + 2] = av[k];
+        return SBX_PY_RUN(S, argc + 2, pav, io);
+#else
+        S->why = "python3 is not available here"; S->why_arg = c;
+        return SBX_UNSUPPORTED;
+#endif
+    }
     // python3: CPython 3.12 on the GPU (agentd's pyvm: SBX_PY_RUN); declined where it is not available
     if (is("python3") || is("python") || is("python3.12") || is("/usr/bin/python3") || is("/usr/bin/python") ||
         is("/usr/local/bin/python3")) {

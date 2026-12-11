@@ -158,6 +158,12 @@ __device__ __forceinline__ uint32_t ld_acq(const uint32_t *p) {
 __device__ __forceinline__ void st_rel(uint32_t *p, uint32_t v) {
     asm volatile("st.release.gpu.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 }
+__device__ __forceinline__ uint32_t ld_acq_sys(const uint32_t *p) {
+    uint32_t v; asm volatile("ld.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
+}
+__device__ __forceinline__ void st_rel_sys(uint32_t *p, uint32_t v) {
+    asm volatile("st.release.sys.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
 __device__ __forceinline__ uint32_t cas_acq(uint32_t *p, uint32_t cmp, uint32_t val) {
     uint32_t old; asm volatile("atom.acquire.gpu.cas.b32 %0, [%1], %2, %3;" : "=r"(old) : "l"(p), "r"(cmp), "r"(val) : "memory");
     return old;
@@ -309,6 +315,70 @@ __device__ __noinline__ bool agd_py_commit(SbxVfs *V, SbxArena *A, const PyJob *
     return ok;
 }
 
+// Pack live VFS files & directories into a flat buffer for cross-process MPS npyvm (no VRAM pointers cross processes).
+__device__ __noinline__ void agd_py_pack_ws(const SbxVfs *V, uint8_t *buf, uint32_t cap) {
+    if (cap < 8) return;
+    uint32_t o = 4, n = 0;
+    for (uint32_t i = 0; i < V->n_ino; i++) {
+        const SbxInode &I = V->ino[i];
+        if ((I.flags & (SBX_I_USED | SBX_I_DEAD)) != SBX_I_USED) continue;
+        const uint32_t pl = I.path_len, dl = (I.flags & SBX_I_DIR) ? 0u : I.size;
+        if (o + 12u + pl + dl > cap) break;
+        const uint32_t fl = (I.flags & SBX_I_DIR) ? SBX_I_DIR : 0u;
+        for (int b = 0; b < 4; b++) buf[o + b] = (uint8_t)(fl >> (8 * b)); o += 4;
+        for (int b = 0; b < 4; b++) buf[o + b] = (uint8_t)(pl >> (8 * b)); o += 4;
+        for (uint32_t z = 0; z < pl; z++) buf[o++] = V->paths[I.path_off + z];
+        for (int b = 0; b < 4; b++) buf[o + b] = (uint8_t)(dl >> (8 * b)); o += 4;
+        if (dl) {
+            const uint8_t *wd = sbx_vfs_data(V, (int)i);
+            for (uint32_t z = 0; z < dl; z++) buf[o++] = wd[z];
+        }
+        n++;
+    }
+    for (int b = 0; b < 4; b++) buf[b] = (uint8_t)(n >> (8 * b));
+}
+
+// Commit the compact overlay buffer produced by MPS npyvm into the agent's VFS.
+__device__ __noinline__ bool agd_py_commit_mps(SbxVfs *V, SbxArena *A, const uint8_t *buf, uint32_t cap) {
+    namespace lx = rv::lx;
+    if (cap < 4) return true;
+    auto r32 = [&](uint32_t o) -> uint32_t {
+        return (uint32_t)buf[o] | ((uint32_t)buf[o + 1] << 8) | ((uint32_t)buf[o + 2] << 16) | ((uint32_t)buf[o + 3] << 24);
+    };
+    const uint32_t n = r32(0);
+    uint8_t *rel = sbx_tmp(A, SBX_PATH_MAX);
+    bool ok = true;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t o = 4;
+        for (uint32_t i = 0; i < n && o + 12 <= cap; i++) {
+            const uint32_t fl = r32(o); o += 4;
+            const uint32_t pl = r32(o); o += 4;
+            if (o + pl + 4 > cap) break;
+            const uint8_t *p = buf + o; o += pl;
+            const uint32_t dl = r32(o); o += 4;
+            if (o + dl > cap) break;
+            const uint8_t *d = buf + o; o += dl;
+            if (((fl & lx::OV_DIR) && !(fl & lx::OV_WHITEOUT)) != (pass == 0)) continue;
+            int rn = -1;
+            if (pl > 11 && sbx_eq(p, 11, (const uint8_t *)"/workspace/", 11)) {
+                rn = (int)pl - 11; for (int k = 0; k < rn && k < SBX_PATH_MAX; k++) rel[k] = p[11 + k];
+            } else if (pl > 5 && sbx_eq(p, 5, (const uint8_t *)"/tmp/", 5)) {
+                rel[0] = SBX_TMP_MARK; for (uint32_t k = 1; k < pl && k < SBX_PATH_MAX; k++) rel[k] = p[k]; rn = (int)pl;
+            }
+            if (rn <= 0 || rn >= SBX_PATH_MAX) continue;
+            if (fl & lx::OV_WHITEOUT) {
+                int idx = sbx_vfs_lookup(V, rel, (uint32_t)rn);
+                if (idx >= 0) sbx_vfs_unlink(V, idx);
+            } else if (fl & lx::OV_DIR) {
+                if (sbx_vfs_lookup(V, rel, (uint32_t)rn) < 0 && sbx_vfs_parents(V, rel, (uint32_t)rn)) sbx_vfs_get(V, rel, (uint32_t)rn, true);
+            } else {
+                if (sbx_vfs_write(V, rel, (uint32_t)rn, dl ? d : rel, dl) == -1) ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
 // `python3 ARGS` from the GPU shell (thread 0 of an agentd worker): fork the zygote in a free pyvm slot with this
 // command line, the shell's cwd, exported variables and stdin, on the agent's workspace; wait; outputs, workspace
 // changes and the exit status come back like a process's.
@@ -346,7 +416,13 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     J->io.in = nin ? J->inbuf : nullptr; J->io.in_n = nin;
     J->io.out[0] = J->obuf[0]; J->io.out[1] = J->obuf[1]; J->io.ocap = c->ocap; J->io.on[0] = J->io.on[1] = 0;
     J->io.merged = io->out == io->err;
-    J->io.ws = (const rv::lx::WsVfs *)C->V;
+    const bool is_mps = (c->magic == PY_MPS_MAGIC);
+    if (is_mps) {
+        agd_py_pack_ws(C->V, J->ram, c->ram_size);
+        J->io.ws = nullptr;
+    } else {
+        J->io.ws = (const rv::lx::WsVfs *)C->V;
+    }
     J->io.seed = atomicAdd(&c->seq, 1u) + 1;
     J->budget = 0; J->end = 0;
     if (S->tmo_ns) {   // `timeout DUR python3 ...`: DUR seconds of GPU time at ~6 M guest instructions/s (JIT)
@@ -354,11 +430,11 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         if (b < c->budget) J->budget = b ? b : 1;
     }
     J->t_post = agd_ns();
-    __threadfence();
-    st_rel(&J->state, PJ_RUN);
+    if (is_mps) { __threadfence_system(); st_rel_sys(&J->state, PJ_RUN); }
+    else { __threadfence(); st_rel(&J->state, PJ_RUN); }
     const uint32_t slot = (uint32_t)(J - c->jobs);
     agd_wmon(AGW_PY, slot, false);
-    for (uint32_t spin = 0; ld_acq(&J->state) != PJ_DONE; spin++) {
+    for (uint32_t spin = 0; (is_mps ? ld_acq_sys(&J->state) : ld_acq(&J->state)) != PJ_DONE; spin++) {
         __nanosleep(50000);
         if ((spin & 255) == 0) agd_wmon(AGW_PY, slot, false);
         if (agd_call_expired()) {         // the tool call's wall-clock deadline: give up; the slot is recycled when the guest stops
@@ -375,7 +451,7 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     sb_put(io->out, J->obuf[0], J->io.on[0] < ocap ? J->io.on[0] : ocap);
     if (!J->io.merged) sb_put(io->err, J->obuf[1], J->io.on[1] < ocap ? J->io.on[1] : ocap);
     if (nin) io->took = 1;
-    const bool ok = agd_py_commit(C->V, C->A, J);
+    const bool ok = is_mps ? agd_py_commit_mps(C->V, C->A, J->kmem, c->ksize) : agd_py_commit(C->V, C->A, J);
     int st;
     const uint32_t end = J->end;
     if (end == PY_EXITED) st = (int)(J->exit_code & 255);
@@ -384,8 +460,8 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     else if (end == PY_STOPPED) { sb_s(io->err, "python3: stopped: the system is shutting down\n"); st = 143; }
     else { sb_s(io->err, "python3: crashed (rvvm cause "); sb_u(io->err, J->cause); sb_s(io->err, " at pc "); sb_u(io->err, J->pc); sb_s(io->err, ")\n"); st = 139; }
     if (!ok) sb_s(io->err, "python3: the workspace is full: some written files were not kept\n");
-    __threadfence();
-    st_rel(&J->state, PJ_FREE);
+    if (is_mps) { __threadfence_system(); st_rel_sys(&J->state, PJ_FREE); }
+    else { __threadfence(); st_rel(&J->state, PJ_FREE); }
     return st;
 }
 

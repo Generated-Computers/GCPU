@@ -163,6 +163,12 @@ SBX_HD static SBX_NOINLINE int bi_gzip(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         int st = 0;
         for (int f = 0; f < nf; f++) {
             const SbxArg &a = av[files[f]];
+            if (sbx_eqs(a.p, a.n, "/dev/null") && tocout) {
+                if (!gzc_compress(S, (const uint8_t *)"", 0, noname ? 0 : (const uint8_t *)"null", noname ? 0 : 4, 0, xfl, io->out)) {
+                    S->why = "gzip: output too large"; return SBX_UNSUPPORTED;
+                }
+                continue;
+            }
             uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX);
             int r = sbx_path_norm(S->cwd, S->ncwd, a.p, a.n, rel);
             if (r < 0) { S->why = "path outside workspace"; return SBX_UNSUPPORTED; }
@@ -422,7 +428,12 @@ SBX_HD static SBX_NOINLINE int tar_create(SbxSh *S, SbxIO *io, SbxArg file, SbxA
     for (int q = 0; q < nm; q++) {
         SbxArg a = mem[q];
         while (a.n > 1 && a.p[a.n - 1] == '/') a.n--;
-        if (a.n && a.p[0] == '/') { S->why = "tar of an absolute path"; return SBX_UNSUPPORTED; }
+        bool stripped = false;
+        if (a.n && a.p[0] == '/') {
+            if (!S->gpu_only) { S->why = "tar of an absolute path"; return SBX_UNSUPPORTED; }
+            sb_s(io->err, "tar: Removing leading `/' from member names\n");
+            stripped = true;
+        }
         uint8_t *rel = sbx_tmp(S->C->A, SBX_PATH_MAX); uint32_t nr = 0;
         if ((uint32_t)nb + a.n + 2 >= SBX_PATH_MAX) return SBX_UNSUPPORTED;
         int r = sbx_path_norm(base, (uint32_t)nb, a.p, a.n, rel);
@@ -433,8 +444,9 @@ SBX_HD static SBX_NOINLINE int tar_create(SbxSh *S, SbxIO *io, SbxArg file, SbxA
             sb_s(io->err, "tar: "); sb_put(io->err, a.p, a.n); sb_s(io->err, ": Cannot stat: No such file or directory\n"); st = 2; continue;
         }
         if (idx == -2 || sbx_eqs(a.p, a.n, ".")) { S->why = "tar of the current directory"; return SBX_UNSUPPORTED; }
+        SbxArg mn = stripped ? SbxArg{a.p + 1, a.n - 1} : a;
         // the operand as written (minus a trailing slash), then everything below it in name order
-        if (!member(idx, a.p, a.n)) return SBX_UNSUPPORTED;
+        if (!member(idx, mn.p, mn.n)) return SBX_UNSUPPORTED;
         if (!(V->ino[idx].flags & SBX_I_DIR) || norec) continue;
         int m = 0;
         for (uint32_t k = 0; k < V->n_ino; k++) if (sbx_vfs_under(V, (int)k, rel, nr, false)) ix[m++] = (int)k;
@@ -449,7 +461,7 @@ SBX_HD static SBX_NOINLINE int tar_create(SbxSh *S, SbxIO *io, SbxArg file, SbxA
         for (int z = 0; z < m; z++) {
             const SbxInode &I = V->ino[ix[z]];
             uint8_t *nmb = sbx_tmp(S->C->A, SBX_PATH_MAX + 64); uint32_t nn = 0;
-            for (uint32_t w = 0; w < a.n; w++) nmb[nn++] = a.p[w];
+            for (uint32_t w = 0; w < mn.n; w++) nmb[nn++] = mn.p[w];
             for (uint32_t w = nr; w < I.path_len && nn < SBX_PATH_MAX + 60; w++) nmb[nn++] = V->paths[I.path_off + w];
             if (!member(ix[z], nmb, nn)) return SBX_UNSUPPORTED;
         }
@@ -501,6 +513,10 @@ SBX_HD static SBX_NOINLINE int bi_tar(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
             continue;
         }
         if (a.n > 2 && a.p[0] == '-' && a.p[1] == '-') {
+            if (sbx_eqs(a.p, a.n, "--help")) {
+                sb_s(io->out, "Usage: tar [OPTION...] [FILE]...\nGNU 'tar' (GCPU GPU-OS): supports -c, -x, -t, -z, -v, -f, -C, -O, --mtime, --transform, --sort=name, --numeric-owner.\n");
+                return 0;
+            }
             if (sbx_eqs(a.p, a.n, "--list")) op = 't';
             else if (sbx_eqs(a.p, a.n, "--extract") || sbx_eqs(a.p, a.n, "--get")) op = 'x';
             else if (sbx_eqs(a.p, a.n, "--gzip") || sbx_eqs(a.p, a.n, "--gunzip")) gz = true;

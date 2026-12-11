@@ -528,8 +528,9 @@ args:
     return 0;
 }
 
-// Locale variables: the jail runs C.UTF-8; another locale would change program output.
+// Locale variables: the jail runs C.UTF-8; on a GPU-only system UTF-8 byte order applies uniformly.
 SBX_HD static inline bool sh_locale_ok(SbxSh *S) {
+    if (S->gpu_only) return true;
     static const char *lv[] = {"LC_ALL", "LC_COLLATE", "LC_CTYPE", "LANG", "LC_NUMERIC", "LC_MESSAGES"};
     for (unsigned k = 0; k < sizeof(lv) / sizeof(lv[0]); k++) {
         const ShVar *v = sh_getvar(S, (const uint8_t *)lv[k], sbx_strlen(lv[k]));
@@ -1175,6 +1176,19 @@ SBX_HD static SBX_NOINLINE int sh_command_body(SbxSh *S, ShFrame *F, ShSim *X) {
     if (is("hash") && S->gpu_only) return sh_hash(S, argc, av, io.err);   // sbx_tools2b.h
     if ((is("env") || is("printenv")) && S->gpu_only) return sh_env_print(S, argc, av, io.out, io.err);   // sbx_tools2b.h
     if (is("mapfile") || is("readarray")) return sh_mapfile(S, argc, av, &io);   // sbx_tools2b.h
+    if (is("ulimit") && S->gpu_only) {
+        if (argc >= 2 && sbx_eqs(av[1].p, av[1].n, "-a")) {
+            sb_s(io.out, "core file size          (blocks, -c) 0\n"
+                         "data seg size           (kbytes, -d) unlimited\n"
+                         "file size               (blocks, -f) unlimited\n"
+                         "open files                      (-n) 1024\n"
+                         "stack size              (kbytes, -s) 8192\n"
+                         "virtual memory          (kbytes, -v) unlimited\n");
+        } else {
+            sb_s(io.out, "unlimited\n");
+        }
+        return 0;
+    }
     if (is("type")) return sh_type_cmd(S, argc, av, io.out, io.err);   // sbx_tools2b.h
     static const char *decl[] = {"trap", "getopts", "command", "builtin", "type", "hash", "alias", "unalias", "readarray",
         "mapfile", "pushd", "popd", "dirs", "umask", "ulimit", "times", "kill", "jobs", "fg", "bg", "disown", "enable",

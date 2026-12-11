@@ -34,4 +34,5 @@ struct PyCtl {
     unsigned long long calls, instr, run_ns, wait_ns;   // statistics
     uint32_t seq;
 };
-#define PY_MAGIC 0x4d565950u          // 'PYVM'
+#define PY_MAGIC     0x4d565950u      // 'PYVM' (in-process pyvm / npyvm)
+#define PY_MPS_MAGIC 0x53504d50u      // 'PMPS' (MPS-isolated cross-process npyvm bridge)

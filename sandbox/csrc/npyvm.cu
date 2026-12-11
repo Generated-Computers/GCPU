@@ -10,12 +10,20 @@
 // /usr comes from AGENTD_NPY_USR (a directory, built into the RVFS image here).
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 #include <elf.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+#include "npyvm_mps.h"
 #include "pyvm.h"
 #include "../../vm/src/vm.h"
 
@@ -43,6 +51,12 @@ PyCtl *g_dctl = nullptr;
 std::vector<Mod> g_mods;
 CUstream g_stream = nullptr;
 const uint32_t kThreads = 64;   // executor threads per slot (one is used up by each exit()/_exit()/kill)
+// MPS sidecar state (when AGENTD_NPY_MPS=1)
+bool g_mps = false;
+uint8_t *g_mps_host = nullptr;
+size_t g_mps_bytes = 0;
+pid_t g_mps_pid = -1;
+std::string g_mps_shm;
 
 #define NCK(x) do { CUresult e_ = (x); if (e_ != CUDA_SUCCESS) { const char *s_ = "?"; cuGetErrorString(e_, &s_); fprintf(stderr, "npyvm: %s at %s:%d\n", s_, __FILE__, __LINE__); return nullptr; } } while (0)
 
@@ -82,6 +96,93 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
     if (fread(img.data(), 1, cn, f) != (size_t)cn) { fclose(f); return nullptr; }
     fclose(f);
     const uint32_t ram_mib = getenv("AGENTD_NPY_RAM_MIB") ? (uint32_t)atoi(getenv("AGENTD_NPY_RAM_MIB")) : 256;
+    const char *mps_env = getenv("AGENTD_NPY_MPS");
+    if (mps_env && atoi(mps_env)) {
+        // Spawn isolated MPS sidecar (npyvm-mps) with small SM percentage so 64 KiB stack uses ~252-504 MiB
+        // instead of 13.6 GiB, and agentd stays at 7168 B stack with hardware MMU isolation.
+        char bname[64], bpath[128];
+        snprintf(bname, sizeof bname, "gcpu-npy-mps-%d", (int)getpid());
+        snprintf(bpath, sizeof bpath, "/dev/shm/%s", bname);
+        g_mps_shm = bpath;
+        g_mps_bytes = npy_mps_total_bytes(nslots);
+        int fd = open(bpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0 || ftruncate(fd, (off_t)g_mps_bytes) != 0) { fprintf(stderr, "npyvm: cannot create %s\n", bpath); return nullptr; }
+        g_mps_host = (uint8_t *)mmap(nullptr, g_mps_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (g_mps_host == MAP_FAILED) { g_mps_host = nullptr; return nullptr; }
+        memset(g_mps_host, 0, g_mps_bytes);
+        NCK(cuMemHostRegister(g_mps_host, g_mps_bytes, CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_PORTABLE));
+        CUdeviceptr dbase_u = 0;
+        NCK(cuMemHostGetDevicePointer(&dbase_u, g_mps_host, 0));
+        uint8_t *dbase = (uint8_t *)dbase_u;
+
+        PyCtl *hc = (PyCtl *)(g_mps_host + NPY_MPS_CTL_OFF);
+        hc->magic = PY_MPS_MAGIC; hc->nslots = nslots;
+        hc->ram_size = (uint32_t)NPY_MPS_WS_CAP; hc->ksize = (uint32_t)NPY_MPS_OV_CAP;
+        hc->ocap = (uint32_t)NPY_MPS_OUT_CAP; hc->budget = budget;
+        hc->jobs = (PyJob *)(dbase + NPY_MPS_JOBS_OFF);
+        PyJob *hj = (PyJob *)(g_mps_host + NPY_MPS_JOBS_OFF);
+        for (uint32_t k = 0; k < nslots; k++) {
+            hj[k].reqbuf = dbase + npy_mps_req_off(k); hj[k].reqcap = (uint32_t)NPY_MPS_REQ_CAP;
+            hj[k].inbuf  = dbase + npy_mps_in_off(k);  hj[k].incap  = (uint32_t)NPY_MPS_IN_CAP;
+            hj[k].obuf[0] = dbase + npy_mps_out0_off(k); hj[k].obuf[1] = dbase + npy_mps_out1_off(k);
+            hj[k].ram  = dbase + npy_mps_ws_off(k);
+            hj[k].kmem = dbase + npy_mps_ov_off(k);
+            hj[k].io.out[0] = hj[k].obuf[0]; hj[k].io.out[1] = hj[k].obuf[1]; hj[k].io.ocap = hc->ocap;
+        }
+
+        // Locate npyvm-mps binary next to this .so (or override with AGENTD_NPY_MPS_BIN)
+        std::string bin;
+        if (const char *eb = getenv("AGENTD_NPY_MPS_BIN")) bin = eb;
+        else {
+            Dl_info di;
+            if (dladdr((void *)&pyvm_prepare, &di) && di.dli_fname) {
+                bin = di.dli_fname;
+                auto p = bin.rfind('/');
+                bin = (p != std::string::npos ? bin.substr(0, p + 1) : "") + "npyvm-mps";
+            } else bin = "sandbox/csrc/npyvm-mps";
+        }
+        int pfd[2];
+        if (pipe(pfd) != 0) return nullptr;
+        pid_t pid = fork();
+        if (pid == 0) {
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            close(pfd[0]);
+            dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[1]);
+            const char *pct = getenv("AGENTD_NPY_MPS_PCT");
+            setenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", pct && *pct ? pct : "4", 1);
+            char s_slots[16], s_ram[16], s_bud[32], s_stk[32];
+            snprintf(s_slots, sizeof s_slots, "%u", nslots);
+            snprintf(s_ram, sizeof s_ram, "%u", ram_mib);
+            snprintf(s_bud, sizeof s_bud, "%llu", (unsigned long long)budget);
+            const char *stk = getenv("AGENTD_NPY_STACK");
+            snprintf(s_stk, sizeof s_stk, "%s", stk && *stk ? stk : "65536");
+            const char *argv[] = {bin.c_str(), "--shm", bname, "--cubin", cub, "--usr", usr,
+                                  "--slots", s_slots, "--ram-mib", s_ram, "--budget", s_bud, "--stack", s_stk, nullptr};
+            execv(bin.c_str(), (char *const *)argv);
+            fprintf(stderr, "npyvm: execv %s failed\n", bin.c_str());
+            _exit(127);
+        }
+        close(pfd[1]);
+        char line[512] = {0}; size_t pos = 0;
+        while (pos + 1 < sizeof line) {
+            ssize_t r = read(pfd[0], line + pos, 1);
+            if (r <= 0 || line[pos] == '\n') break;
+            pos++;
+        }
+        close(pfd[0]);
+        if (strncmp(line, "NPYVM_MPS_READY", 15) != 0) {
+            fprintf(stderr, "npyvm: MPS sidecar failed to start (%s)\n", line);
+            kill(pid, SIGTERM); waitpid(pid, nullptr, 0);
+            cuMemHostUnregister(g_mps_host); munmap(g_mps_host, g_mps_bytes); unlink(bpath);
+            g_mps_host = nullptr; return nullptr;
+        }
+        g_mps = true; g_mps_pid = pid;
+        g_dctl = (PyCtl *)(dbase + NPY_MPS_CTL_OFF);
+        fprintf(stderr, "npyvm: MPS isolated sidecar ready: %s\n", line);
+        return g_dctl;
+    }
     PyCtl H; memset(&H, 0, sizeof H);
     H.magic = PY_MAGIC; H.nslots = nslots; H.ram_size = ram_mib << 20; H.ksize = rv::lx::KSIZE; H.budget = budget; H.ocap = 1u << 20;
     std::vector<uint8_t> fsimg = rv::build_fs({{"/usr", usr}}, "/", false);
@@ -187,11 +288,12 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
 
 extern "C" int pyvm_set_stop(const uint32_t *dev_flag) {
     if (!g_dctl) return 0;
+    if (g_mps) return 0;   // MPS sidecar watches bridge PyCtl.stop directly
     return cuMemcpyHtoD((CUdeviceptr)g_dctl + offsetof(PyCtl, stopp), &dev_flag, sizeof(dev_flag)) == CUDA_SUCCESS ? 0 : -1;
 }
 
 extern "C" int pyvm_fold(void *graph) {
-    if (!g_dctl) return 0;
+    if (!g_dctl || g_mps) return 0;   // MPS sidecar already running in its isolated context
     for (auto &M : g_mods) {
         void *args[] = {&M.slot};
         CUDA_KERNEL_NODE_PARAMS kp = {};
@@ -204,7 +306,7 @@ extern "C" int pyvm_fold(void *graph) {
 }
 
 extern "C" int pyvm_launch(void *) {
-    if (!g_dctl) return 0;
+    if (!g_dctl || g_mps) return 0;   // MPS sidecar already running in its isolated context
     for (auto &M : g_mods) {
         void *args[] = {&M.slot};
         if (cuLaunchKernel(M.serve, 1, 1, 1, kThreads, 1, 1, 0, g_stream, args, nullptr) != CUDA_SUCCESS) return -1;
@@ -214,6 +316,14 @@ extern "C" int pyvm_launch(void *) {
 
 extern "C" void pyvm_stop() {
     if (!g_dctl) return;
+    if (g_mps) {
+        if (g_mps_host) *(volatile uint32_t *)(g_mps_host + offsetof(PyCtl, stop)) = 1;
+        if (g_mps_pid > 0) { kill(g_mps_pid, SIGCONT); waitpid(g_mps_pid, nullptr, 0); g_mps_pid = -1; }
+        if (g_mps_host) { cuMemHostUnregister(g_mps_host); munmap(g_mps_host, g_mps_bytes); g_mps_host = nullptr; }
+        if (!g_mps_shm.empty()) { unlink(g_mps_shm.c_str()); g_mps_shm.clear(); }
+        g_dctl = nullptr; g_mps = false;
+        return;
+    }
     uint32_t one = 1;
     cuMemcpyHtoDAsync((CUdeviceptr)g_dctl + offsetof(PyCtl, stop), &one, 4, g_stream);
 }

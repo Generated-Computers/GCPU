@@ -118,6 +118,14 @@ SBX_HD static SBX_NOINLINE int sh_wrapper(SbxSh *S, ShFrame *F, ShSim *X) {
         S->ctl = CTL_EXIT; S->ctl_st = r & 255;
         return r;
     }
+    if (is("ifne")) {
+        int i = 1; bool neg = false;
+        if (i < argc && sbx_eqs(av[i].p, av[i].n, "-n")) { neg = true; i++; }
+        if (i >= argc) return SBX_T2_NONE;
+        bool has_in = F->io.in && F->io.in->pos < F->io.in->n;
+        if (has_in == neg) return 0;
+        return run(i);
+    }
     if (is("nohup")) {
         if (av[1].n && av[1].p[0] == '-') return SBX_T2_NONE;
         if (noprog(1)) return fail127("nohup: failed to run command '", "", "'", ": No such file or directory\n", 1);

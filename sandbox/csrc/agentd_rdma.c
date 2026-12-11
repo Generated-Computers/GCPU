@@ -26,7 +26,7 @@
 
 #include "rdma_common.h"
 
-#define AGD_MAGIC 0x44474153u   /* 'SAGD' */
+#define AGD_MAGIC 0x44474741u   /* 'AGGD' (matches agentd.cu) */
 #define AGD_RDMA_MAGIC 0x4152444du /* 'MRDA' */
 
 typedef struct {
@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
     if (h->magic != AGD_MAGIC) die("bad AgdCtrl magic");
     size_t task_off = 4096;
     size_t task_len = (size_t)h->ntask * h->task_bytes;
-    size_t ev_off = (task_off + task_len + 4095) & ~(size_t)4095;
+    size_t ev_off = task_off + task_len;
     size_t ev_len = (size_t)h->nev * h->ev_bytes;
     if (ev_off + ev_len > (size_t)st.st_size) die("region smaller than task+ev rings");
 
@@ -146,7 +146,8 @@ int main(int argc, char **argv) {
     if (efd >= 0) {
         char hex[GCPU_RDMA_SECRET * 2 + 1];
         for (int i = 0; i < GCPU_RDMA_SECRET; i++) sprintf(hex + 2 * i, "%02x", secret[i]);
-        dprintf(efd, "%s %d %s\n", listen_ip, port, hex);
+        dprintf(efd, "{\"addr\":\"%s\",\"port\":%d,\"secret\":\"%s\",\"dev\":\"%s\",\"gid\":%d}\n",
+                listen_ip, port, hex, devname, gid_idx);
         close(efd);
     }
     fprintf(stderr, "AGENTD_RDMA_READY shm=%s dev=%s gid=%d listen=%s:%d endpoint=%s\n", shm, devname, gid_idx, listen_ip, port, ep);
