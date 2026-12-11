@@ -1,11 +1,17 @@
 // sbx_sh_exec.h - the rest of the GPU shell's builtins and the executor (see sbx_sh.h).
 #pragma once
 #include "sbx_sh.h"
-#include "sbx_awk.h"
 #include "sbx_bin.h"
-#include "sbx_jq.h"
 #include "sbx_versions.h"
+#ifdef SBX_RDC
+SBX_HD int bi_awk(SbxSh *S, int argc, SbxArg *av, SbxIO *io);
+SBX_HD int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io);
+SBX_HD int bi_git(SbxSh *S, int argc, SbxArg *av, SbxIO *io);
+#else
+#include "sbx_awk.h"
+#include "sbx_jq.h"
 #include "sbx_git.h"      // git on the GPU (bi_git)
+#endif
 #include "sbx_tools2.h"   // sed, stat, file, gzip / tar, comm, paste, ... (sbx_tools2_run)
 
 // ------------------------------------------------------------------ VFS transaction (rollback on UNSUPPORTED)
@@ -28,7 +34,7 @@ SBX_HD static inline void sbx_vfs_rollback(SbxVfs *V, const SbxMark *M) {
 }
 
 // ------------------------------------------------------------------ grep / rg
-SBX_HD static SBX_NOINLINE int bi_grep(SbxSh *S, int argc, SbxArg *av, SbxIO *io, bool rg) {
+SBX_HD SBX_EXT SBX_NOINLINE int bi_grep(SbxSh *S, int argc, SbxArg *av, SbxIO *io, bool rg) {
     bool num = rg ? false : false, icase = false, inv = false, cnt = false, list = false, listn = false, only = false;
     bool word = false, xline = false, rec = rg, noname = false, withname = false, ext = rg, fixed = false, quiet = false;
     bool perl = false;

@@ -2467,7 +2467,7 @@ SBX_HD static SBX_NOINLINE int jq_inputs(SbxSh *S, SbxIO *io, JqPrep *Q, JqRunAr
     return JQ_PREPARED;
 }
 // jq: the preparation's frame is gone before the evaluator runs (its recursion is guarded by the stack room)
-SBX_HD static SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+SBX_HD SBX_EXT SBX_NOINLINE int bi_jq(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
     JqRunArgs *R = (JqRunArgs *)sbx_alloc(S->C->A, sizeof(JqRunArgs));
     if (!R) return SBX_UNSUPPORTED;
     int st = jq_prepare(S, argc, av, io, R);

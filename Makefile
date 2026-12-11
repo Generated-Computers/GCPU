@@ -27,24 +27,37 @@ $(S)/libsbx_tok_host.so: $(S)/tok_host.cpp $(HDR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -o $@ $<
 $(S)/libsbx_re_host.so: $(S)/re_host.cpp $(HDR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -o $@ $<
-# agentd links three GPU programs: the agent runtime, python3's kernel (pyvm) and the C toolchain's (cvm).
-# agentd.cu alone takes ~30 min in ptxas; the separate objects keep the other two quick to rebuild.
+# agentd links the agent runtime, parallel -dc shell units (awk, jq, git), python3's kernel (pyvm) and C (cvm).
 NVO = $(NVCC) -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fPIC $(SUP) -c
+NVDC = $(NVCC) -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fPIC $(SUP) -dc -DSBX_RDC
+RDC_OBJS = $(S)/obj/sbx_awk_cu.o $(S)/obj/sbx_jq_cu.o $(S)/obj/sbx_git_cu.o
+$(S)/obj/sbx_awk_cu.o: $(S)/sbx_awk_cu.cu $(S)/sbx_awk.h $(S)/sbx_sh.h $(S)/sbx_sh_lang.h
+	@mkdir -p $(S)/obj
+	$(NVDC) -o $@.tmp $< && mv -f $@.tmp $@
+$(S)/obj/sbx_jq_cu.o: $(S)/sbx_jq_cu.cu $(S)/sbx_jq.h $(S)/sbx_sh.h $(S)/sbx_sh_lang.h
+	@mkdir -p $(S)/obj
+	$(NVDC) -o $@.tmp $< && mv -f $@.tmp $@
+$(S)/obj/sbx_git_cu.o: $(S)/sbx_git_cu.cu $(wildcard $(S)/sbx_git*.h) $(S)/sbx_sh.h $(S)/sbx_sh_lang.h
+	@mkdir -p $(S)/obj
+	$(NVDC) -o $@.tmp $< && mv -f $@.tmp $@
 $(S)/obj/agentd.o: $(S)/agentd.cu $(HDR)
 	@mkdir -p $(S)/obj
-	$(NVO) -o $@.tmp $< && mv -f $@.tmp $@
+	$(NVDC) -o $@.tmp $< && mv -f $@.tmp $@
 $(S)/obj/pyvm.o: $(S)/pyvm.cu $(HDR)
 	@mkdir -p $(S)/obj
 	$(NVO) -o $@.tmp $< && mv -f $@.tmp $@
 $(S)/obj/cvm.o: $(S)/cvm.cu $(HDR)
 	@mkdir -p $(S)/obj
 	$(NVO) -o $@.tmp $< && mv -f $@.tmp $@
-$(S)/libsbx_agentd.so: $(S)/obj/agentd.o $(S)/obj/pyvm.o $(S)/obj/cvm.o
+$(S)/libsbx_agentd.so: $(S)/obj/agentd.o $(RDC_OBJS) $(S)/obj/pyvm.o $(S)/obj/cvm.o
 	$(NVCC) -arch=$(ARCH) -shared -o $@.tmp $^ -lcuda && mv -f $@.tmp $@
 
 gpu-tests: $(S)/sh_gpu_test $(S)/tok_gpu_test
-$(S)/sh_gpu_test: $(S)/sh_gpu_test.cu $(HDR)
-	$(NVCC) -O2 -std=c++17 -arch=$(ARCH) $(SUP) -o $@ $<
+$(S)/obj/sh_gpu_test.o: $(S)/sh_gpu_test.cu $(HDR)
+	@mkdir -p $(S)/obj
+	$(NVDC) -o $@.tmp $< && mv -f $@.tmp $@
+$(S)/sh_gpu_test: $(S)/obj/sh_gpu_test.o $(RDC_OBJS)
+	$(NVCC) -arch=$(ARCH) -o $@.tmp $^ && mv -f $@.tmp $@
 $(S)/tok_gpu_test: $(S)/tok_gpu_test.cu $(HDR)
 	$(NVCC) -O2 -std=c++17 -arch=$(ARCH) -diag-suppress 1650 -o $@ $<
 

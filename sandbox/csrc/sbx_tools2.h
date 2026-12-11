@@ -6,7 +6,7 @@
 #include "sbx_sysns.h"
 
 // [[ STRING =~ ERE ]]: 0 match, 1 no match, 2 bad regex (bash: status 2), -1 decline. Sets BASH_REMATCH.
-SBX_HD static SBX_NOINLINE int sh_regex_match(SbxSh *S, const SbxArg &s, const SbxArg &re) {
+SBX_HD SBX_EXT SBX_NOINLINE int sh_regex_match(SbxSh *S, const SbxArg &s, const SbxArg &re) {
     SbxRe *R = (SbxRe *)sbx_alloc(S->C->A, sizeof(SbxRe));
     int32_t *cp = (int32_t *)sbx_alloc(S->C->A, 20 * 4);
     if (!R || !cp) { S->why = "out of memory"; return -1; }
@@ -1165,7 +1165,7 @@ SBX_HD static SBX_NOINLINE int sbx_tools2_run(SbxSh *S, int argc, SbxArg *av, Sb
 
 // PIPESTATUS: the statuses of the last pipeline, or of the last simple command run after it (bash sets it after
 // every pipeline, a lone command included). Materialized as an array variable when the shell reads it.
-SBX_HD static SBX_NOINLINE bool sh_pipestatus_sync(SbxSh *S) {
+SBX_HD SBX_EXT SBX_NOINLINE bool sh_pipestatus_sync(SbxSh *S) {
     const int *v; int n;
     if (S->pst_seq == S->simple_seq && S->npst != 0) {
         if (S->npst < 0) { S->why = "PIPESTATUS of a long pipeline"; return false; }

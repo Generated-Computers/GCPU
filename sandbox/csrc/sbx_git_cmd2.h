@@ -2064,7 +2064,7 @@ SBX_HD static SBX_NOINLINE int gcmd_config(G *g, int argc, SbxArg *av) {
 }
 
 // ------------------------------------------------------------------ grep (the GPU shell's GNU grep over the tracked files) and clean
-SBX_HD static int bi_grep(SbxSh *S, int argc, SbxArg *av, SbxIO *io, bool rg);
+SBX_HD SBX_EXT int bi_grep(SbxSh *S, int argc, SbxArg *av, SbxIO *io, bool rg);
 SBX_HD static SBX_NOINLINE int gcmd_grep(G *g, int argc, SbxArg *av) {
     SbxArg *gv = (SbxArg *)gal(g, sizeof(SbxArg) * (argc + g->nie + 8)); int ng = 0;
     SbxArg *spec = (SbxArg *)gal(g, sizeof(SbxArg) * (argc + 1)); int nspec = 0;
@@ -2565,7 +2565,7 @@ SBX_HD static SBX_NOINLINE int gnot_repo(G *g, bool tmp) {
                      : "fatal: not a git repository (or any parent up to mount point /)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n");
     return 128;
 }
-SBX_HD static SBX_NOINLINE int bi_git(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+SBX_HD SBX_EXT SBX_NOINLINE int bi_git(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
     SbxArena *A = S->C->A;
     uint64_t mark = A->n;
     G *g = (G *)sbx_alloc(A, sizeof(G));

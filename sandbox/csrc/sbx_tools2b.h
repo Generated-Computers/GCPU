@@ -381,7 +381,7 @@ SBX_HD static SBX_NOINLINE bool sh_xt_for(SbxSh *S, ShFrame *F, const ShWord &v,
     return true;
 }
 // [[ ]]: each test as it is evaluated; operands as they expanded ('' when empty)
-SBX_HD static SBX_NOINLINE void sh_xt_cond(SbxSh *S, const SbxArg *a, const uint8_t *op, uint32_t nop, const SbxArg *b, bool neg) {
+SBX_HD SBX_EXT SBX_NOINLINE void sh_xt_cond(SbxSh *S, const SbxArg *a, const uint8_t *op, uint32_t nop, const SbxArg *b, bool neg) {
     SbxBuf *e = S->xerr; if (!e) return;
     sh_xt_pfx(S, e); sb_s(e, neg ? "[[ ! " : "[[ ");
     if (a) { if (a->n) sb_put(e, a->p, a->n); else sb_s(e, "''"); sb_c(e, ' '); }

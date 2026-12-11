@@ -780,7 +780,7 @@ SBX_HD static inline const uint8_t *sh_ifs(SbxSh *S, uint32_t *n) {
 }
 
 // Bash's own variables the GPU shell does not model: reading one (unset here, set in bash) declines.
-SBX_HD static SBX_NOINLINE bool sh_pipestatus_sync(SbxSh *S);   // sbx_tools2.h
+SBX_HD SBX_EXT SBX_NOINLINE bool sh_pipestatus_sync(SbxSh *S);   // sbx_tools2.h
 SBX_HD static inline bool sh_unmodeled(const uint8_t *nm, uint32_t n) {
     static const char *v[] = {"BASH", "BASHOPTS", "BASHPID", "BASH_ALIASES", "BASH_ARGC", "BASH_ARGV", "BASH_ARGV0",
         "BASH_CMDS", "BASH_COMMAND", "BASH_EXECUTION_STRING", "BASH_LINENO", "BASH_REMATCH", "BASH_SOURCE",
@@ -1804,8 +1804,8 @@ SBX_HD static SBX_NOINLINE bool sh_file_test(SbxSh *S, uint8_t c, const SbxArg &
     return false;
 }
 SBX_HD static bool cd_or(ShCond *K);
-SBX_HD static SBX_NOINLINE int sh_regex_match(SbxSh *S, const SbxArg &s, const SbxArg &re);   // sbx_tools2.h: [[ =~ ]]
-SBX_HD static SBX_NOINLINE void sh_xt_cond(SbxSh *S, const SbxArg *a, const uint8_t *op, uint32_t nop, const SbxArg *b, bool neg);   // sbx_tools2b.h: set -x
+SBX_HD SBX_EXT SBX_NOINLINE int sh_regex_match(SbxSh *S, const SbxArg &s, const SbxArg &re);   // sbx_tools2.h: [[ =~ ]]
+SBX_HD SBX_EXT SBX_NOINLINE void sh_xt_cond(SbxSh *S, const SbxArg *a, const uint8_t *op, uint32_t nop, const SbxArg *b, bool neg);   // sbx_tools2b.h: set -x
 SBX_HD static SBX_NOINLINE bool cd_prim(ShCond *K) {
     if (++K->depth > 12 || K->i >= K->n || sbx_stack_low(K->S->sp0, K->S->stack_room)) { if (K->depth > 12 || K->i < K->n) K->S->why = "[[ ]] nesting"; K->err = true; return false; }
     bool r = false;

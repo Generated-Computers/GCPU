@@ -19,6 +19,11 @@
 
 #define SBX_UNSUPPORTED 1000
 #define SBX_PIPE_CAP (4u << 20)
+#ifdef SBX_RDC
+#define SBX_EXT
+#else
+#define SBX_EXT static
+#endif
 
 struct SbxArg { const uint8_t *p; uint32_t n; };
 struct SbxVar { uint8_t name[32]; uint32_t nlen; const uint8_t *val; uint32_t vlen; };   // (PowerShell variables)

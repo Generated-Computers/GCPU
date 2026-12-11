@@ -2291,7 +2291,7 @@ SBX_HD static SBX_NOINLINE int aw_run(AwVm *V, int pc, AwCell *val) {
 }
 
 // ------------------------------------------------------------------ awk [-F fs] [-v var=val] [-f file] 'program' [file | var=val]...
-SBX_HD static SBX_NOINLINE int bi_awk(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
+SBX_HD SBX_EXT SBX_NOINLINE int bi_awk(SbxSh *S, int argc, SbxArg *av, SbxIO *io) {
     SbxArena *A = S->C->A;
     int i = 1;
     const uint8_t *fs = 0; uint32_t nfs = 0;

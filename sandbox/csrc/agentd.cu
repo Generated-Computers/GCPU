@@ -1233,7 +1233,9 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
     { cudaFuncAttributes fa; HCK(cudaFuncGetAttributes(&fa, agd_kernel));
       fprintf(stderr, "agentd: kernel loaded (%zu B local per thread, %d regs)\n", fa.localSizeBytes, fa.numRegs);
       const size_t lim = stk ? (size_t)atol(stk) : 7168;
-      uint32_t room = lim > fa.localSizeBytes + 576 + 1792 ? (uint32_t)(lim - fa.localSizeBytes - 576) : 0u;   // 0: SBX_SH_STACK
+      // With -dc separate compilation, nvlink reports localSizeBytes == 0; use the measured 5120 B baseline so the stack guard stays conservative.
+      const size_t base_local = fa.localSizeBytes ? fa.localSizeBytes : 5120;
+      uint32_t room = lim > base_local + 576 + 1792 ? (uint32_t)(lim - base_local - 576) : 0u;   // 0: SBX_SH_STACK
       HCK(cudaMemcpyToSymbol(g_sh_room, &room, sizeof(room)));
       fprintf(stderr, "agentd: shell stack room %u B\n", room ? room : (uint32_t)SBX_SH_STACK); }
     HCK(cudaDeviceSynchronize());
