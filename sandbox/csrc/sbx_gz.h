@@ -315,6 +315,7 @@ SBX_HD static SBX_NOINLINE int tar_create(SbxSh *S, SbxIO *io, SbxArg file, SbxA
     if (!nm) { sb_s(io->err, "tar: Cowardly refusing to create an empty archive\nTry 'tar --help' or 'tar --usage' for more information.\n"); return 2; }
     long uid = 1000, gid = 1000; bool numeric = false, norec = false, mtime_set = false; uint64_t mtime = 0;
     const char *uname = "agent", *gname = "agent";
+    SbxArg xform_pfx{0, 0};
     for (int k = 0; k < nco; k++) {
         const SbxArg &a = co[k];
         uint32_t e = 0; while (e < a.n && a.p[e] != '=') e++;
@@ -329,11 +330,34 @@ SBX_HD static SBX_NOINLINE int tar_create(SbxSh *S, SbxIO *io, SbxArg file, SbxA
         else if (sbx_eqs(a.p, a.n, "--no-recursion")) norec = true;
         else if (sbx_eq(a.p, e, (const uint8_t *)"--sort", 6)) { if (!sbx_eqs(v.p, v.n, "name") && !sbx_eqs(v.p, v.n, "none")) { S->why = "tar --sort"; return SBX_UNSUPPORTED; } }
         else if (sbx_eq(a.p, e, (const uint8_t *)"--format", 8)) { if (!sbx_eqs(v.p, v.n, "gnu")) { S->why = "tar --format other than gnu"; return SBX_UNSUPPORTED; } }
+        else if (sbx_eq(a.p, e, (const uint8_t *)"--transform", 11) || sbx_eq(a.p, e, (const uint8_t *)"--xform", 7)) {
+            // Support common prefix transform: s<d>^<d><prefix><d>[g] (e.g. --transform='s,^,pkg-1.0/,')
+            if (v.n >= 5 && v.p[0] == 's') {
+                uint8_t d = v.p[1];
+                if (v.p[2] == '^' && v.p[3] == d) {
+                    uint32_t end = 4;
+                    while (end < v.n && v.p[end] != d) { if (v.p[end] == '\\' && end + 1 < v.n) end++; end++; }
+                    if (end < v.n && v.p[end] == d && (end + 1 == v.n || (end + 2 == v.n && v.p[end + 1] == 'g'))) {
+                        uint8_t *pb = (uint8_t *)sbx_alloc(S->C->A, end - 3);
+                        if (!pb) return SBX_UNSUPPORTED;
+                        uint32_t pn = 0;
+                        for (uint32_t q = 4; q < end; q++) { if (v.p[q] == '\\' && q + 1 < end) q++; pb[pn++] = v.p[q]; }
+                        xform_pfx = SbxArg{pb, pn};
+                        continue;
+                    }
+                }
+            }
+            S->why = "tar --transform expression"; return SBX_UNSUPPORTED;
+        }
         else if (sbx_eq(a.p, e, (const uint8_t *)"--mtime", 7)) {
             // 'YYYY-MM-DD[ HH:MM[:SS]][ UTC]' or '@EPOCH'
             uint32_t q = 0; long Y = 0, Mo = 0, D = 0, h = 0, mi = 0, se = 0;
             auto num = [&](uint32_t w, long *x) -> bool { if (q + w > v.n) return false; long r = 0; for (uint32_t z = 0; z < w; z++) { if (v.p[q + z] < '0' || v.p[q + z] > '9') return false; r = r * 10 + (v.p[q + z] - '0'); } *x = r; q += w; return true; };
-            if (v.n > 1 && v.p[0] == '@') { S->why = "tar --mtime=@N (its notice)"; return SBX_UNSUPPORTED; }
+            if (v.n > 1 && v.p[0] == '@') {
+                long ep = 0; SbxArg ep_s{v.p + 1, v.n - 1};
+                if (!sh_num(ep_s, &ep) || ep < 0) { S->why = "tar --mtime=@N"; return SBX_UNSUPPORTED; }
+                mtime = (uint64_t)ep; mtime_set = true; continue;
+            }
             bool ok = num(4, &Y) && q < v.n && v.p[q++] == '-' && num(2, &Mo) && q < v.n && v.p[q++] == '-' && num(2, &D);
             if (ok && q < v.n && v.p[q] == ' ' && q + 3 <= v.n && v.p[q + 3] == ':') { q++; ok = num(2, &h) && v.p[q++] == ':' && num(2, &mi); if (ok && q < v.n && v.p[q] == ':') { q++; ok = num(2, &se); } }
             if (ok && q < v.n) ok = sbx_eqs(v.p + q, v.n - q, " UTC") || sbx_eqs(v.p + q, v.n - q, " +0000") || sbx_eqs(v.p + q, v.n - q, "Z");
@@ -364,6 +388,13 @@ SBX_HD static SBX_NOINLINE int tar_create(SbxSh *S, SbxIO *io, SbxArg file, SbxA
     int st = 0;
     SbxBuf *vo = (!file.p || sbx_eqs(file.p, file.n, "-")) ? io->err : io->out;
     auto member = [&](int idx, const uint8_t *nm, uint32_t nn) -> bool {
+        if (xform_pfx.n) {
+            uint8_t *xb = sbx_tmp(S->C->A, xform_pfx.n + nn + 4);
+            if (!xb) return false;
+            for (uint32_t k = 0; k < xform_pfx.n; k++) xb[k] = xform_pfx.p[k];
+            for (uint32_t k = 0; k < nn; k++) xb[xform_pfx.n + k] = nm[k];
+            nm = xb; nn = xform_pfx.n + nn;
+        }
         const SbxInode &I = V->ino[idx];
         bool dir = I.flags & SBX_I_DIR;
         if (nn + (dir ? 1 : 0) > 100) { S->why = "tar: long member names"; return false; }
@@ -480,7 +511,8 @@ SBX_HD static SBX_NOINLINE int bi_tar(SbxSh *S, int argc, SbxArg *av, SbxIO *io)
             else if (sbx_eqs(a.p, a.n, "--create")) op = 'c';
             else if (a.n > 8 && (sbx_eq(a.p, 8, (const uint8_t *)"--owner=", 8) || sbx_eq(a.p, 8, (const uint8_t *)"--group=", 8) ||
                                  sbx_eq(a.p, 8, (const uint8_t *)"--mtime=", 8) || sbx_eq(a.p, 7, (const uint8_t *)"--sort=", 7) ||
-                                 sbx_eq(a.p, 9, (const uint8_t *)"--format=", 9))) { if (nco < 8) copts[nco++] = a; }
+                                 sbx_eq(a.p, 9, (const uint8_t *)"--format=", 9) || sbx_eq(a.p, 12, (const uint8_t *)"--transform=", 12) ||
+                                 sbx_eq(a.p, 8, (const uint8_t *)"--xform=", 8))) { if (nco < 8) copts[nco++] = a; }
             else if (sbx_eqs(a.p, a.n, "--numeric-owner") || sbx_eqs(a.p, a.n, "--no-recursion")) { if (nco < 8) copts[nco++] = a; }
             else if (a.n > 7 && sbx_eq(a.p, 7, (const uint8_t *)"--file=", 7)) file = SbxArg{a.p + 7, a.n - 7};
             else if (a.n > 12 && sbx_eq(a.p, 12, (const uint8_t *)"--directory=", 12)) cdir = SbxArg{a.p + 12, a.n - 12};
