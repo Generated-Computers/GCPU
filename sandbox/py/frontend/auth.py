@@ -34,11 +34,15 @@ class AuthRegistry:
         self._entries = []  # list of (secret_str, Principal)
         if not spec:
             return
-        if os.path.isfile(spec):
-            raw = json.load(open(spec))
+        if isinstance(spec, dict) or (isinstance(spec, str) and os.path.isfile(spec)):
+            raw = spec if isinstance(spec, dict) else json.load(open(spec))
             if not isinstance(raw, dict):
                 raise ValueError("api-keys JSON must map secret -> {tenant, ...}")
-            for secret, cfg in raw.items():
+            if "keys" in raw and isinstance(raw["keys"], list):
+                items = [(str(c["key"]), c) for c in raw["keys"]]
+            else:
+                items = list(raw.items())
+            for secret, cfg in items:
                 if isinstance(cfg, str):
                     p = Principal(tenant=cfg)
                 else:

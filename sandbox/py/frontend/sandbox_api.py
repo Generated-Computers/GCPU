@@ -112,8 +112,17 @@ class SandboxService:
                 raise RuntimeError(f"sbx_gpu_init_python({cubin!r}, {usr!r}) failed: {prc}")
             self.python_enabled = (self.lib.L.sbx_gpu_python_enabled() == 1)
         self.sessions = {}
+        self.usage = {}  # tenant -> dict(sessions_created, forks, execs, sealed_execs, gpu_ms, aead_rejects)
+        self.started_at = time.time()
         self._lock = threading.Lock()
         self._out_cap = 4 << 20
+
+    def _meter(self, tenant, **delta):
+        u = self.usage.setdefault(tenant, {
+            "sessions_created": 0, "forks": 0, "execs": 0, "sealed_execs": 0, "gpu_ms": 0.0, "aead_rejects": 0,
+        })
+        for k, v in delta.items():
+            u[k] = round(u[k] + v, 4) if k == "gpu_ms" else u[k] + v
 
     def _count_tenant(self, tenant):
         return sum(1 for s in self.sessions.values() if s.tenant == tenant)
@@ -139,6 +148,7 @@ class SandboxService:
                 base_files[path.lstrip("/")] = data
             rec = SessionRecord(sid, tenant, h, base_files)
             self.sessions[sid] = rec
+            self._meter(tenant, sessions_created=1)
             return rec
 
     def fork(self, tenant, parent_id, max_sessions=32):
@@ -158,6 +168,7 @@ class SandboxService:
             rec = SessionRecord(sid, tenant, h, parent.base_files, parent_id=parent_id, fork_us=fork_us.value)
             parent.children.add(sid)
             self.sessions[sid] = rec
+            self._meter(tenant, sessions_created=1, forks=1, gpu_ms=fork_us.value / 1000.0)
             return rec
 
     def get(self, tenant, sid, admin=False):
@@ -181,6 +192,8 @@ class SandboxService:
         if rc != 0:
             raise SandboxError(f"GPU exec failed (rc={rc})", 500)
         rec.exec_count += 1
+        with self._lock:
+            self._meter(rec.tenant, execs=1, gpu_ms=gpu_us.value / 1000.0)
         return dict(
             exit=int(exit_code.value),
             output=out_buf.raw[:out_len.value].decode("utf-8", "replace"),
@@ -305,10 +318,14 @@ class SandboxService:
             ct_out, self._out_cap, ctypes.byref(ct_olen), tag_out, ctypes.byref(gpu_us),
         )
         if rc == -13:
+            with self._lock:
+                self._meter(rec.tenant, aead_rejects=1)
             raise SandboxError("AEAD authentication failed (tampered ciphertext or tag)", 403)
         if rc != 0:
             raise SandboxError(f"sealed GPU exec rejected (rc={rc})", 400)
         rec.sealed_exec_count += 1
+        with self._lock:
+            self._meter(rec.tenant, sealed_execs=1, gpu_ms=gpu_us.value / 1000.0)
         return dict(
             seq=int(seq),
             ct_b64=base64.b64encode(ct_out.raw[:ct_olen.value]).decode("ascii"),
@@ -350,6 +367,47 @@ class SandboxService:
             ct_b64=base64.b64encode(ct_out.raw[:ct_olen.value]).decode("ascii"),
             tag_b64=base64.b64encode(tag_out.raw).decode("ascii"),
         )
+
+    def list_sessions(self, tenant, admin=False):
+        with self._lock:
+            rows = []
+            for rec in self.sessions.values():
+                if not admin and rec.tenant != tenant:
+                    continue
+                rows.append(dict(
+                    id=rec.id, tenant=rec.tenant, parent=rec.parent_id, fork_us=rec.fork_us,
+                    cc_ready=rec.cc_ready, execs=rec.exec_count, sealed_execs=rec.sealed_exec_count,
+                    children=len(rec.children), created_at=rec.created_at,
+                ))
+            return rows
+
+    def metrics(self, tenant, admin=False):
+        with self._lock:
+            active_by_t = {}
+            for rec in self.sessions.values():
+                active_by_t[rec.tenant] = active_by_t.get(rec.tenant, 0) + 1
+            tenants = sorted(set(self.usage) | set(active_by_t))
+            if not admin:
+                tenants = [tenant]
+            per_t = {}
+            totals = {"active_sessions": 0, "sessions_created": 0, "forks": 0, "execs": 0,
+                      "sealed_execs": 0, "gpu_ms": 0.0, "aead_rejects": 0}
+            for t in tenants:
+                u = dict(self.usage.get(t, {
+                    "sessions_created": 0, "forks": 0, "execs": 0, "sealed_execs": 0, "gpu_ms": 0.0, "aead_rejects": 0,
+                }))
+                u["active_sessions"] = active_by_t.get(t, 0)
+                per_t[t] = u
+                for k in totals:
+                    totals[k] = round(totals[k] + u[k], 4) if k == "gpu_ms" else totals[k] + u[k]
+            return dict(
+                uptime_s=round(time.time() - self.started_at, 2),
+                gpu_python3=self.python_enabled,
+                aead_selftest=self.selftest_ok,
+                max_total_sessions=self.max_total,
+                totals=totals,
+                tenants=per_t,
+            )
 
     def destroy(self, tenant, sid, admin=False):
         with self._lock:
@@ -394,6 +452,37 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
         st["gpu_aead_selftest"] = "pass" if svc.selftest_ok else "fail"
         st["gpu_python3"] = svc.python_enabled
         return st
+
+    @app.get("/v1/metrics")
+    async def sbx_metrics(request: Request, format: str = "json"):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        m = svc.metrics(p.tenant, admin=p.admin)
+        if format == "prometheus":
+            lines = [
+                f"gcpu_sandbox_uptime_seconds {m['uptime_s']}",
+                f"gcpu_sandbox_active_sessions {m['totals']['active_sessions']}",
+                f"gcpu_sandbox_execs_total {m['totals']['execs']}",
+                f"gcpu_sandbox_sealed_execs_total {m['totals']['sealed_execs']}",
+                f"gcpu_sandbox_forks_total {m['totals']['forks']}",
+                f"gcpu_sandbox_gpu_ms_total {m['totals']['gpu_ms']}",
+                f"gcpu_sandbox_aead_rejects_total {m['totals']['aead_rejects']}",
+            ]
+            for t, u in m["tenants"].items():
+                lines.append(f'gcpu_tenant_active_sessions{{tenant="{t}"}} {u["active_sessions"]}')
+                lines.append(f'gcpu_tenant_execs_total{{tenant="{t}"}} {u["execs"]}')
+                lines.append(f'gcpu_tenant_sealed_execs_total{{tenant="{t}"}} {u["sealed_execs"]}')
+                lines.append(f'gcpu_tenant_gpu_ms_total{{tenant="{t}"}} {u["gpu_ms"]}')
+            return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
+        return m
+
+    @app.get("/v1/sandbox/sessions")
+    async def sbx_list(request: Request):
+        p = who(request)
+        if p is None:
+            return err(401, "missing or invalid API key")
+        return {"sessions": svc.list_sessions(p.tenant, admin=p.admin)}
 
     @app.post("/v1/sandbox/sessions")
     async def sbx_create(request: Request):

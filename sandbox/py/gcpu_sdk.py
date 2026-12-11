@@ -177,6 +177,12 @@ class GcpuClient:
     def attestation(self) -> dict:
         return self.http.request("GET", "/v1/cc/attestation")
 
+    def list_sessions(self) -> list[dict]:
+        return self.http.request("GET", "/v1/sandbox/sessions")["sessions"]
+
+    def metrics(self) -> dict:
+        return self.http.request("GET", "/v1/metrics")
+
     def create_sandbox(self, files: dict[str, str] | None = None, encrypted: bool = False) -> "GcpuSandbox":
         # When encrypted=True, create an empty session first, complete X25519 handshake, then upload files sealed!
         init_files = None if encrypted else files

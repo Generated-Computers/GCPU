@@ -3,12 +3,14 @@
   <img src="docs/assets/logo-dark.png#gh-dark-mode-only" alt="Generated Computers" width="80%">
 </p>
 
+<h1 align="center">GCPU</h1>
+
 <p align="center">
-  <b>GCPU:An operating system for agents that lives on the GPU.</b><br>
-  One persistent CUDA graph runs the model, continuous-batching scheduler, paged KV / hybrid prefix cache,
-  token-ID tool parser, capability policy, per-agent VRAM file system, shell, <code>git</code>, <code>sqlite3</code>,
-  and <code>python3</code>. The host CPU only boots it—after <code>READY</code>, the boot process can be
-  <code>SIGSTOP</code>ped (<b>0.00 server CPU cores</b>).
+  <b>The GPU-resident operating system and confidential sandbox for AI agents.</b><br>
+  One persistent CUDA graph runs LLM inference, continuous-batching scheduling, paged KV / hybrid prefix caching,
+  token-ID tool parsing, capability policy, Copy-on-Write VRAM workspaces, shell, <code>git</code>, <code>sqlite3</code>,
+  and native <code>python3</code>—with <b>0.00 server CPU cores</b> after boot and an optional
+  <b>zero-plaintext GPU HBM enclave</b> (<code>X25519 + ChaCha20-Poly1305</code> over explicit <code>cudaMemcpyAsync</code> DMA).
 </p>
 
 <p align="center">
@@ -18,12 +20,12 @@
 </p>
 
 <p align="center">
-  <a href="#classical-stack-vs-gcpu"><b>Classical vs. GCPU</b></a> ·
+  <a href="#classical-stack-vs-gcpu"><b>Why GCPU</b></a> ·
   <a href="#performance-tps-ttft--zero-server-cpu-vs-vllm"><b>TPS &amp; TTFT</b></a> ·
-  <a href="#agent-execution-branching--gpu-python"><b>Agent Primitives</b></a> ·
-  <a href="#architecture"><b>Architecture</b></a> ·
+  <a href="#zero-container-sandbox-branching--confidential-enclave"><b>Sandbox &amp; Enclave</b></a> ·
+  <a href="#runnable-examples"><b>Examples</b></a> ·
   <a href="#quick-start"><b>Quick start</b></a> ·
-  <a href="docs/RUNNING.md"><b>Docs</b></a>
+  <a href="docs/CONFIDENTIAL_AGENTS.md"><b>Security</b></a>
 </p>
 
 ## Live console
@@ -39,40 +41,39 @@ plain-text agent control (`GET /console/screen.txt`, `POST /console/cmd`). See
 
 ## Classical stack vs. GCPU
 
-In a classical deployment, every agent turn crosses **HTTP → Python serving loop → CUDA launch → detokenize → agent
-orchestrator → container runtime → filesystem → retokenize → HTTP**, burning 1–2 host CPU cores per GPU and requiring a
-separate container fleet. GCPU puts the inference control plane and the agent's computer inside one resident CUDA graph:
+Conventional agent stacks cross **HTTP → Python serving loop → CUDA launch → host orchestrator → Docker/Firecracker
+fleet → host disk → HTTP** on every turn, burning 1–2 host CPU cores per GPU, paying 10–200 ms per sandbox fork, and
+exposing plaintext customer data to host RAM and external sandboxes. GCPU puts the entire agent computer inside GPU HBM:
 
-| Capability | Classical stack (vLLM + container fleet) | GCPU (GPU-resident OS) |
+| Capability | Classical stack (vLLM + container fleet) | GCPU (GPU-resident OS & enclave) |
 |---|---|---|
 | **Server host CPU under load** | 1.21–1.49 CPU cores/GPU (`vllm serve` loop + HTTP) | **0.00 CPU cores** up to **2,471 tok/s** (boot & RDMA processes `SIGSTOP`ped; **~56 µs** GPU scheduler) |
-| **Multi-turn agent TTFT** | Full-history resubmit over HTTP + host orchestrator | **−35% to −38% resume TTFT** (and **−71%** with hybrid prompt cache); parked KV stays resident in the graph |
-| **Sandbox & tool execution** | Docker / Firecracker / gVisor / `bwrap` on CPU nodes | **Zero container fleet** — **100%** of coding calls on GPU; **1,000 isolated turns in 0.72 s** vs. **94.0 s** `bwrap` (**130.5× faster**; **1.2 min vs. 2.61 hr** at 100k turns); **72/72** attacks blocked |
-| **Workspace branching & reset** | OverlayFS / `git worktree` / container clone | **0.008 ms** for **256 CoW forks** of a 128 MiB repo (**30 B** overlay); **128-branch 500-file patch+diff in 0.33 s** vs. **24.4 s** `bwrap` (**73.5× faster**; **382× faster** fork than `git worktree`) |
-| **Remote & encrypted transport** | HTTP / gRPC plaintext on server CPU | One-sided RoCE/IB RDMA (**6 ms** task, **0.000 s** server CPU) **+** E2E encrypted GPU enclave & explicit-DMA core lanes (`X25519` + `ChaCha20-Poly1305` in HBM: **1,000 sealed turns in 0.78 s**, **0 B host plaintext**) |
+| **Multi-turn agent TTFT** | Full-history resubmit over HTTP + host orchestrator | **−35% to −38% resume TTFT** (**−48% to −58%** under load; **−71%** with hybrid prompt cache); parked KV stays resident |
+| **Sandbox & tool execution** | Docker / Firecracker / `bwrap` fleet on CPU nodes | **Zero container fleet** — **100%** of coding calls on GPU; **1,000 isolated turns in 0.72 s** vs. **94.0 s** `bwrap` (**130.5× faster**; **1.2 min vs. 2.61 hr** at 100k turns) |
+| **Workspace branching & rollback** | OverlayFS / `git worktree` / container clone | **0.008 ms** for **256 CoW forks** of a 128 MiB repo (**30 B** overlay); **128-branch 500-file patch+diff in 0.33 s** vs. **24.4 s** `bwrap` (**73.5× faster**; **382× faster** fork than `git worktree`) |
+| **Security & data boundary** | Plaintext tool state & prompts in host RAM / 3rd-party sandboxes | **Zero-plaintext GPU HBM boundary** (`X25519 + ChaCha20-Poly1305` over explicit `cudaMemcpyAsync` DMA in both `core` & sandbox); token-ID tool parsing (**72/72** attacks blocked, **0 escapes**) |
 
-### Why this matters for systems & agent engineers
+### Core advantages
 
-- **Zero-CPU serving as step times shrink:** GCPU reuses **vLLM's exact model math, quantization (FP8/AWQ/BF16), and
-  attention kernels** via CUDA graph capture while replacing the Python host loop with a ~56 µs GPU scheduler. When
-  fast MoE and speculative steps drop toward 1–2 ms, eliminating host dispatch delivers up to **+34.8% higher MTP
-  single-stream TPS**, **+50.2% on copy/edit with GPU n-gram drafts**, and **−48% to −58% median TTFT under load** at
-  **0.00 server CPU cores**.
-- **Instant zero-container sandbox API & microsecond VRAM branching:** Keeping workspaces, shell, `git`, `sqlite3`, and
-  native `nvptx64` `python3` in VRAM eliminates container cold starts and host filesystem I/O. Run the standalone
-  multi-tenant GPU Sandbox API (`gcpu_sandbox_serve.py`, zero model weights required) for **15–19 µs** CoW workspace
-  forks, **0.68 ms** shell execution, Bearer API key tenant isolation, and host-git-free diffs—or pair it with `core`
-  to share KV prefix caches across K parallel coding trajectories.
-- **Hardware-bounded isolation & end-to-end encrypted GPU enclaves:** Tool calls are parsed from model token IDs
-  (`allow_special=false`), so model output cannot forge a call. Native GPU Python runs inside a CUDA MPS sidecar
-  (`npyvm-mps`) with hardware MMU memory separation and **54× lower stack VRAM** (**13.6 GiB → 252–504 MiB**). For
-  sensitive customer code and data, the GPU sandbox terminates **X25519 + HKDF-SHA256 + ChaCha20-Poly1305** directly
-  inside HBM over explicit `cudaMemcpyAsync` DMA (zero host zero-copy mappings), decrypting inputs and encrypting
-  outputs on the GPU in **506 µs** (**0.88 ms** HTTP round trip) with zero plaintext on the host wire—ready for
-  H100/H200/B200 Confidential Computing.
+- **More agent turns per GPU-dollar (0.00 server CPU cores):** GCPU reuses **vLLM's exact model math, quantization
+  (FP8/AWQ/BF16), and attention kernels** via CUDA graph capture while replacing the Python dispatch loop with a ~56 µs
+  GPU scheduler. That delivers **+34.8% to +50.2% higher speculative TPS**, **−35% to −58% lower TTFT**, **72/100** vs.
+  **66.3/100** on our 100-task coding benchmark, and eliminates the separate CPU sandbox fleet.
+- **Instant zero-container sandboxes & microsecond time-travel branching:** Use GCPU standalone (zero LLM weights
+  required, works behind Claude/GPT/vLLM via REST, Python SDK, or MCP) or co-located with `core`. Forking a workspace
+  takes **~15 µs** via O(1) CoW VRAM—enabling speculative rollback after every risky edit, 128-way parallel patch
+  verification in **0.33 s**, and O(dirty) host-git-free diffs (**4.4 ms** on a 500-file repo).
+- **Zero-plaintext GPU data boundary (finance, healthcare & multi-tenant clouds):** Both `core/csrc/engine.cu`
+  (`GCPU_CC_EXPLICIT=1`) and `libsbx_sandbox_gpu.so` operate with **zero `cudaHostRegisterMapped` pointers**, decrypting
+  prompts, files, SQL, and Python 3.12 code inside GPU HBM via `X25519 + HKDF-SHA256 + ChaCha20-Poly1305` (only **58 µs/turn**
+  overhead; tamper & replay rejected in GPU kernels). Combined with token-ID anti-injection (`72/72` blocked), CUDA MPS
+  MMU separation (`npyvm-mps`), per-lane KV prefix isolation (`GCPU_TENANT_ISOLATION=1`), Bearer auth/quotas, and
+  Prometheus `/v1/metrics`, one GPU node becomes a high-density multi-tenant agent computer. See
+  [docs/CONFIDENTIAL_AGENTS.md](docs/CONFIDENTIAL_AGENTS.md).
 
-> **Scope:** GCPU targets high-frequency, lightweight tool turns (**100%** of non-network coding benchmark calls).
-> Heavy CPU-bound builds (`cargo`, `npm`, large C++ toolchains) remain better suited to CPU hosts.
+> **Scope:** GCPU excels at high-frequency coding/data tool turns (**100%** of non-network coding benchmark calls),
+> massive workspace branching, and encrypted short-lived Python/SQLite enclaves. Heavy multi-threaded native builds
+> (`cargo`, `llvm`, large `npm` trees) remain better suited to CPU hosts.
 
 ---
 
@@ -92,7 +93,7 @@ All numbers measured on **NVIDIA A100-SXM4-80GB** with GCPU's boot (and RDMA) pr
 | **Qwen3-32B BF16**, TP=4 B=64 (4× A100) | **3,400** | 3,112 | **+9.3%** | **0.0 s** / 21.9–32.1 s |
 
 On plain decode across Llama-3.1-8B, Qwen3-8B, OLMoE-1B-7B, and Qwen3-32B (and EAGLE-3 / AWQ+EAGLE-3 up to **292 tok/s**
-single-stream), GCPU stays at throughput parity (within ~1% of vLLM) while eliminating server host CPU completely.
+single-stream), GCPU maintains throughput parity (within ~1% of vLLM) at **0.0 s** server CPU.
 
 ### Time to First Token (TTFT) & zero server CPU under load (`cpu_flat.py`, `agents.py`, `prompt_cache.py`)
 
@@ -112,54 +113,47 @@ tokens), scaling **128 concurrent agents** on one A100 from 100/128 timed-out to
 
 ---
 
-## Agent execution, branching & GPU Python
+## Zero-container sandbox, branching & confidential enclave
 
-- **100-task coding benchmark ([bench/agentic/REPORT.md](bench/agentic/REPORT.md)):** On Qwen4-35B-A3B FP8, GCPU
-  passed **72/100** and **69/100** in `--gpu-only` mode against **66.3/100** (3-run mean) for vLLM with a conventional
-  host agent loop on the same model, prompt, and hidden graders. After adding the remaining GPU-OS builtins (`sqlite3`
-  via GPU `_sqlite3`, `ln -s`, `free`, `df`, `ulimit`, `ifne`, `ls -b`, `gzip -c /dev/null`, `tar --help`, UTF-8
-  locale), replay of all previously declined non-network calls across Build 3 (103) and Build 4 (62) drops to **0/165
-  declines — 100.0% GPU tool placement**.
-- **Copy-on-Write VFS branching (`sandbox/csrc/vfs_fork_bench.cu`):** Forking a **128 MiB** repo **256 ways (32 GiB
-  logical)** takes **0.008 ms** total (**0.03 µs/branch**) using only **30 B** of overlay per edited branch; 256
-  concurrent `sed`/`grep`/`awk` edit+verify runs finish in **30.3 ms** (128/128 valid pass, 128/128 broken rejected,
-  zero cross-branch leakage). Full-copy fork of a 512 KiB / 64-file repo 256 ways takes **0.345 ms** (1.35 µs/branch).
-- **K-way batched search (`branch_runner.py`, `bench/agentic/run_gcpu_branch.py`):** Submits K parallel branches sharing
-  `core`'s KV prefix cache, verifies workspaces as they finish, and cancels slower branches early (`test_branch_runner.py`:
-  4 GPU branches verified in **0.182 s**; live Qwen4-35B-A3B run `branch_k4_12`: 12 hard tasks × 4 branches = **48 GPU
-  trajectories**, **9/12 passed**, 22 early cancels, **0.02 s** frozen boot CPU across 576 s wall time).
-- **Native `nvptx64` CPython 3.12 + SQLite 3.55 with MPS isolation (`make agentd-npy`):** Compiling CPython directly to
-  `nvptx64` cuts `01_stats_median` `unittest` from **2.1 s (1.25 s JIT) → 0.143 s** (**15×–28× faster** than `rvvm`)
-  and matches native CPython on **70/74** benchmark repos (median **0.420 s**). Running the isolated `npyvm-mps` sidecar
-  under user-mode CUDA MPS (`AGENTD_NPY_MPS=1`, 4% SMs = 4 SMs) enforces hardware MMU memory separation and cuts the
-  64 KiB stack VRAM reservation **54×** (**13.6 GiB → 252–504 MiB**) while keeping `agentd` at a 7,168 B stack—verified
-  **7/7 PASS in 0.74 s** (`4,128 MiB` peak total VRAM in `test_npyvm_mps.py`).
-- **Standalone Zero-Container GPU Sandbox, Python SDK & MCP Server (`make sandbox-gpu`, `gcpu_sandbox_serve.py`, `gcpu_sdk.py`, `gcpu_mcp_server.py`):**
-  Runs on any NVIDIA GPU with **zero LLM weights** (`libsbx_sandbox_gpu.so`), exposing `/v1/sandbox/*` and `/v1/cc/*`
-  with Bearer API key auth (`auth.py`), strict per-tenant isolation, O(dirty) host-git-free `/diff`, a zero-dependency
-  Python SDK (`with GcpuSandbox(url, api_key=..., encrypted=True) as sbx:`), and a standard JSON-RPC 2.0 MCP stdio
-  server for Claude Code / Cursor / LangGraph. Optionally links native `nvptx64` CPython 3.12 + SQLite 3.55
-  (`--python-cubin` / `--python-usr`) directly inside GPU HBM. Practical scale benchmarks vs. Linux `bwrap` +
-  `git worktree` on A100 (`make bench-scale`, full report in [docs/SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md)):
-  - **128-branch patch matrix (500-file / 3.9 MiB repo: fork → patch → verify → diff):** **0.33 s** (`0.035 s` CoW fork) vs. **24.36 s** `bwrap`+`copytree` (**73.5× faster**, **381.7× faster** fork than `git worktree`'s `13.33 s`) — at 16,000 candidate branches, **~41 s vs. ~51 min**.
-  - **1,000 isolated agent tool turns:** **0.72 s** plain (`1,389 turns/s`, **130.5× faster**) / **0.78 s** E2E encrypted (**120.8× faster**) vs. **93.96 s** (`1.57 min`) `bwrap` — at 100k daily turns, **1.2 min (1.3 min encrypted) vs. 2.61 hours**.
-  - **100 E2E encrypted Python 3.12 + SQLite enclaves (full lifecycle, 0 B host plaintext):** **12.77 s** (`127.7 ms/job`, 1 GPU slot) vs. **12.03 s** unencrypted host `bwrap` (throughput parity while fully encrypted in HBM).
-- **End-to-End Encrypted GPU Enclave & Explicit-DMA Inference Lanes (`core/csrc/engine.cu`, `sbx_sandbox_gpu.cu`, `cc_attest.py`):**
-  Both `core/csrc/engine.cu` (`GCPU_CC_EXPLICIT=1`) and `libsbx_sandbox_gpu.so` run with **zero `cudaHostRegisterMapped`
-  zero-copy host pointers**, transferring only **X25519 (RFC 7748) + HKDF-SHA256 + ChaCha20-Poly1305 (RFC 8439)**
-  ciphertext over explicit `cudaMemcpyAsync` DMA (H100/H200/B200 CC-compliant). Live-verified on A100:
-  - **Core resident CUDA graph (`make test-core-cc`, `core/tests/test_cc_explicit_lane.cu` 5/5 PASS):** `gcpu_engine_shm == nullptr`, RFC 8439 self-test PASS, exact 8/8 sealed tokens, 1-bit tamper (`-13`) and replay (`-2`) rejected in HBM, and sealed multi-turn `PARK`/`RESUME`.
-  - **GPU sandbox enclave (`test_sandbox_cc.py` 5/5 PASS, `test_sdk_mcp_python.py` 4/4 PASS):** sealed shell/Python/SQLite execution with 0 plaintext on wire, tamper (`403`) & replay (`400`) blocked, and NVML CC posture via `/v1/cc/attestation`.
-- **One-sided RDMA `agentd` (`make agentd-rdma`, `sandbox/py/agentd_rdma.py`):** `RdmaAgentClient` is a drop-in
-  replacement for `agentd_host.Client` over RoCE / InfiniBand. Verified live on ConnectX-6 `mlx5_1`
-  (`test_agentd_rdma.py`): **6–10 ms** single GPU task + workspace export and **97.2 ms** K=4 branching with early
-  cancellation at **0.0000 s** `agentd-rdma` CPU while `SIGSTOP`ped.
+- **Practical scale benchmarks vs. Linux `bwrap` & `git worktree` ([docs/SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md), `make bench-scale`):**
+  - **128-branch patch matrix (500-file / 3.9 MiB repo: fork → patch → verify → O(dirty) diff):** **0.33 s** (`0.035 s` CoW fork) vs. **24.36 s** `bwrap`+`copytree` (**73.5× faster**; **381.7× faster** fork than `git worktree`'s `13.33 s`) — at 16,000 candidate branches, **~41 s vs. ~51 min**.
+  - **1,000 isolated multi-tenant tool turns:** **0.72 s** plain (`1,389 turns/s`, **130.5× faster**) and **0.78 s** E2E encrypted (**120.8× faster**) vs. **93.96 s** (`1.57 min`) `bwrap` — at 100k daily turns, **1.2 min (1.3 min encrypted) vs. 2.61 hours**.
+  - **100 E2E encrypted Python 3.12 + SQLite enclaves (full create → X25519 → sealed put → compute → sealed read → wipe, 0 B host plaintext):** **12.77 s** (`127.7 ms/job`, 1 GPU slot) vs. **12.03 s** unencrypted host `bwrap`.
+  - **256-way 128 MiB CoW VRAM microbench (`vfs_fork_bench`):** **0.008 ms** total (**0.03 µs/branch**, **30 B** overlay); 128/128 valid pass, 128/128 broken rejected, zero cross-branch leakage.
+- **100-task coding benchmark ([bench/agentic/REPORT.md](bench/agentic/REPORT.md)):** On Qwen4-35B-A3B FP8, GCPU passed
+  **72/100** and **69/100** in `--gpu-only` mode against **66.3/100** (3-run mean) for vLLM with a host agent loop on
+  the same model, prompt, and hidden graders. Replay of all previously declined non-network calls across Build 3 (103)
+  and Build 4 (62) drops to **0/165 declines — 100.0% GPU tool placement**.
+- **K-way batched search (`branch_runner.py`, `run_gcpu_branch.py`):** Submits K parallel branches sharing `core`'s KV
+  prefix cache, verifies workspaces as they finish, and cancels losing branches early (`branch_k4_12`: 12 hard tasks × 4
+  branches = **48 GPU trajectories**, **9/12 passed**, 22 early cancels, **0.02 s** frozen boot CPU across 576 s).
+- **Native `nvptx64` CPython 3.12 + SQLite 3.55 + MPS isolation (`make agentd-npy`):** Cuts `unittest` from **2.1 s →
+  0.143 s** (**15×–28× faster** than `rvvm`) and matches native CPython on **70/74** benchmark repos (median **0.420 s**).
+  The `npyvm-mps` sidecar (`AGENTD_NPY_MPS=1`, 4% SMs) enforces hardware MMU memory separation and cuts stack VRAM
+  **54×** (**13.6 GiB → 252–504 MiB**, **7/7 PASS in 0.74 s**).
+- **End-to-end encrypted GPU HBM lanes (`core` & sandbox) + RDMA:**
+  - **Core LLM engine (`GCPU_CC_EXPLICIT=1`, `make test-core-cc` 5/5 PASS):** Zero `cudaHostRegisterMapped` host memory,
+    explicit `cudaMemcpyAsync` DMA + in-GPU `X25519`/`ChaCha20-Poly1305` for prompt submission, token streaming, and
+    multi-turn `PARK`/`RESUME` (Python client: [core/gcpu_core/cc_client.py](core/gcpu_core/cc_client.py)).
+  - **One-sided RDMA `agentd` (`make agentd-rdma`, `RdmaAgentClient`):** **6–10 ms** remote GPU agent task and **97.2 ms**
+    K=4 branching on ConnectX-6 `mlx5_1` at **0.0000 s** `agentd-rdma` CPU while `SIGSTOP`ped.
 - **Exactness & security:** **64/64** token-identical to vLLM batch-1 across Llama-3.1-8B, Qwen3-8B, OLMoE-1B-7B, and
-  Qwen3-32B TP=2 (plain & EAGLE-3, shm & RDMA); **96/96** exact across 58 multi-turn preemptions (fp32); GPU tokenizer
-  matches HF on **320k texts**; GPU shell matches GNU bash on **566/566** differential cases (`sh_diff.py`, 0 failures)
-  and **580/580** GPU vs. host cases (675 µs median); **1,070/1,070** exact chat-template turns; **72/72** red-team
-  attacks blocked (0 escapes) and **36.6 M** fuzz runs (36 bugs fixed; see
+  Qwen3-32B TP=2; **96/96** exact across 58 preemptions; **320k** exact tokenizer texts; **566/566** differential GNU
+  bash cases; **72/72** red-team attacks blocked (**0 escapes**) and **36.6 M** fuzz runs (**36 bugs fixed**,
   [security_report.md](sandbox/results/security_report.md)).
+
+---
+
+## Runnable examples
+
+Every example runs directly on any NVIDIA GPU with **zero LLM weights required**:
+
+- **[01_backtracking_coding_agent.py](examples/01_backtracking_coding_agent.py):** Instant ~18 µs CoW VRAM checkpoints before every risky edit—rolls back from a broken refactor and `rm -rf src` in 0.0 ms, delivering a verified diff in **34 ms**.
+- **[02_parallel_patch_search.py](examples/02_parallel_patch_search.py):** Best-of-32 parallel patch verification across 32 isolated VRAM branches (**8.9 ms** total fork, supports GPU `python3 -m unittest`).
+- **[03_confidential_enclave_agent.py](examples/03_confidential_enclave_agent.py):** Zero-plaintext financial audit agent inside an E2E encrypted GPU HBM enclave (sealed Python 3.12 + SQLite, live `403` tamper & `400` replay proof, `/v1/cc/attestation`).
+- **[04_multitenant_cloud_node.py](examples/04_multitenant_cloud_node.py):** 8-tenant cloud node on 1 GPU (`401` unauth, `404` cross-tenant isolation, `429` quotas, live `/v1/metrics` & Prometheus billing telemetry).
+- **[05_openai_tool_agent.py](examples/05_openai_tool_agent.py):** Drop-in multi-turn tool-calling coding agent for any OpenAI-compatible LLM (`gcpu_serve.py`, vLLM, OpenAI) plus zero-key `--mock` and `--encrypted` modes.
+- **[06_mcp_configs/README.md](examples/06_mcp_configs/README.md):** 60-second MCP setup to plug GCPU into Claude Code, Cursor, or Antigravity as an encrypted GPU sandbox.
 
 ---
 
@@ -174,28 +168,18 @@ launch ONE resident CUDA graph              IF(g_k) { model step }       vLLM ke
                                           }  ||  agentd (1+W blocks)     token-ID tool parse, policy, CoW VFS, bash/git/py/cc
 ```
 
-- **Kernel & memory (`core/csrc/engine.cu`):** Resident CUDA graph running continuous batching, chunked prefill,
-  cost-planned DP, priorities/EDF, preemption, MTP/EAGLE-3 speculation, 64-token paged KV packing, polynomial-hash
-  exact prefix caching, and hybrid recurrent-state checkpoints.
-- **Agent supervisor & policy (`sandbox/csrc/agentd.cu`, `sbx_agent.h`, `sandbox/py/policy.py`):** `agentd` runs as a
-  root node in the same graph (lock-free dispatcher + parallel worker blocks), parsing tool calls directly from model
-  token IDs with per-agent budgets, capability policies, interactive approvals (`EV_ASK`), and subagents.
-- **VRAM file system & userland (`sandbox/csrc/sbx_vfs.h`, `sbx_*.h`):** Per-agent VRAM VFS (`/workspace`, `/tmp`,
-  `/skills`) with GC and O(1) CoW block forking (`sbx_vfs_clone_cow_block`), powering GPU `bash` (`declare -A`, ~50
-  coreutils, `awk`, `jq`, `sed`, `make`, `tar`, `gzip`, `ln`, `df`, `free`, `ulimit`, `ifne`, `sqlite3`, `xargs`/`find
-  -exec sh -c`), PowerShell subset, regex, and BPE tokenizer.
-- **Language runtimes (`vm/`, `sandbox/csrc/{pyvm,npyvm,npyvm_mps,cvm}.cu`):** `python3` via `rvvm` (`pyvm`) or native
-  `nvptx64` CPython 3.12 + SQLite 3.55 (`npyvm` / MPS sidecar `npyvm-mps`); experimental native GPU `git` and TinyCC
-  (`cvm`).
-- **I/O & console (`core/csrc/`, `sandbox/csrc/agentd_rdma*.c`, `sandbox/py/`):** Shared-memory and one-sided RDMA
-  lanes (`gcpu-rdma`, `agentd-rdma`, `RdmaAgentClient`), OpenAI-compatible HTTP front end, and the 160×50 hacker-mode
-  console.
+- **Kernel (`core/`):** Resident CUDA graph engine (`engine.cu`, with `GCPU_CC_EXPLICIT=1` explicit-DMA encrypted lanes
+  and `GCPU_TENANT_ISOLATION=1` per-lane prefix caching), one-sided `gcpu-rdma`, `CoreCcClient`, vLLM/HF adapters.
+- **Agent runtime & GPU userland (`sandbox/`):** `agentd` + standalone `libsbx_sandbox_gpu.so` (O(1) CoW VRAM VFS,
+  O(dirty) host-git-free diffs, GPU `bash` + ~50 coreutils + `awk`/`jq`/`sed`/`git`/`sqlite3`, native `nvptx64` CPython
+  3.12 + `npyvm-mps`, X25519/ChaCha20-Poly1305 enclave, Bearer auth & `/v1/metrics`, Python SDK, MCP server, hacker-mode console).
+- **Language VMs (`vm/`):** `rvvm` (RV32IMA/RV64 + Linux syscall layer, interpreter & JIT) and native `nvptx64` CPython tooling.
 
 ---
 
 ## Quick start
 
-### 1. 30-second zero-model GPU demo & benchmark (any NVIDIA GPU, no LLM weights needed)
+### 1. 30-second zero-model demo & benchmarks (any NVIDIA GPU, no LLM weights needed)
 
 ```bash
 make demo GPU=0          # builds libsbx_sandbox_gpu.so + runs CoW fork, GPU sandbox & E2E encrypted enclave demo
@@ -203,52 +187,41 @@ make bench-scale GPU=0   # practical scale benchmark (500-file x 128 branches, 1
 make test-core-cc GPU=0  # live test of core/csrc/engine.cu in GCPU_CC_EXPLICIT=1 explicit-DMA encrypted lane mode
 ```
 
-### 2. Standalone GPU Sandbox, Python SDK & MCP Server
+### 2. Standalone GPU Sandbox API, Python SDK & MCP Server
 
 ```bash
 make -j4 sandbox-gpu
-python sandbox/py/frontend/gcpu_sandbox_serve.py --gpu 0 --port 8820 \
+python3 sandbox/py/frontend/gcpu_sandbox_serve.py --gpu 0 --port 8820 \
   --api-keys "acme:sk-acme,beta:sk-beta" [--python-cubin python_sql.cubin --python-usr fsroot/usr]
 
 # Plug directly into Claude Code / Cursor / any MCP client (remote HTTP or --local-gpu 0):
-python sandbox/py/gcpu_mcp_server.py --local-gpu 0 --encrypted
+python3 sandbox/py/gcpu_mcp_server.py --local-gpu 0 --encrypted
 ```
 
 ```python
 from sandbox.py.gcpu_sdk import GcpuSandbox
 with GcpuSandbox("http://127.0.0.1:8820", api_key="sk-acme", encrypted=True) as sbx:
     sbx.put_file("calc.py", "print(sum(range(100)))\n")
-    print(sbx.run_python("import calc").output)   # encrypted X25519+ChaCha20-Poly1305 in GPU HBM
+    print(sbx.run_python("import calc").output)   # X25519 + ChaCha20-Poly1305 inside GPU HBM
     with sbx.fork() as branch:                    # O(1) CoW VRAM fork (~15 us)
         branch.exec("sed -i 's/100/200/' calc.py")
-        print(branch.diff())                      # host-git-free unified diff
+        print(branch.diff())                      # O(dirty) host-git-free unified diff
 ```
 
 ### 3. Full GPU-resident LLM + Agent OS
 
 See [docs/QWEN4_SETUP.md](docs/QWEN4_SETUP.md) for Qwen4-35B-A3B setup and [docs/RUNNING.md](docs/RUNNING.md) for a
 step-by-step guide. Standard HuggingFace models (`Qwen/Qwen3-8B`, `meta-llama/Llama-3.1-8B-Instruct`, etc.) work
-directly via `--adapter auto` (default). `python3` (`rvvm`) and `cc` guest images are built via
-`vm/guests/python/build.sh` and `vm/guests/cc/build.sh`.
+directly via `--adapter auto` (default).
 
 ```bash
 make -j4 && make tokenizer MODEL=~/qwen4-fp8-view
-python sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --port 8811 --agents 8 --gpu-only \
-  --api-keys "sk-team:team"
-python sandbox/py/gcpu_console.py                    # terminal console (or http://127.0.0.1:8811/console)
+python3 sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --port 8811 --agents 8 --gpu-only \
+  --api-keys "team:sk-team"
+python3 sandbox/py/gcpu_console.py               # terminal console (or http://127.0.0.1:8811/console)
 ```
 
-Optional builds:
-```bash
-make agentd-npy       # native nvptx64 CPython backend (libsbx_agentd_npy.so + MPS sidecar npyvm-mps)
-make agentd-rdma      # one-sided RDMA server (agentd-rdma) + client library (libagentd_rdma.so)
-```
-
-Interfaces:
-- **Sandbox & Encrypted Enclave API:** `POST /v1/sandbox/sessions` → `/fork`, `/exec`, `/diff`, `/cc/handshake`, `/cc/exec_sealed`, `GET /v1/cc/attestation`.
-- **OpenAI API:** `POST /v1/chat/completions` (streaming, `tool_calls`).
-- **GPU agent API:** `POST /v1/agent/tasks {"prompt": "...", "files": {...} | "repo": "..."}` → `GET /v1/agent/tasks/<id>/diff` (host-git-free).
-- **Console / agent CLI:** `gcpu_console.py --cmd "submit --repo ~/proj fix the failing test"`.
+Optional builds: `make agentd-npy` (native `nvptx64` CPython + `npyvm-mps`), `make agentd-rdma` (one-sided RDMA `agentd`).
 
 ---
 
@@ -258,29 +231,25 @@ Detailed status and backlog: [docs/STATUS.md](docs/STATUS.md).
 
 - **Sampler & K-way search:** Add `top_p` / `top_k` to `sample_kernel` so sampled branches (`T > 0`) stay coherent over
   large vocabularies, then run a full 100-task K=4/K=8 sweep on `bench/agentic`.
+- **Hardware Confidential Computing validation:** Explicit-DMA encrypted lanes in both `core/csrc/engine.cu`
+  (`GCPU_CC_EXPLICIT=1`) and `libsbx_sandbox_gpu.so` are live-verified on A100. Next: validate inside an H100/H200/B200
+  Confidential VM (SEV-SNP/TDX) and wire signed NVIDIA remote attestation into `/v1/cc/attestation`.
 - **Native `python3` + MPS/MIG:** `npyvm-mps` passes 7/7 in 0.74 s under 4% MPS SMs (`4,128 MiB` peak total VRAM).
-  Next: validate under full LLM boot and add MIG fault containment (Ampere MPS isolates memory via MMU but propagates
-  fatal faults across clients).
+  Next: validate under full LLM boot and add MIG fault containment.
 - **GPU networking:** GPU TCP/IP, TLS 1.3, HTTP/1.1, `curl`, and `git clone` pass over a test link. Next: wire `python3`
   sockets/`ssl` (`pip install`) and enable DOCA GPUNetIO + `nvidia-peermem` (needs admin setup).
-- **Confidential Computing & auth:** Multi-tenant Bearer API key auth (`auth.py`), standalone GPU Sandbox API + SDK +
-  MCP server, and explicit-copy `cudaMemcpyAsync` DMA + in-GPU X25519/HKDF-SHA256/ChaCha20-Poly1305 encrypted lanes
-  across **both** `core/csrc/engine.cu` (`GCPU_CC_EXPLICIT=1`, `test_cc_explicit_lane.cu` 5/5 PASS) and
-  `libsbx_sandbox_gpu.so` (`test_sandbox_cc.py` 5/5 PASS, `test_sdk_mcp_python.py` 4/4 PASS) are live-verified on A100.
-  Next: validate inside an H100/H200/B200 Confidential VM with signed NVIDIA hardware remote attestation.
-- **Toolchains & hardware:** Make `--gpu-only` the default, promote native `git` (401/403 vs. git 2.50) and `cc`
-  (85/85 vs. gcc/make) out of experimental, and validate on H100/B200 and more model families.
+- **Toolchains:** Make `--gpu-only` the default and promote native `git` (401/403 vs. git 2.50) and `cc` (85/85 vs.
+  gcc/make) out of experimental.
 
 ---
 
-## Layout
+## Docs & Layout
 
-- `core/` — Kernel: resident CUDA graph engine, client lanes, `gcpu-rdma`, vLLM/HF adapters, boot.
-- `sandbox/` — Agent layer: `agentd`, GPU userland, policy, CoW VFS benchmark, `branch_runner.py`, `agentd-rdma`, `npyvm-mps`, HTTP front end, hacker-mode console.
-- `vm/` — `rvvm` (RV32IMA/RV64 + Linux syscall layer, interpreter & JIT) and native `nvptx64` CPython tooling.
-- `bench/agentic/` — 100 test-verified coding tasks, single-branch & K-way branching harnesses, full report.
-- `docs/` — Setup ([QWEN4_SETUP.md](docs/QWEN4_SETUP.md)), running ([RUNNING.md](docs/RUNNING.md)), [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md), [STATUS.md](docs/STATUS.md), [SECURITY_DEPLOYMENT.md](docs/SECURITY_DEPLOYMENT.md).
-- `scripts/` — Model view generator and test runners.
+- `core/` — Resident CUDA graph engine, explicit-DMA CC lanes (`GCPU_CC_EXPLICIT=1`), `CoreCcClient`, `gcpu-rdma`, vLLM/HF adapters.
+- `sandbox/` — `agentd`, `libsbx_sandbox_gpu.so`, GPU userland, `npyvm-mps`, `agentd-rdma`, `branch_runner.py`, REST API, Bearer auth & `/v1/metrics`, Python SDK, MCP server, hacker-mode console.
+- `examples/` — 6 runnable zero-model agent examples covering backtracking, parallel search, confidential enclaves, multi-tenant cloud nodes, tool-calling LLMs, and MCP configs.
+- `bench/` — 100-task coding benchmark (`bench/agentic/`) and reproducible GPU-vs-host sandbox scale benchmarks (`sandbox_scale_bench.py`, `sandbox_vs_host.py`).
+- `docs/` — [CONFIDENTIAL_AGENTS.md](docs/CONFIDENTIAL_AGENTS.md), [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md), [SECURITY_DEPLOYMENT.md](docs/SECURITY_DEPLOYMENT.md), [QWEN4_SETUP.md](docs/QWEN4_SETUP.md), [RUNNING.md](docs/RUNNING.md), [STATUS.md](docs/STATUS.md).
 
 ## License
 
