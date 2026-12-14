@@ -49,6 +49,7 @@ def create_sandbox_app(gpu_id=0, api_keys=None, ino_cap=4096, data_mib=16, arena
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--gpus", default=None, help="comma-separated GPU IDs (e.g. '0,1,2,3') for multi-GPU pool router")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8820)
     ap.add_argument("--api-keys", default=os.environ.get("GCPU_API_KEYS"),
@@ -63,8 +64,24 @@ def main(argv=None):
     ap.add_argument("--python-slots", type=int, default=1, help="concurrent native GPU python3 slots")
     a = ap.parse_args(argv)
 
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(a.gpu)
     import uvicorn
+    if a.gpus:
+        from multi_gpu_pool import create_multi_gpu_app
+        gpu_list = [int(x.strip()) for x in a.gpus.split(",") if x.strip()]
+        app = create_multi_gpu_app(
+            gpus=gpu_list, api_keys=a.api_keys, data_mib=a.data_mib, arena_mib=a.arena_mib,
+            max_sessions=a.max_sessions, python_cubin=a.python_cubin, python_usr=a.python_usr,
+            python_slots=a.python_slots,
+        )
+        try:
+            print(f"GCPU_SANDBOX_POOL_READY url=http://{a.host}:{a.port} gpus={gpu_list} "
+                  f"python_slots_per_gpu={a.python_slots}", flush=True)
+            uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
+        finally:
+            app.state.multi_gpu_pool.close_all()
+        return
+
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(a.gpu)
     app = create_sandbox_app(gpu_id=0, api_keys=a.api_keys, data_mib=a.data_mib, arena_mib=a.arena_mib,
                              max_total=a.max_sessions, python_cubin=a.python_cubin, python_usr=a.python_usr,
                              python_slots=a.python_slots)

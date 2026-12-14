@@ -507,13 +507,15 @@ def main(argv=None):
     ap.add_argument("--python", default=os.environ.get("GCPU_PYTHON"), metavar="SNAP",
                     help="python3 on the GPU: the zygote snapshot (vm/README.md, 'python3 in agentd'); default $GCPU_PYTHON")
     ap.add_argument("--py-cubin", default=os.environ.get("GCPU_PY_CUBIN"), help="its JIT-compiled kernel (optional)")
-    ap.add_argument("--gpu-only", action="store_true",
-                    help="GPU-only system: boot agentd with --agentd-gpu-only, start no host jail worker, default profile "
-                         "gpu-only. Calls the GPU cannot run get 'not available on this GPU system: <program>'")
+    ap.add_argument("--gpu-only", action="store_true", default=True,
+                    help="GPU-only system (now the default): boot agentd with --agentd-gpu-only, start no host jail worker, "
+                         "default profile gpu-only. Pass --allow-host-jail to opt into host jail escalation.")
+    ap.add_argument("--allow-host-jail", action="store_true",
+                    help="Opt into the bubblewrap host jail worker for non-GPU commands (disables default --gpu-only mode)")
     ap.add_argument("--served-model-name", default=None)
     ap.add_argument("--thinking", action="store_true", help="API default: the model reasons (<think>) before answering")
     ap.add_argument("--default-max-tokens", type=int, default=8192)
-    ap.add_argument("--profile", default="offline", help="default agent policy profile (default/offline/gpu-only)")
+    ap.add_argument("--profile", default="gpu-only", help="default agent policy profile (gpu-only/offline/default)")
     ap.add_argument("--agent-max-new", type=int, default=4096, help="default per-turn token limit of agent tasks")
     ap.add_argument("--encoder", default="official", choices=["official", "compat"],
                     help="prompt encoder: the model's Qwen4 encoder (anti-injection; trust_remote_code from --model) or the "
@@ -522,7 +524,11 @@ def main(argv=None):
     ap.add_argument("--work-dir", default=None, help="where task clones live (removed at exit unless --keep-work)")
     ap.add_argument("--keep-work", action="store_true")
     a = ap.parse_args(argv)
-    if a.gpu_only and a.profile == "offline":
+    if a.allow_host_jail:
+        a.gpu_only = False
+        if a.profile == "gpu-only":
+            a.profile = "offline"
+    elif a.gpu_only and a.profile == "offline":
         a.profile = "gpu-only"
     tag = a.attach or a.shm or ("gcpu_fe_%d" % a.port)
     import tempfile

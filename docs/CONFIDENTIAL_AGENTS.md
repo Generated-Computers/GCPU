@@ -36,7 +36,8 @@ GCPU collapses the inference control plane and the agent's computer into GPU HBM
 
 | Control | Implementation | Live Verification (NVIDIA A100) |
 |---|---|---|
-| **Zero host zero-copy pointers** | `GCPU_CC_EXPLICIT=1` in [core/csrc/engine.cu](../core/csrc/engine.cu) + [sandbox/csrc/sbx_sandbox_gpu.cu](../sandbox/csrc/sbx_sandbox_gpu.cu) | `gcpu_engine_shm == nullptr`; explicit `cudaMemcpyAsync` DMA only (`test_cc_explicit_lane.cu` **5/5 PASS**) |
+| **Zero host zero-copy pointers** | `GCPU_CC_EXPLICIT=1` / `--cc-explicit` in [core/csrc/engine.cu](../core/csrc/engine.cu), [sandbox/csrc/agentd.cu](../sandbox/csrc/agentd.cu), and [sandbox/csrc/sbx_sandbox_gpu.cu](../sandbox/csrc/sbx_sandbox_gpu.cu) | `gcpu_engine_shm == nullptr`, **0 `/dev/shm` files**, explicit `cudaMemcpyAsync` DMA only (`test_cc_explicit_lane.cu` **5/5 PASS**; live 35B full-stack `test_cc_full_stack_llm.py` **5/5 PASS**) |
+| **Full-stack zero-plaintext 35B LLM + `agentd` OS** | HBM-only `agentd` rings + in-GPU X25519/HKDF-SHA256/ChaCha20-Poly1305 gateway ([cc_enclave_api.py](../sandbox/py/frontend/cc_enclave_api.py), [agentd_cc_client.py](../sandbox/py/agentd_cc_client.py)) | Live on **`Qwen4-35B-A3B FP8`** + native GPU Python 3.12 (`bench/cc_full_stack_35b_results.json`): sealed 35B LLM inference in **150 ms**, tamper rejected `403`, autonomous 3-tool GPU financial audit agent in **2.98 s** (**0 host jail calls**, **0 B host plaintext**) |
 | **End-to-end HBM AEAD crypto** | Table-free X25519 (RFC 7748) + HKDF-SHA256 + ChaCha20-Poly1305 (RFC 8439) inside GPU kernels | Official RFC 8439 / RFC 7748 GPU self-test **PASS**; 1-bit tamper rejected (`-13` / `HTTP 403`); replay rejected (`-2` / `HTTP 400`) |
 | **Prompt-injection & jail safety** | Token-ID tool parsing (`allow_special=false`), GPU capability policy, seccomp allow-list host jail | **72/72** red-team attacks blocked (**0 escapes**); **36.6 M** fuzz runs (**36 bugs fixed**, [security_report.md](../sandbox/results/security_report.md)) |
 | **Multi-tenant API & KV isolation** | Constant-time Bearer auth + per-tenant quotas ([auth.py](../sandbox/py/frontend/auth.py)), per-lane KV prefix cache (`GCPU_TENANT_ISOLATION=1`), `/v1/metrics` Prometheus metering | Unauth `401`, cross-tenant read/exec/fork/delete `404`, quota breach `429` (`examples/04_multitenant_cloud_node.py` **PASS**) |
@@ -69,4 +70,7 @@ python3 examples/04_multitenant_cloud_node.py --gpu 0
 
 # Core LLM resident CUDA graph in GCPU_CC_EXPLICIT=1 mode (zero cudaHostRegisterMapped)
 make test-core-cc GPU=0
+
+# Full-stack zero-plaintext 35B LLM + agentd + native GPU Python E2E proof (zero /dev/shm, zero host plaintext)
+python3 sandbox/tests/test_cc_full_stack_llm.py --gpu 0 --json-out bench/cc_full_stack_35b_results.json
 ```

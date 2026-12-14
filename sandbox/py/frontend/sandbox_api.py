@@ -4,6 +4,7 @@ Wraps sandbox/csrc/libsbx_sandbox_gpu.so behind a clean thread-safe Python servi
 mounted by BOTH standalone `gcpu_sandbox_serve.py` (works on any NVIDIA GPU with zero model weights)
 and full `gcpu_serve.py` (co-located with the LLM).
 """
+import asyncio
 import base64
 import ctypes
 import os
@@ -103,7 +104,18 @@ class SandboxService:
         self.selftest_ok = (self.lib.L.sbx_cc_selftest() == 0)
         cubin = python_cubin or os.environ.get("AGENTD_PYTHON_NATIVE")
         usr = python_usr or os.environ.get("AGENTD_NPY_USR")
+        if not (cubin and usr):
+            # Auto-discover locally built native nvptx64 CPython cubin + /usr tree (retires rvvm emulator)
+            repo_root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+            for c_cand, u_cand in (
+                (os.path.join(repo_root, "sandbox", "data", "python_sql.cubin"), os.path.join(repo_root, "sandbox", "data", "npy_usr")),
+                (os.path.join(repo_root, "vm", "native", "out", "python_sql.cubin"), os.path.join(repo_root, "vm", "native", "fsroot", "usr")),
+            ):
+                if os.path.isfile(c_cand) and os.path.isdir(u_cand):
+                    cubin, usr = c_cand, u_cand
+                    break
         self.python_enabled = False
+        self.python_slots = 0
         if cubin and usr:
             prc = self.lib.L.sbx_gpu_init_python(
                 cubin.encode("utf-8"), usr.encode("utf-8"), int(python_slots), int(python_budget)
@@ -111,6 +123,7 @@ class SandboxService:
             if prc != 0:
                 raise RuntimeError(f"sbx_gpu_init_python({cubin!r}, {usr!r}) failed: {prc}")
             self.python_enabled = (self.lib.L.sbx_gpu_python_enabled() == 1)
+            self.python_slots = int(python_slots) if self.python_enabled else 0
         self.sessions = {}
         self.usage = {}  # tenant -> dict(sessions_created, forks, execs, sealed_execs, gpu_ms, aead_rejects)
         self.started_at = time.time()
@@ -492,9 +505,9 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
         body = await request.json() if (await request.body()) else {}
         try:
             if body.get("fork_from"):
-                rec = svc.fork(p.tenant, body["fork_from"], max_sessions=p.max_sessions)
+                rec = await asyncio.to_thread(svc.fork, p.tenant, body["fork_from"], p.max_sessions)
             else:
-                rec = svc.create(p.tenant, files=body.get("files"), max_sessions=p.max_sessions)
+                rec = await asyncio.to_thread(svc.create, p.tenant, body.get("files"), p.max_sessions)
         except SandboxError as ex:
             return err(ex.code, str(ex))
         return JSONResponse(
@@ -508,7 +521,7 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
         if p is None:
             return err(401, "missing or invalid API key")
         try:
-            rec = svc.fork(p.tenant, sid, max_sessions=p.max_sessions)
+            rec = await asyncio.to_thread(svc.fork, p.tenant, sid, p.max_sessions)
         except SandboxError as ex:
             return err(ex.code, str(ex))
         return JSONResponse(
@@ -527,7 +540,7 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
             return err(400, "missing 'command'")
         try:
             rec = svc.get(p.tenant, sid, admin=p.admin)
-            return svc.exec(rec, cmd)
+            return await asyncio.to_thread(svc.exec, rec, cmd)
         except SandboxError as ex:
             return err(ex.code, str(ex))
 
@@ -538,7 +551,7 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
             return err(401, "missing or invalid API key")
         try:
             rec = svc.get(p.tenant, sid, admin=p.admin)
-            files = svc.export_files(rec)
+            files = await asyncio.to_thread(svc.export_files, rec)
             return {"files": {k: v.decode("utf-8", "replace") for k, v in sorted(files.items())}}
         except SandboxError as ex:
             return err(ex.code, str(ex))
@@ -557,8 +570,10 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
                 return err(400, "missing 'files' dict or ('path', 'content')")
         try:
             rec = svc.get(p.tenant, sid, admin=p.admin)
-            for path, content in files.items():
-                svc.put_file(rec, path, content)
+            def _put_all():
+                for path, content in files.items():
+                    svc.put_file(rec, path, content)
+            await asyncio.to_thread(_put_all)
             return {"ok": True, "count": len(files)}
         except SandboxError as ex:
             return err(ex.code, str(ex))
@@ -570,7 +585,7 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
             return err(401, "missing or invalid API key")
         try:
             rec = svc.get(p.tenant, sid, admin=p.admin)
-            d = svc.diff(rec)
+            d = await asyncio.to_thread(svc.diff, rec)
         except SandboxError as ex:
             return err(ex.code, str(ex))
         return d if format == "json" else PlainTextResponse(d["diff"], media_type="text/x-diff")
@@ -583,7 +598,7 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
         body = await request.json()
         try:
             rec = svc.get(p.tenant, sid, admin=p.admin)
-            return svc.cc_handshake(rec, body["client_pub_b64"])
+            return await asyncio.to_thread(svc.cc_handshake, rec, body["client_pub_b64"])
         except (SandboxError, KeyError) as ex:
             return err(getattr(ex, "code", 400), str(ex))
 
@@ -595,7 +610,7 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
         body = await request.json()
         try:
             rec = svc.get(p.tenant, sid, admin=p.admin)
-            return svc.cc_put_sealed(rec, body["seq"], body["ct_b64"], body["tag_b64"])
+            return await asyncio.to_thread(svc.cc_put_sealed, rec, body["seq"], body["ct_b64"], body["tag_b64"])
         except (SandboxError, KeyError) as ex:
             return err(getattr(ex, "code", 400), str(ex))
 
@@ -607,7 +622,7 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
         body = await request.json()
         try:
             rec = svc.get(p.tenant, sid, admin=p.admin)
-            return svc.cc_exec_sealed(rec, body["seq"], body["ct_b64"], body["tag_b64"])
+            return await asyncio.to_thread(svc.cc_exec_sealed, rec, body["seq"], body["ct_b64"], body["tag_b64"])
         except (SandboxError, KeyError) as ex:
             return err(getattr(ex, "code", 400), str(ex))
 
@@ -619,7 +634,7 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
         body = await request.json()
         try:
             rec = svc.get(p.tenant, sid, admin=p.admin)
-            return svc.cc_read_sealed(rec, body["seq"], body["ct_b64"], body["tag_b64"])
+            return await asyncio.to_thread(svc.cc_read_sealed, rec, body["seq"], body["ct_b64"], body["tag_b64"])
         except (SandboxError, KeyError) as ex:
             return err(getattr(ex, "code", 400), str(ex))
 
@@ -629,7 +644,7 @@ def mount_sandbox_routes(app, svc: SandboxService, auth, gpu_index=0):
         if p is None:
             return err(401, "missing or invalid API key")
         try:
-            svc.destroy(p.tenant, sid, admin=p.admin)
+            await asyncio.to_thread(svc.destroy, p.tenant, sid, p.admin)
         except SandboxError as ex:
             return err(ex.code, str(ex))
         return {"id": sid, "deleted": True}

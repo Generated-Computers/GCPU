@@ -1,0 +1,65 @@
+{
+  "gpus": [
+    3,
+    4,
+    5,
+    6
+  ],
+  "gpu_count": 4,
+  "slots_per_gpu": 8,
+  "total_python_slots": 32,
+  "boot_s": 15.59,
+  "encrypted_python_jobs": 320,
+  "encrypted_python_s": 2.398,
+  "encrypted_python_jobs_per_sec": 133.5,
+  "shell_turns": 4000,
+  "shell_turns_s": 2.281,
+  "shell_turns_per_sec": 1753.8,
+  "node_metrics_totals": {
+    "active_sessions": 0,
+    "sessions_created": 384,
+    "forks": 0,
+    "execs": 4000,
+    "sealed_execs": 352,
+    "gpu_ms": 44549.6871,
+    "aead_rejects": 0
+  },
+  "per_gpu_metrics": {
+    "gpu_3": {
+      "active_sessions": 0,
+      "sessions_created": 96,
+      "forks": 0,
+      "execs": 1000,
+      "sealed_execs": 88,
+      "gpu_ms": 11215.834,
+      "aead_rejects": 0
+    },
+    "gpu_4": {
+      "active_sessions": 0,
+      "sessions_created": 96,
+      "forks": 0,
+      "execs": 1000,
+      "sealed_execs": 88,
+      "gpu_ms": 11123.3268,
+      "aead_rejects": 0
+    },
+    "gpu_5": {
+      "active_sessions": 0,
+      "sessions_created": 96,
+      "forks": 0,
+      "execs": 1000,
+      "sealed_execs": 88,
+      "gpu_ms": 11127.7629,
+      "aead_rejects": 0
+    },
+    "gpu_6": {
+      "active_sessions": 0,
+      "sessions_created": 96,
+      "forks": 0,
+      "execs": 1000,
+      "sealed_execs": 88,
+      "gpu_ms": 11082.7634,
+      "aead_rejects": 0
+    }
+  }
+}

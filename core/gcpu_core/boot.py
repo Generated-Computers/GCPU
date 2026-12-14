@@ -114,6 +114,13 @@ def main(argv=None):
     ap.add_argument("--agentd-gpu-only", action="store_true",
                     help="agentd: GPU-only system. No host jail or network exists: every task is GPU-only whatever its "
                          "profile, and a call the GPU cannot run returns 'not available on this GPU system: <program>'")
+    ap.add_argument("--cc-explicit", action="store_true",
+                    help="Confidential Computing explicit-DMA mode: zero /dev/shm and zero cudaHostRegisterMapped; "
+                         "engine + agentd rings live solely in GPU HBM behind X25519 + ChaCha20-Poly1305 gateways")
+    ap.add_argument("--cc-http-port", type=int, default=0,
+                    help="With --cc-explicit: serve sealed HTTP enclave gateway (/v1/cc/*) on 127.0.0.1:<port>")
+    ap.add_argument("--cc-api-keys", default=None,
+                    help="With --cc-http-port: API keys spec for multi-tenant Bearer auth")
     ap.add_argument("--rank", type=int, default=0, help=argparse.SUPPRESS)       # set for ranks > 0 by rank 0
     ap.add_argument("--dist-init", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -121,6 +128,12 @@ def main(argv=None):
         os.environ["GCPU_KV_BLOCK"] = str(a.kv_block)    # read by the vllm32 adapter when it builds vLLM's config
     if a.tenant_isolation:
         os.environ["GCPU_TENANT_ISOLATION"] = "1"     # read by the engine library when it builds the system
+    cc_explicit = bool(a.cc_explicit or int(os.environ.get("GCPU_CC_EXPLICIT", "0")))
+    if cc_explicit:
+        os.environ["GCPU_CC_EXPLICIT"] = "1"
+        os.environ["AGENTD_CC_EXPLICIT"] = "1"
+        os.environ["AGENTD_GPU_ONLY"] = "1"
+        a.agentd_gpu_only = True
     if (a.tp > 1 or a.spec_ngram or a.spec_draft) and a.adapter not in ("vllm", "vllm32"):
         raise SystemExit("--tp and speculative decoding need the vllm adapter")
     if sum(map(bool, (a.spec_ngram, a.spec_draft, a.spec_mtp))) > 1:
@@ -131,7 +144,8 @@ def main(argv=None):
     t0 = time.time()
     followers = []
     if a.rank == 0:
-        claim_shm(a.shm)
+        if not cc_explicit:
+            claim_shm(a.shm)
         if a.tp > 1:                                    # start ranks 1..tp-1: same arguments, their own rank
             import subprocess
             from .adapters.vllm import _dist_init_method
@@ -230,6 +244,8 @@ def main(argv=None):
         import ctypes as _ct
         eng.L.gcpu_engine_shm.restype = _ct.c_void_p
         eng.L.gcpu_engine_shm.argtypes = [_ct.c_void_p]
+        eng.L.gcpu_engine_dshm.restype = _ct.c_void_p
+        eng.L.gcpu_engine_dshm.argtypes = [_ct.c_void_p]
         tokp = a.agentd_tok or os.path.join(os.path.dirname(sbx), "data", "qwen4.sbxt")
         # allocations and copies first: once the resident loop runs, they would wait for an idle device
         if a.agentd_workers:
@@ -242,7 +258,8 @@ def main(argv=None):
             os.environ["AGENTD_PY_CUBIN"] = a.agentd_py_cubin
         if a.agentd_py_slots:
             os.environ["AGENTD_PY_SLOTS"] = str(a.agentd_py_slots)
-        agentd = agentd_host.prepare(eng.L.gcpu_engine_shm(eng.h), a.agentd_shm or (a.shm + "-agentd"), tokp, a.agentd,
+        eng_ptr = eng.L.gcpu_engine_dshm(eng.h) if cc_explicit else eng.L.gcpu_engine_shm(eng.h)
+        agentd = agentd_host.prepare(eng_ptr, a.agentd_shm or (a.shm + "-agentd"), tokp, a.agentd,
                                      think=a.agentd_think, ino=a.agentd_inodes, data=a.agentd_data_mib << 20,
                                      arena=a.agentd_arena_mib << 20)
     if agentd and not a.agentd_separate:
@@ -269,18 +286,41 @@ def main(argv=None):
                 spec_k=a.spec_k if a.spec_draft else a.spec_mtp, verify_sizes=ver,
                 attn_backend=getattr(ad, "backend", getattr(ad, "attn", None)), load_s=round(t_load - t0, 1), capture_s=round(t_cap - t_load, 1),
                 instantiate_s=round(t_inst - t_cap, 1), gpu_mem_gib=round(torch.cuda.memory_reserved() / 2**30, 1),
-                agentd=(dict(shm=a.agentd_shm or (a.shm + "-agentd"), agents=a.agentd, lane=agentd[2], gpu_only=bool(a.agentd_gpu_only),
-                             python=os.environ.get("AGENTD_PYTHON"))
-                        if agentd else None))
+                agentd=(dict(shm=None if cc_explicit else (a.agentd_shm or (a.shm + "-agentd")),
+                             agents=a.agentd, lane=agentd[2], gpu_only=bool(a.agentd_gpu_only),
+                             cc_explicit=cc_explicit, python=os.environ.get("AGENTD_PYTHON"))
+                        if agentd else None),
+                cc_explicit=cc_explicit,
+                cc_http_port=a.cc_http_port if (cc_explicit and a.cc_http_port) else None)
+    if cc_explicit and a.cc_http_port:
+        import threading as _th
+        import uvicorn as _uv
+        _fe = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "sandbox", "py", "frontend")
+        if _fe not in sys.path:
+            sys.path.insert(0, _fe)
+        from cc_enclave_api import create_cc_enclave_app
+        _cc_app = create_cc_enclave_app(
+            eng.L, eng.h,
+            agentd_lib=(agentd[0] if agentd else None),
+            agentd_handle=(agentd[1] if agentd else None),
+            api_keys=a.cc_api_keys,
+            gpu_index=0,
+            model_name=os.path.basename(a.model.rstrip("/")),
+        )
+        _th.Thread(
+            target=lambda: _uv.run(_cc_app, host="127.0.0.1", port=a.cc_http_port, log_level="warning"),
+            daemon=True,
+        ).start()
     print(json.dumps(info), flush=True)
-    info_path = "/dev/shm/%s.info.json" % a.shm              # for the console and other observers (owner only)
-    try:
-        with open(os.open(info_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump(dict(info, gpu=os.environ.get("CUDA_VISIBLE_DEVICES", ""), prompt_cache=a.prompt_cache,
-                           kv_block=a.kv_block, t_ready=time.time(),
-                           cpu_at_ready=sum(os.times()[:2])), f)
-    except OSError:
-        info_path = None
+    info_path = None if cc_explicit else ("/dev/shm/%s.info.json" % a.shm)
+    if info_path:
+        try:
+            with open(os.open(info_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump(dict(info, gpu=os.environ.get("CUDA_VISIBLE_DEVICES", ""), prompt_cache=a.prompt_cache,
+                               kv_block=a.kv_block, t_ready=time.time(),
+                               cpu_at_ready=sum(os.times()[:2])), f)
+        except OSError:
+            info_path = None
 
     # park: no work per request/token. Wake rarely only to notice that the loop has stopped.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -312,14 +352,14 @@ def main(argv=None):
     for f in followers:
         f.wait(timeout=60)
     print(json.dumps(dict(event="STOPPED", pid=os.getpid())), flush=True)
-    eng.destroy(unlink=True)
-    for p_ in (info_path, "/dev/shm/%s.frontend.json" % a.shm):
+    eng.destroy(unlink=not cc_explicit)
+    for p_ in (info_path, None if cc_explicit else ("/dev/shm/%s.frontend.json" % a.shm)):
         if p_:
             try:
                 os.unlink(p_)
             except OSError:
                 pass
-    if agentd:                                           # the agentd region goes with the system
+    if agentd and not cc_explicit:                                           # the agentd region goes with the system
         try:
             os.unlink("/dev/shm/" + (a.agentd_shm or (a.shm + "-agentd")))
         except OSError:

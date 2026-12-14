@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -176,11 +177,14 @@ struct GpuSession {
     std::mutex mu;
 };
 
+constexpr uint32_t kExecStreams = 8; // fixed pool of non-blocking streams for true multi-slot GPU parallelism
 std::mutex g_init_mu;
 bool g_inited = false;
 bool g_py_inited = false;
 NetRng *g_drbg_dev = nullptr;
 cudaStream_t g_util_stream = nullptr;
+cudaStream_t g_exec_streams[kExecStreams] = {};
+std::atomic<uint32_t> g_stream_rr{0};
 
 __device__ __forceinline__ uint64_t now_ns() {
     uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t;
@@ -534,9 +538,9 @@ GpuSession *alloc_session_mem(uint32_t ino_cap, uint64_t data_cap, uint64_t aren
     auto *s = new GpuSession();
     memset(&s->dev, 0, sizeof(GpuSession) - sizeof(std::mutex));
     s->ino_cap = ino_cap; s->data_cap = data_cap; s->arena_cap = arena_cap;
-    // Reuse a dedicated non-blocking worker stream (avoids CUDA hardware work-queue hash collision
-    // against persistent gcpu_serve when >32 sessions are active simultaneously).
-    s->stream = g_util_stream;
+    // Assign from fixed pool of kExecStreams non-blocking streams: enables true multi-slot hardware
+    // parallelism across up to 8 concurrent sessions without ever exceeding CUDA_DEVICE_MAX_CONNECTIONS (32).
+    s->stream = g_exec_streams[g_stream_rr.fetch_add(1, std::memory_order_relaxed) % kExecStreams];
     size_t vbytes = vfs_slab_bytes(ino_cap, data_cap);
     if (cudaMallocAsync(&s->dev, sizeof(GpuSessionDev), s->stream) != cudaSuccess ||
         cudaMallocAsync(&s->vfs_slab, vbytes, s->stream) != cudaSuccess ||
@@ -691,6 +695,9 @@ __device__ __noinline__ int sbx_gpu_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO
 extern "C" int sbx_gpu_init(int gpu_id) {
     std::lock_guard<std::mutex> lk(g_init_mu);
     if (g_inited) return 0;
+    // Ensure 32 hardware work queues before primary CUDA context creation so kExecStreams (8) + up to 16
+    // persistent native nvptx64 Python slots NEVER hash-collide on a shared hardware queue.
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
     if (gpu_id >= 0 && cudaSetDevice(gpu_id) != cudaSuccess) return -1;
     if (cudaDeviceSetLimit(cudaLimitStackSize, 8192) != cudaSuccess) return -2;
     {
@@ -703,6 +710,9 @@ extern "C" int sbx_gpu_init(int gpu_id) {
         }
     }
     if (cudaStreamCreateWithFlags(&g_util_stream, cudaStreamNonBlocking) != cudaSuccess) return -5;
+    for (uint32_t i = 0; i < kExecStreams; i++) {
+        if (cudaStreamCreateWithFlags(&g_exec_streams[i], cudaStreamNonBlocking) != cudaSuccess) return -5;
+    }
     uint8_t seed[32];
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd < 0 || read(fd, seed, 32) != 32) { if (fd >= 0) close(fd); return -3; }

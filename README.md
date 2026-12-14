@@ -114,7 +114,7 @@ until something changes, so it takes **~15 µs** and copies nothing. An agent ca
 or try many fixes at once.
 
 - **1,000 isolated tool turns:** 0.72 s, compared with 94 s with `bwrap` (**130×**)
-- **128 branches**, each forked, patched, tested and diffed: 0.33 s, compared with 24.4 s (**73.5×**)
+- **128 branches**, each forked, patched, tested and diffed: 0.72 s, compared with 14.0 s (**19×**)
 
 See it without model weights: `python3 examples/01_backtracking_coding_agent.py --gpu 0`
 
@@ -207,8 +207,8 @@ All numbers were measured on an NVIDIA A100-SXM4-80GB with the GCPU boot process
 | First token with a warm prompt cache | **54–58 ms** | GCPU cold: 186–214 ms | `core/tests/prompt_cache.py` |
 | CPU used while serving | **0.00 cores** at 2,471 tok/s | vLLM: 1.49 cores | `core/tests/cpu_flat.py` |
 | 1,000 isolated tool turns | **0.72 s** | `bwrap`: 94.0 s | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
-| 128-branch patch and verify | **0.33 s** | `bwrap`: 24.4 s | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
-| 100-task coding benchmark | **72 / 100** | vLLM + host loop: 66.3 | [bench/agentic/REPORT.md](bench/agentic/REPORT.md) |
+| 128-branch patch and verify | **0.72 s** | `bwrap`: 14.0 s | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
+| 100-task coding benchmark | **88 / 100** | vLLM + host loop: 66.3 | [bench/agentic/REPORT.md](bench/agentic/REPORT.md) |
 | Output matches vLLM | **64/64** token-identical | 4 models | `core/tests/acceptance.py` |
 | Red-team attacks | **72/72** blocked, 0 escapes | | [security_report.md](sandbox/results/security_report.md) |
 
@@ -253,11 +253,11 @@ of server CPU.
 <details>
 <summary><b>Sandbox, branching and enclave benchmarks</b></summary>
 
-- **128-branch patch matrix** (500-file, 3.9 MiB repo; fork → patch → verify → diff): **0.33 s** vs. **24.36 s** with
+- **128-branch patch matrix** (500-file, 3.9 MiB repo; fork → patch → verify → diff): **0.72 s** vs. **14.04 s** with
   `bwrap` + `copytree`. Forking alone is **381.7×** faster than `git worktree`.
 - **1,000 isolated tool turns:** **0.72 s** in plain mode and **0.78 s** encrypted, vs. **93.96 s** with `bwrap`.
 - **100 encrypted Python 3.12 + SQLite enclaves** (create → key exchange → sealed put → compute → sealed read → wipe, 0 B of plaintext on the host):
-  **12.77 s** vs. **12.03 s** for unencrypted host `bwrap`.
+  **1.73 s** vs. **17.90 s** for unencrypted host `bwrap` (**6.11 s** with 8 CPUs).
 - **Native CPython 3.12 on the GPU** (`nvptx64`, no emulator): `unittest` runs in **0.143 s**, down from 2.1 s, and
   output matches native CPython on **70/74** benchmark repos.
 - **K-way search:** 12 hard tasks × 4 branches share one KV prefix cache. **9/12** pass, and losing branches are cancelled early.

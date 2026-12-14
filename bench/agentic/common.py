@@ -66,7 +66,16 @@ def task_names(only=None):
                     os.path.exists(os.path.join(TASKS, n, "prompt.md"))),
                    key=lambda n: (int(n.split("_")[0]) if n.split("_")[0].isdigit() else 10**9, n))   # 9 < 10 < 100
     if only:
-        want = [w for w in only.split(",") if w]
+        want = []
+        for w in only.split(","):
+            w = w.strip()
+            if not w:
+                continue
+            if "-" in w and all(x.isdigit() for x in w.split("-", 1)):
+                lo, hi = map(int, w.split("-", 1))
+                want.extend(f"{i:02d}" for i in range(lo, hi + 1))
+            else:
+                want.append(w)
         names = [n for n in names if any(n == w or n.startswith(w + "_") or n.split("_")[0] == w for w in want)]
     return names
 

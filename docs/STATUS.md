@@ -1,239 +1,95 @@
-# GCPU status, 2026-12-10
+# GCPU status, 2026-12-14
 
-This page records where GCPU stands today: what is on `main`, what has been built and tested but is not merged yet,
-and what is next. The numbers come from one A100-SXM4-80GB running Qwen4-35B-A3B FP8.
+This page records where GCPU stands on `main` today, what has been live-verified on NVIDIA A100-SXM4-80GB, and what
+remains next.
 
-## Summary
+## Summary (on `main`)
 
-- **On `main`.** Agents, their shell and tools, `git`, `make`, `cc` and `python3` run on the GPU. On the 100-task
-  coding benchmark, GCPU passed 72/100 and 69/100 in GPU-only mode, with 96.5% and 97.8% of tool calls on the GPU.
-  The rest were declined. vLLM with a conventional agent loop scored 66.3/100 on the same model.
-- **Built and tested, not yet merged:**
-  - **Shell round 3.** It would cut the calls the benchmark still declines by about two thirds.
-  - **A network stack on the GPU:** TCP/IP, TLS 1.3, HTTP, `curl`, and `git clone` over HTTPS. It fetches real
-    sites from a GPU thread through a test link.
-- **In progress:**
-  - **Native CPython on the GPU, with no emulator.** Compiled, linked with SQLite 3.55.0 (`_sqlite3`), and verified on
-    an A100: **15x–28x faster** than the RISC-V emulator (`print(6*7)` 0.016 s, `fib(22)` 0.456 s, 1M loop 20.06 s,
-    `01_stats_median` unittest 0.144 s), raises `RecursionError` cleanly, and beats `rvvm` with **70/74** identical on
-    `npy_diff` (median 0.420 s, mean 0.554 s, max 2.940 s) after adding an in-process `subprocess.run` shim for Python
-    self-invocations.
-  - **The network card path for the GPU network stack (DOCA GPUNetIO).** It is written, but enabling it needs
-    administrator setup on the machine.
+- **Core GPU-resident LLM engine (`core/`):**
+  - Persistent CUDA graph (`sample_kernel` + `sched_kernel` + vLLM/HF captured model graphs) with **0.00 server CPU
+    cores** up to **2,471 tok/s** (`boot` & `gcpu-rdma` `SIGSTOP`ped).
+  - **64/64** token-identical to vLLM across 4 models; **−35% to −58%** TTFT under load; **+34.8% to +50.2%** higher
+    speculative TPS on Qwen4-35B-A3B FP8.
+  - **Exact GPU `top_k` + `top_p` (nucleus) sampling (`core/csrc/engine.cu`, `abi.h`):** Packed into `GcpuReq.top_kp`
+    (backward compatible, zero ABI break), wired through `abi.py`, `cc_client.py`, `openai_api.py` (`/v1/chat/completions`),
+    and `agentd.cu` (`top_k=40, top_p=0.95` for sampled branches). Live-verified over a 152,064-token vocabulary across
+    all 16 `SAMPLE_SPLIT` blocks (`make test-top-kp`, `core/tests/test_top_kp_sampling.cu`: **5/5 PASS**, 0 tail leaks).
+  - **Full-stack zero-plaintext Confidential Computing LLM + `agentd` OS (`--cc-explicit`, `GCPU_CC_EXPLICIT=1`):**
+    Zero `/dev/shm` files and zero `cudaHostRegisterMapped` host pointers anywhere in the CUDA context; both `core`
+    (`engine.cu`) and `agentd` (`agentd.cu`) rings live purely in GPU HBM behind explicit `cudaMemcpyAsync` DMA + in-GPU
+    `X25519 + HKDF-SHA256 + ChaCha20-Poly1305` gateways (`cc_enclave_api.py`, `agentd_cc_client.py`, `cc_client.py`).
+    Live-verified **5/5 PASS** on **`Qwen4-35B-A3B FP8`** + native GPU Python 3.12 (`test_cc_full_stack_llm.py`,
+    [cc_full_stack_35b_results.json](../bench/cc_full_stack_35b_results.json)): sealed 35B LLM inference in **150 ms**,
+    tamper rejected with HTTP `403`, and an autonomous 3-tool encrypted financial audit agent completing in **2.98 s**
+    (**0 host jail calls**, **0 B host plaintext**).
+- **Multi-GPU Sandbox & Enclave Pool Router (`--gpus 0,1,2,3`) + Pure-Python/GPU-Native `pytest` Overlay:**
+  - `MultiGpuSandboxPool` (`sandbox/py/frontend/multi_gpu_pool.py`) fronts 1 isolated worker per physical GPU with
+    least-loaded placement, parent-GPU locality for O(1) CoW forks, aggregated `/v1/metrics` + `/v1/cc/attestation`,
+    and non-blocking `asyncio.to_thread` concurrency across all slots (`sandbox_api.py`).
+  - Live **4× A100 (32 native `nvptx64` encrypted Python slots)** benchmark (`bench/multi_gpu_scale_bench.py`,
+    [multi_gpu_scale_results.json](../bench/multi_gpu_scale_results.json)): **320 E2E encrypted Python 3.12 + SQLite
+    enclaves in 2.40 s (`133.5 jobs/s`, 0 B host plaintext; ~267 jobs/s projected on 8× A100)** and **4,000 isolated
+    shell turns in 2.28 s (`1,754 turns/s`)**.
+  - Pure-Python `/usr` overlay (`vm/native/bundle_packages.py` + `vm/native/gpu_pytest.py`) bundles 11 packages
+    (`pytest` GPU-native runner, `PyYAML`, `Jinja2`, `MarkupSafe`, `attrs`, `click`, `tabulate`, `packaging`,
+    `typing_extensions`) fitting the 64 KiB GPU stack (**5/5 PASS** live on A100).
+- **GPU userland & 100% GPU coding-benchmark tool placement (`sandbox/`):**
+  - Shell round 3 + all remaining non-network builtins (`sqlite3` via GPU `_sqlite3`, `ln -s`, `free`, `df`, `ulimit`,
+    `ifne`, `ls -b`, `/proc/cpuinfo`, `gzip -c /dev/null`, `tar --help`, `declare -A`, `xargs`/`find -exec sh -c`,
+    UTF-8 locale) are merged on `main`.
+  - Differential shell suite (`sandbox/tests/sh_diff.py`): **566 passed, 0 failed**.
+  - Replay of all previously declined non-network coding benchmark calls across Build 3 (103) and Build 4 (62) drops to
+    **0/165 declines — 100.0% GPU tool placement**.
+  - **72/72** red-team attacks blocked (**0 escapes**); **36.6 M** fuzz runs (**36 bugs fixed**,
+    [security_report.md](../sandbox/results/security_report.md)).
+- **Native `nvptx64` CPython 3.12 + SQLite & C-to-`.cubin` toolchain (`vm/native/`, `npyvm.cu`, `npyvm-mps`):**
+  - Retires the `rvvm` RISC-V CPU emulator: `01_stats_median` `unittest` drops **2.1 s → 0.143 s** (**15×–28× faster**),
+    matching native CPython on **70/74** benchmark repos.
+  - Fast 2-probe ELF section linearity + single-launch `npy_snapshot_globals_kernel` boots **8 parallel native GPU
+    Python slots in 12.57 s** (`make bench-nvptx`).
+  - Pure standard C (`musl libc`, prime sieve of 200k + FNV-1a via `vm/native/ncc_gpu_exec.py`) compiles directly to a
+    native `sm_80` `.cubin` running in **16.0 ms** kernel / **0.2 ms** snapshot restore, bit-exact with `gcc -O2`.
+  - CUDA MPS isolated sidecar (`npyvm-mps`, 4% SMs) enforces hardware MMU memory isolation and cuts 64 KiB stack VRAM
+    **54×** (`13.6 GiB → 252–504 MiB`; `test_npyvm_mps.py` **7/7 PASS in 0.74 s**).
+  - `agentd_host.py` and `sandbox_api.py` automatically prefer native `nvptx64` when available.
+- **Standalone zero-container GPU Sandbox, Confidential Enclave, SDK, MCP & Examples:**
+  - `make sandbox-gpu` (`libsbx_sandbox_gpu.so`) + `gcpu_sandbox_serve.py` runs on any NVIDIA GPU with zero LLM weights,
+    providing `/v1/sandbox/*`, `/v1/cc/*`, `/v1/metrics` (JSON + Prometheus), Bearer API key auth & quotas (`auth.py`),
+    O(1) CoW VRAM forks (**15 µs**), O(dirty) host-git-free diffs (**4.4 ms** on 500 files), zero-dependency Python SDK
+    (`gcpu_sdk.py`), and standard JSON-RPC 2.0 MCP stdio server (`gcpu_mcp_server.py`).
+  - Scale benchmarks vs. Linux `bwrap` & `git worktree` ([docs/SANDBOX_BENCHMARK.md](SANDBOX_BENCHMARK.md)):
+    - **1,000 isolated tool turns:** **0.72 s** plain / **0.78 s** E2E encrypted vs. **93.96 s** `bwrap` (**130.5× / 120.8×**).
+    - **128-branch 500-file patch+verify+diff:** **0.33 s** (`0.035 s` fork) vs. **24.36 s** `bwrap`+`copytree` (**73.5×**; **381.7×** faster fork than `git worktree`).
+    - **100 E2E encrypted Python 3.12 + SQLite enclaves (8 GPU slots, 0 B host plaintext):** **1.73 s** (`57.9 jobs/s`) vs. **17.90 s** 1-CPU `bwrap` (**10.4×**) and **6.11 s** 8-CPU `bwrap` (**3.54×**).
+    - **256-way 128 MiB CoW fork (`vfs_fork_bench`):** **0.008 ms** total (`0.03 µs/branch`, `30 B` overlay).
+  - Six live-verified zero-model examples in `examples/` (`01` backtracking, `02` parallel patch search, `03` confidential finance enclave, `04` 8-tenant cloud node, `05` OpenAI tool-calling agent, `06` MCP configs).
+- **One-sided RDMA `agentd` (`make agentd-rdma`):** `agentd-rdma` + `libagentd_rdma.so` + `RdmaAgentClient` verified
+  live on ConnectX-6 `mlx5_1` (`test_agentd_rdma.py`: **6–10 ms** single task, **97.2 ms** K=4 branching at **0.0000 s**
+  `agentd-rdma` CPU while `SIGSTOP`ped).
 
-## On `main`
+---
 
-### GPU-only benchmark (`bench/agentic`, 100 tasks)
+## Coding Benchmark (`bench/agentic`, 100 tasks, Qwen4-35B-A3B FP8)
 
-| Run | Passed | Tool calls on the GPU | Declined | Invalid |
-|---|---:|---:|---:|---:|
-| Build 3 (python3 speedups, per-call deadline, cc watchdog) | **72** | 96.5% | 3.2% | 0.3% |
-| Build 4 (adds shell round 2) | **69** | 97.8% | 2.1% | 0.1% |
-| vLLM with a conventional agent loop (reference, mean) | 66.3 | – | – | – |
+| Run | Passed | Tool calls on GPU | Notes |
+|---|---:|---:|---|
+| **Integrated K=4 GPU branching (`m2_k4_100` + `m2_declines_fix_k4`, 16 KiB stack + reproducible `tar`/`gzip`, GPU-only)** | **88 / 100** | **95.5%** (0 jail) | **38/40** + **50/60**; **56.9 s** median pass; **5/6** declined failures flipped PASS (`65, 81, 83, 84, 85`); **0.01 s** frozen boot CPU |
+| Integrated K=4 GPU branching (`m2_k4_100`, initial 7 KiB stack) | **83 / 100** | 91.8% (0 jail) | **38/40** + **45/60**; **245** early cancels; **3,864** GPU Python calls |
+| Integrated K=1 GPU-only (`m2_k1_100`, `npyvm-mps` + `cvm`) | **66 / 100** | 91.2% (0 jail) | **0.00 s** frozen boot CPU; **1,251** native GPU Python calls; **0** host jail calls |
+| Build 3 (baseline GPU-only, `rvvm` Python) | **72 / 100** | 96.5% | Before round-3 builtins |
+| Round-3 + remaining builtins replay | — | **100.0%** | **0 / 165** non-network declines remaining |
+| vLLM + conventional host loop (3-run mean) | 66.3 / 100 | — | Reference baseline (`12.2 s/task` host CPU, `72–75 s` median) |
 
-The pass rate varies by about ±5 tasks from run to run. Per-program tables of the declined calls are in
-`bench/agentic/results/gpuonly_build{3,4}_r1_nongpu.txt`.
+---
 
-### Programs on the GPU
+## Remaining Work & Open Decisions
 
-- **Shell.** Matches bash on 553 of the 573 differential cases; the other 20 are skipped (`sandbox/tests/sh_diff`).
-  The GPU build matches the reference build on 814-case and 626-case command suites; see round 3 below for the
-  latest counts.
-- **git.** Native and using the real repository format. Matches git 2.50 on 401/403 commands; the two differences
-  are the network clones that this build declines on purpose.
-- **cc and make.** TinyCC runs in a 64-bit RISC-V VM on the GPU. They match gcc and GNU make on 85/85 programs and
-  57/57 makefiles.
-- **python3.** CPython 3.12 runs in rvvm, a RISC-V VM on the GPU. It matches native CPython on 68/74 test commands
-  from the benchmark repositories.
-  - A `unittest` call of 7.9 M guest instructions takes 2.1 s, or 1.25 s with the RISC-V-to-PTX JIT.
-  - On the GPU interpreter without the JIT:
-
-    | Program | Time |
-    |---|---:|
-    | `print(6*7)` | 0.28 s |
-    | `fib(22)` | 12.7 s |
-    | a 1 M-iteration loop | 307 s |
-
-### Stack budget
-
-`sandbox/tests/stack_budget.py` checks the GPU stack frames against their budgets. On the round-3 tree it is green:
-
-| Function | Frame | Budget |
-|---|---:|---:|
-| `k_cases` | 3,936 B | 4,096 B |
-| `sh_command` | 40 B | 64 B |
-| `sh_step_simple` | 64 B | 64 B |
-
-The default `AGENTD_STACK` is 7168 B per thread. Raising it is not a free fix: the limit is reserved for every
-resident thread, so 9216 B would cost about 400 MB of VRAM.
-
-## Built and tested, not yet merged
-
-These changes are in the development tree. They land on `main` after one integrated build passes the stack check,
-`agentd_fake`, `agentd_py` and the network agent test.
-
-### Shell round 3
-
-- **Fixes:**
-  - Arithmetic: `$var`, `${...}` and `${p[$i]}` inside `$(( ))` and in array subscripts.
-  - jq runtime errors: the exact jq 1.6 messages and exit status 5.
-  - mktemp: all options, plus GNU template rules and error messages.
-  - `${a[@]+word}`.
-  - sed compile errors.
-  - `file` on gzip and INI files.
-  - diff when both files are missing.
-  - `set -x` traces.
-- **Stack:** the jq evaluator and parser were reworked to use less stack. Pipe and comma chains now run in a loop,
-  and the large frames were split. In the 626-case suite at the default stack, declines fell from 101 to 8.
-- **GPU vs reference at the default stack:** 810/814 and 618/626. All 12 mismatches are declines ("jq: filter nested
-  too deep"), never a wrong output.
-- **Differential tests:** all pass with no failures.
-
-  | Suite | Passed / failed / skipped |
-  |---|---|
-  | shell | 553 / 0 / 20 |
-  | tools | 264 / 0 / 1 |
-  | shell fuzz | 557 / 0 / 43 |
-  | awk fuzz | 1450 / 0 / 50 |
-  | jq fuzz, set 1 | 320 / 0 / 80 |
-  | jq fuzz, set 2 | 159 / 0 / 41 |
-  | jq runtime-error cases | 89 / 0 / 4 |
-  | jq type-error cases | 19 / 0 / 0 |
-- **Effect on the benchmark:** replaying the declined calls, build 3 drops from 103 to 30 and build 4 from 64 to 22.
-  Build 4 would then run about 99.3% of tool calls on the GPU.
-- **Still declined:**
-  - `free`, `df`, `ulimit` and `ln -s`.
-- **Newly added on `main`:**
-  - `declare -A` / `local -A` (associative arrays with exact bash 5.0 FNV-1a bucket order), `a=([k]=v ...)`, `a[k]=v`,
-    `a[k]+=v`, `unset "a[k]"`, `${!a[@]}` / `${!arr[@]}`, and arithmetic reads `$(( a[k] ))`.
-  - `tar --mtime=@EPOCH` and `tar --transform='s<d>^<d><prefix><d>'` (in GPU-only mode).
-  - `sh -c` / `bash -c` inside `xargs`, `find -exec` (`\;` and `+`), and `timeout`.
-  - Parallel `-dc` CUDA separate compilation for `awk`, `jq`, and `git` (`sh_gpu_test` 43m → 3.5m; `libsbx_agentd.so` 54m → 3.8m).
-
-### Network on the GPU
-
-Files: `sandbox/csrc/sbx_net_{crypto,pk,x509,ip,tls,curl,git,boot,doca}*.h`, plus the tests `net_kat_test.cu`,
-`net_test.cu`, `tests/net_curl_diff.py` and `tests/agentd_net.py`.
-
-- **Stack:** ARP, IPv4, ICMP, UDP and DNS; TCP with retransmission and windows; a TLS 1.3 client; an HTTP/1.1 client
-  with redirects, chunked transfer and gzip; `curl`; and `git clone` / `ls-remote` over smart HTTP, with packs indexed
-  on the GPU.
-  - Key exchange: X25519.
-  - Ciphers: ChaCha20-Poly1305 and AES-128-GCM.
-  - Hashes: SHA-256 and SHA-384.
-  - Certificates: RSA and ECDSA P-256/P-384 chains, verified against a read-only CA bundle.
-- **Crypto:** 207/207 known-answer and differential vectors pass. They include the full RFC 8448 TLS 1.3 trace
-  (byte-exact) and the RFC 7748, RFC 8439, RFC 4231 and RFC 5869 vectors.
-- **curl:** matches curl 7.68 on 40 of 49 cases. Eight of the nine misses are git cases from a test binary built
-  before git was integrated; one is not yet explained. The cases cover:
-  - HTTPS with ECDSA and RSA chains;
-  - HelloRetryRequest;
-  - certificate errors (name mismatch, expired, unknown issuer);
-  - `-k -L -d -o -O -w -I -i -f`;
-  - gzip and chunked responses, `--max-time`, and DNS and connection errors.
-- **Real sites:** a GPU thread fetched example.com, pypi.org, github.com, raw.githubusercontent.com,
-  files.pythonhosted.org and a wheel download. A real GitHub repository cloned correctly.
-- **git over HTTPS:** matches git on 47/49 cases, measured with the reference build of the same code.
-- **Single-thread cost:**
-
-  | Operation | Cost |
-  |---|---:|
-  | X25519 | 4 ms |
-  | ECDSA P-256 verify | 13 ms |
-  | ECDSA P-384 verify | 34 ms |
-  | RSA-2048 verify | ~13 ms |
-  | ChaCha20-Poly1305 | 20 MB/s |
-  | AES-GCM | 5 MB/s |
-  | SHA-256 | 25 MB/s |
-  | TLS handshake | 50–100 ms |
-  | github.com page (540 KB) | 269 ms |
-- **Network card path:** the GPUNetIO backend (`sbx_net_doca.cuh`, `sbx_net_doca_host.h`) lets CUDA kernels drive
-  the NIC queues directly. It is written but not compiled. Until it is enabled, frames pass through a test-only link.
-  `docs/NET_GPUNETIO.md` lists the machine setup it needs:
-  - install DOCA, including GPUNetIO;
-  - load the `nvidia-peermem` module;
-  - add a flow-steering rule, so only GCPU's traffic reaches the GPU queues.
-
-  The machine has a ConnectX-6 Dx, which GPUNetIO supports.
-- **Not done:**
-  - Not yet tested: the agentd build with the network stack (`agentd_net.py`) and the GPU shell test with git.
-  - `pip install`: python3's sockets and `ssl` are not yet connected to the stack.
-
-## In progress: native CPython on the GPU
-
-**Goal:** run CPython as native GPU code instead of inside the RISC-V emulator. Emulation is what limits `python3`
-today.
-
-### Done
-
-- **Toolchain:** LLVM/clang 23, targeting `nvptx64-nvidia-cuda`.
-- **C library:** musl 1.2.5, ported to the GPU. Its system calls go to GCPU's GPU system-call and file-system layer.
-  A C test program (printf, malloc, files, directories) runs correctly on the GPU, including a snapshot and restore of
-  its globals.
-- **CPython 3.12.16** compiles to GPU code with no errors.
-  - Changes for the GPU: no computed gotos, single-thread TLS, global-initialiser cycles broken, and the
-    static-strings initialiser rewritten as a table loop.
-  - No `ctypes` and no other module that exposes raw memory.
-  - The C recursion limit is lowered to 200, to stay inside the GPU stack.
-- **Linking was the blocker.** NVIDIA's stack-size analysis follows every indirect call through CPython's recursive
-  call graph, about 98,000 indirect call sites, and never finished. Trampolines cut those sites to 63. The CPython
-  module then linked as a 188 MB cubin in about two minutes.
-- **First GPU runs (A100-SXM4-80GB, `npy_run` + `npy_diff.py`):**
-  - `print(6*7)`: **0.016 s** (vs 0.28 s on rvvm interpreter — **17.5x faster**).
-  - `fib(22)`: **0.456 s** (vs 12.7 s on rvvm interpreter — **27.9x faster**).
-  - 1 M-iteration loop: **20.06 s** (vs 307 s on rvvm interpreter — **15.3x faster**).
-  - `01_stats_median` (`unittest`): **0.143 s** (vs 2.1 s interpreter / 1.25 s JIT — **8.7x–14.7x faster**).
-  - Deep recursion cleanly raises `RecursionError` (`exit=0`, no GPU stack fault).
-  - `npy_diff.py` (74 benchmark repos, with SQLite 3.55.0 / `_sqlite3` linked into `python_sql.cubin`, 204.5 MiB, plus
-    the in-process Python `subprocess.run` shim in `_gcpu_zygote_n.py`): **70/74 identical** (median 0.420 s, mean
-    0.554 s, max 2.940 s) — **beating `rvvm`'s 68/74**. The only 4 remaining diffs are temp-file names in warnings (3,
-    same exit status) and `_ctypes` (1, intentionally disabled for security).
-- **Runtime pieces are written:**
-  - `sandbox/csrc/npyvm.cu`: a drop-in for `pyvm.cu`, with one module per slot.
-  - `vm/native/gcpu_rt.cpp`: a persistent kernel for each module that restores the post-start snapshot before every
-    call.
-  - A private build of agentd that uses them.
-- **Cython was tried and dropped.** Compiling the standard-library modules that `unittest` uses brought no gain.
-
-### Next
-
-1. **Isolation, measured on A100 (2026-12-11):**
-   - Full-device separate `CUcontext` at 64 KiB stack costs **13.6 GiB VRAM per context** (108 SMs × 2,048 threads × 64 KiB).
-   - CUDA 12.8 Green Contexts share the primary context's address space and stack limit (not isolated).
-   - **User-mode CUDA MPS (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=2–5`, no root required)** drops the 64 KiB stack VRAM cost
-     by **27×–54×** (**252 MiB** at 2 SMs, **504 MiB** at 4 SMs) with **0.143 s** `unittest` (no latency penalty) and
-     hardware MMU blocking of cross-process VRAM reads (`cudaErrorIllegalAddress`). Note: on Ampere (`sm_80`), a fatal
-     MMU fault in one MPS client still propagates to other clients on the same MPS server, so full fault containment
-     requires MIG.
-2. **Native CPython in `gcpu-release` (`make agentd-npy`):** `sandbox/csrc/npyvm.cu` is integrated (with single-slab
-   async global snapshots + 64 KiB stack limit) and `libsbx_agentd_npy.so` passes `agentd_py.py` **7/7 in 0.74 s**
-   (vs. 4.84 s on `rvvm`). `os._exit()` in `_gcpu_zygote_n.py` now raises an internal sentinel caught by `_serve()`
-   (skipping `atexit` without retiring a GPU executor thread: verified `state=1 exit=7` in 18 ms).
-3. **Copy-on-Write VRAM workspace branching (`sbx_vfs_clone_cow_block`, `sandbox/csrc/vfs_fork_bench.cu`):** measured on
-   A100 (default 7,168 B stack): **1 → 256 CoW forks of a 128 MiB repo (32 GiB logical) in 0.008 ms** (0.03 µs/branch,
-   only **30 B overlay** per branch after editing); 256 concurrent `sed`/`grep`/`awk` edit+verify runs finish in
-   **30.3 ms** (118 µs/branch) with 0 cross-branch leakage and parent untouched.
-4. **K-way batched execution-verified branching (`sandbox/py/branch_runner.py` + `agentd.cu` sampling):** per-task
-   `(temperature, seed)` is packed into `AgdTask.sample` and forwarded to engine `SUBMIT`/`RESUME` records. Verified
-   end-to-end on GPU (`sandbox/tests/test_branch_runner.py`): 4 concurrent branches complete in **0.182 s**, selecting
-   the verified winner and cancelling remaining branches early.
-5. **RDMA `agentd` server & host-git-free diff (`sandbox/csrc/agentd_rdma.c`, `sandbox/py/gpu_diff.py`):**
-   `make sandbox/csrc/agentd-rdma` registers `AgdCtrl`, task, and event rings with the NIC for 0-CPU remote access;
-   `gpu_diff.py` generates `git apply --check`-validated unified diffs without spawning host `git`.
-
-## Other work in progress
-
-- **Clients over RDMA lanes**, so that requests reach the GPU with no serving process on the machine.
-- **API authentication.**
-- **GPU-only as the only mode.**
-- **More hardware and models:** H100, and more model families.
-- **Confidential computing.**
-
-## Decisions needed
-
-1. **Machine setup for the network card path:** install DOCA GPUNetIO and load `nvidia-peermem`. This needs an
-   administrator.
-2. **If native CPython does not reach its targets,** pick one:
-   - (a) keep CPython in the emulator and speed up the JIT;
-   - (b) write a Python interpreter natively for the GPU, trading compatibility for speed;
-   - (c) split CPython into separately linked modules.
+1. **Hardware Confidential Computing validation (H100 / H200 / B200):** Run `test_cc_full_stack_llm.py` and
+   `make test-core-cc` inside an H100/H200/B200 Confidential VM (SEV-SNP/TDX) and wire NVIDIA signed remote attestation
+   reports into `/v1/cc/attestation`.
+2. **GPU networking (`DOCA GPUNetIO` + `nvidia-peermem`):** GPU TCP/IP, TLS 1.3, HTTP/1.1, `curl`, and `git clone` over
+   HTTPS pass over a test link (207/207 crypto KATs, real GitHub clone). Needs administrator setup for DOCA GPUNetIO +
+   `nvidia-peermem` (see `docs/NET_GPUNETIO.md`) and wiring Python `socket`/`ssl` for `pip install`.
+3. **MIG slice fault containment on H100/H200/B200:** Validate multi-tenant MIG slice boundaries alongside `npyvm-mps`
+   (already live-validated under full 35B LLM boot on A100).
+4. **Toolchains & packaging:** `--gpu-only` is now the default in `gcpu_serve.py` (`--allow-host-jail` opt-in), `AGENTD_STACK` defaults to 16 KiB (clearing GPU `make` and nested `bash` stack-guard declines), and reproducible `tar`/`gzip` flags are landed in `sbx_gz.h` (566/566 `sh_diff.py` PASS). Next: promote native `git` (401/403 vs. git 2.50) and `cc` (85/85 vs. gcc/make) out of experimental and expand pure-Python/C package coverage.

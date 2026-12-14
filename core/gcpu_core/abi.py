@@ -78,8 +78,16 @@ def tok_records_ok(recs, first):
     return int(bad[0]) if len(bad) else n
 
 
+def pack_top_kp(top_k=0, top_p=1.0):
+    """Pack (top_k, top_p) into GcpuReq word 23 (0 = full-vocab sampling, backward compatible)."""
+    tk = max(0, min(int(top_k or 0), 65535))
+    tp = 1.0 if top_p is None else float(top_p)
+    tp_q16 = 0 if tp >= 1.0 else max(1, min(65534, int(round(tp * 65535.0))))
+    return (tk & 0xFFFF) | ((tp_q16 & 0xFFFF) << 16)
+
+
 def header(rtype, req_id, n_tokens, max_new=0, temperature=0.0, seed=0, eos=(), priority=0, park=False,
-           deadline_us=0, ckpt=0):
+           deadline_us=0, ckpt=0, top_k=0, top_p=1.0):
     eos = list(eos)[:MAX_EOS]
     h = np.zeros(REQ_CHECK_WORDS, dtype=np.uint32)
     h[0], h[1] = REQ_MAGIC, rtype
@@ -90,6 +98,7 @@ def header(rtype, req_id, n_tokens, max_new=0, temperature=0.0, seed=0, eos=(), 
     h[12:12 + len(eos)] = eos
     h[20], h[21] = REQF_PARK if park else 0, int(deadline_us)
     h[22] = int(ckpt)                                    # SUBMIT: prompt-cache checkpoint after this many tokens
+    h[23] = np.uint32(pack_top_kp(top_k, top_p))
     return h
 
 
@@ -109,7 +118,7 @@ class ClientAPI:
     stats(), stop_engine(), close()."""
 
     def submit(self, req_id, tokens, max_new, temperature=0.0, seed=0, eos=(), priority=0, park=False, deadline_us=0,
-               ckpt=0):
+               ckpt=0, top_k=0, top_p=1.0):
         """New request. park=True: keep it (and its KV) when the turn ends, for resume(). ckpt: hybrid prompt cache,
         the length of a prefix other requests will share (e.g. the system + tools prompt): its state is checkpointed,
         and later prompts that start with it skip its prefill."""
@@ -117,15 +126,16 @@ class ClientAPI:
         if not 1 <= len(tokens) <= self.geom["max_prompt"]:
             raise ValueError(f"prompt length {len(tokens)} outside [1, {self.geom['max_prompt']}]")
         self._append(header(REQ_SUBMIT, req_id, len(tokens), max_new, temperature, seed, eos, priority, park,
-                            deadline_us, ckpt), tokens)
+                            deadline_us, ckpt, top_k=top_k, top_p=top_p), tokens)
 
-    def resume(self, req_id, tokens, max_new, temperature=0.0, seed=0, eos=(), priority=0, park=True, deadline_us=0):
+    def resume(self, req_id, tokens, max_new, temperature=0.0, seed=0, eos=(), priority=0, park=True, deadline_us=0,
+               top_k=0, top_p=1.0):
         """Next turn of a parked request: append tokens (e.g. a tool result) to its context and generate."""
         tokens = list(tokens)
         if len(tokens) > self.geom["max_prompt"]:
             raise ValueError(f"{len(tokens)} tokens > max_prompt {self.geom['max_prompt']}")
         self._append(header(REQ_RESUME, req_id, len(tokens), max_new, temperature, seed, eos, priority, park,
-                            deadline_us), tokens)
+                            deadline_us, top_k=top_k, top_p=top_p), tokens)
 
     def cancel(self, req_id):
         """End a request in any state (running, waiting or parked) and free its KV. Answered by CANCELLED|FINAL."""

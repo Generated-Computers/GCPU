@@ -89,7 +89,7 @@ struct Slot {
     uint32_t hidx;                    // EAGLE: row of the target hidden buffer holding this request's last valid
     uint64_t hstep;                   //   position, valid while hstep == the last step's id
     float temperature;
-    uint32_t seed, n_eos;
+    uint32_t seed, n_eos, top_kp;
     uint32_t eos[GCPU_MAX_EOS];
 };
 
@@ -112,7 +112,7 @@ struct State {
     uint32_t nlog;                // logits rows of the step in flight
     // sampling parameters per logits row (written with the model inputs; the same for every rank)
     float lg_temp[MAXLOG];
-    uint32_t lg_seed[MAXLOG], lg_rid[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG];
+    uint32_t lg_seed[MAXLOG], lg_rid[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG], lg_top_kp[MAXLOG];
     uint64_t t_sample;            // globaltimer at the start of the last sample kernel (= end of the model step)
     uint64_t t_end;               // globaltimer at the end of the last sched kernel (= start of the model step)
     uint64_t t_fill;              // EAGLE: globaltimer at the start of the fill kernel (= end of the draft replays)
@@ -137,7 +137,7 @@ struct GcpuPlan {
     int32_t qsl[MAXB + 1], seq_lens[MAXB];
     int64_t logits_idx[MAXLOG];         // [nidx]
     float lg_temp[MAXLOG];              // [nlog] sampling parameters of each logits row
-    uint32_t lg_seed[MAXLOG], lg_rid[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG];
+    uint32_t lg_seed[MAXLOG], lg_rid[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG], lg_top_kp[MAXLOG];
     uint32_t dbi, dk_run, dbs, pad2;    // EAGLE: draft bucket (index, size) and replays of this step
     int64_t d_ids[MAXB], d_pos[MAXB], d_lim[MAXB], d_gidx[MAXB];
     uint32_t row_d[MAXB];
@@ -152,6 +152,10 @@ struct GcpuPlan {
 struct TpParts {
     float val[MAX_TP][MAXLOG * SAMPLE_SPLIT];
     uint32_t idx[MAX_TP][MAXLOG * SAMPLE_SPLIT];
+    float tk_val[MAX_TP][MAXLOG * SAMPLE_SPLIT * GCPU_TOP_K_MAX];
+    uint32_t tk_idx[MAX_TP][MAXLOG * SAMPLE_SPLIT * GCPU_TOP_K_MAX];
+    float tk_max[MAX_TP][MAXLOG * SAMPLE_SPLIT];
+    float tk_sum[MAX_TP][MAXLOG * SAMPLE_SPLIT];
     uint64_t done[MAX_TP];
 };
 struct PlanArrays { int64_t *ids, *pos, *slot; int32_t *bt; };
@@ -281,21 +285,111 @@ __device__ uint64_t scan_addm(uint64_t v) {                 // inclusive prefix 
 // sampling: SAMPLE_SPLIT blocks per logits row of the previous step, each the argmax of a vocab slice.
 // Greedy: argmax of the logits (ties -> lowest id). Temperature T > 0: Gumbel-max over logits / T, which is
 // an exact draw from softmax(logits / T); the noise depends only on (seed, request, position, token id).
+__device__ __forceinline__ bool is_better(float v, uint32_t i, float bv, uint32_t bi) {
+    return v > bv || (v == bv && i < bi);
+}
 __device__ __forceinline__ void better(float &bv, uint32_t &bi, float v, uint32_t i) {
-    if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    if (is_better(v, i, bv, bi)) { bv = v; bi = i; }
+}
+__device__ __forceinline__ bool top_kp_active(uint32_t top_kp) {
+    const uint32_t tk = top_kp & 0xFFFFu, tp = top_kp >> 16;
+    return tk > 0u || (tp > 0u && tp < 65535u);
 }
 // One block per (logits row j, split part): best noisy logit and its global token id over this rank's columns
-// [voff, voff + width) of row j, written to pval/pidx[j * SAMPLE_SPLIT + part]. Gumbel-max with noise keyed by
-// (seed, request, step, global token id): the same token as sampling the full softmax, on any number of ranks.
+// [voff, voff + width) of row j, written to parts[rank]. When top_kp is active and T > 0, collects exact
+// per-slice top-K raw logits (K <= 64) + exact slice softmax denominator (tk_max, tk_sum) so sched_kernel
+// performs exact top_k + top_p nucleus sampling over the global vocabulary across all splits and TP ranks.
 __device__ void sample_block(const float *__restrict__ logits, uint32_t stride, uint32_t width, uint32_t voff,
                              uint32_t nlog, const float *temp, const uint32_t *seed, const uint32_t *rid,
-                             const uint32_t *step, const uint32_t *on, float *pval, uint32_t *pidx, bool remote) {
+                             const uint32_t *step, const uint32_t *on, const uint32_t *top_kp_arr,
+                             TpParts *parts, uint32_t rank, bool remote) {
     const uint32_t j = blockIdx.x / SAMPLE_SPLIT, part = blockIdx.x % SAMPLE_SPLIT;
     if (j >= nlog || !on[j]) return;
     const float *row = logits + (size_t)j * stride;
     const float T = temp[j];
-    const uint32_t sd = seed[j], rq = rid[j], st = step[j];
+    const uint32_t sd = seed[j], rq = rid[j], st = step[j], tkp = top_kp_arr[j];
     const uint32_t chunk = (width + SAMPLE_SPLIT - 1) / SAMPLE_SPLIT, c0 = part * chunk, c1 = min(width, c0 + chunk);
+
+    if (T > 0.f && top_kp_active(tkp)) {
+        const uint32_t tk_raw = tkp & 0xFFFFu;
+        const uint32_t K = (tk_raw > 0u && tk_raw < GCPU_TOP_K_MAX) ? tk_raw : GCPU_TOP_K_MAX;
+        // Pass 1: exact slice max logit for numerically stable full-vocab softmax
+        float tmax = -INFINITY;
+        for (uint32_t i = c0 + threadIdx.x; i < c1; i += SAMPLE_THREADS) {
+            float v = row[i];
+            if (v > tmax) tmax = v;
+        }
+        for (int o = 16; o; o >>= 1) {
+            float u = __shfl_down_sync(0xffffffffu, tmax, o);
+            if (u > tmax) tmax = u;
+        }
+        __shared__ float s_red[SAMPLE_THREADS / 32];
+        __shared__ float s_bmax;
+        if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = tmax;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float m = s_red[0];
+            for (int w = 1; w < SAMPLE_THREADS / 32; ++w) if (s_red[w] > m) m = s_red[w];
+            s_bmax = m;
+        }
+        // Pass 2: exact slice top-K (threshold-pruned shared merge) + exact slice sum_exp
+        __shared__ float s_v[GCPU_TOP_K_MAX], s_cv[512], s_cut;
+        __shared__ uint32_t s_i[GCPU_TOP_K_MAX], s_ci[512], s_cut_i, s_nc;
+        if (threadIdx.x < GCPU_TOP_K_MAX) { s_v[threadIdx.x] = -INFINITY; s_i[threadIdx.x] = 0xFFFFFFFFu; }
+        if (threadIdx.x == 0) { s_cut = -INFINITY; s_cut_i = 0xFFFFFFFFu; s_nc = 0u; }
+        __syncthreads();
+        const float bmax = s_bmax;
+        const float invT = 1.0f / T;
+        float lsum = 0.0f;
+        for (uint32_t base = c0; base < c1; base += SAMPLE_THREADS) {
+            const uint32_t i = base + threadIdx.x;
+            if (i < c1) {
+                const float v = row[i];
+                if (bmax > -INFINITY) lsum += expf((v - bmax) * invT);
+                if (is_better(v, voff + i, s_cut, s_cut_i)) {
+                    const uint32_t pos = atomicAdd(&s_nc, 1u);
+                    if (pos < 512u) { s_cv[pos] = v; s_ci[pos] = voff + i; }
+                }
+            }
+            __syncthreads();
+            if (s_nc >= 256u || base + SAMPLE_THREADS >= c1) {
+                if (threadIdx.x == 0) {
+                    const uint32_t nc = min(s_nc, 512u);
+                    for (uint32_t q = 0; q < nc; ++q) {
+                        const float cv = s_cv[q]; const uint32_t ci = s_ci[q];
+                        if (!is_better(cv, ci, s_v[K - 1], s_i[K - 1])) continue;
+                        uint32_t pos = K - 1;
+                        while (pos > 0 && is_better(cv, ci, s_v[pos - 1], s_i[pos - 1])) {
+                            s_v[pos] = s_v[pos - 1]; s_i[pos] = s_i[pos - 1];
+                            --pos;
+                        }
+                        s_v[pos] = cv; s_i[pos] = ci;
+                    }
+                    s_cut = s_v[K - 1]; s_cut_i = s_i[K - 1]; s_nc = 0u;
+                }
+                __syncthreads();
+            }
+        }
+        // Reduce slice sum_exp
+        for (int o = 16; o; o >>= 1) lsum += __shfl_down_sync(0xffffffffu, lsum, o);
+        if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = lsum;
+        __syncthreads();
+        const size_t base_out = (size_t)blockIdx.x * GCPU_TOP_K_MAX;
+        if (threadIdx.x < GCPU_TOP_K_MAX) {
+            parts->tk_val[rank][base_out + threadIdx.x] = threadIdx.x < K ? s_v[threadIdx.x] : -INFINITY;
+            parts->tk_idx[rank][base_out + threadIdx.x] = threadIdx.x < K ? s_i[threadIdx.x] : 0xFFFFFFFFu;
+        }
+        if (threadIdx.x == 0) {
+            float bsum = 0.0f;
+            for (int w = 0; w < SAMPLE_THREADS / 32; ++w) bsum += s_red[w];
+            parts->tk_max[rank][blockIdx.x] = bmax;
+            parts->tk_sum[rank][blockIdx.x] = bsum;
+        }
+        __syncthreads();
+        if (remote && threadIdx.x == 0) __threadfence_system();
+        return;
+    }
+
     float best = -INFINITY; uint32_t bi = 0xFFFFFFFFu;
     for (uint32_t base = c0 + threadIdx.x; base < c1; base += SAMPLE_THREADS * 8) {
         float v[8];
@@ -316,7 +410,7 @@ __device__ void sample_block(const float *__restrict__ logits, uint32_t stride, 
     __syncthreads();
     if (threadIdx.x == 0) {
         for (int w = 1; w < SAMPLE_THREADS / 32; ++w) better(best, bi, sb[w], si[w]);
-        pval[blockIdx.x] = best; pidx[blockIdx.x] = bi;
+        parts->val[rank][blockIdx.x] = best; parts->idx[rank][blockIdx.x] = bi;
         if (remote) __threadfence_system();   // rank 0 reads it over NVLink after this rank's done[] release
     }
 }
@@ -326,7 +420,7 @@ __global__ void __launch_bounds__(SAMPLE_THREADS) sample_kernel(const Dev *__res
     if (S->op != OP_NONE && blockIdx.x == 0 && threadIdx.x == 0) S->t_sample = globaltimer();
     if (S->op == OP_NONE) return;
     sample_block(D->b.logits, D->b.logits_stride, D->b.vocab, D->b.vocab_offset, S->nlog, S->lg_temp, S->lg_seed,
-                 S->lg_rid, S->lg_step, S->lg_on, D->parts->val[0], D->parts->idx[0], false);
+                 S->lg_rid, S->lg_step, S->lg_on, S->lg_top_kp, D->parts, 0u, false);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -768,10 +862,62 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 const uint32_t L0 = sl.len;
                 for (uint32_t i = 0; i <= nd; ++i) {
                     const uint32_t j = S->row_lg[tid] + i;
-                    float bv = -INFINITY; uint32_t bt = 0xFFFFFFFFu;   // merge the ranks' and splits' partial argmaxes
-                    for (uint32_t r = 0; r < D->tp; ++r)
-                        for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q)
-                            better(bv, bt, __ldcg(&D->parts->val[r][j * SAMPLE_SPLIT + q]), __ldcg(&D->parts->idx[r][j * SAMPLE_SPLIT + q]));
+                    float bv = -INFINITY; uint32_t bt = 0xFFFFFFFFu;
+                    const float T = S->lg_temp[j];
+                    const uint32_t tkp = S->lg_top_kp[j];
+                    if (T > 0.f && top_kp_active(tkp)) {
+                        const uint32_t tk_raw = tkp & 0xFFFFu, tp_q16 = tkp >> 16;
+                        const uint32_t K = (tk_raw > 0u && tk_raw < GCPU_TOP_K_MAX) ? tk_raw : GCPU_TOP_K_MAX;
+                        const float top_p = (tp_q16 > 0u && tp_q16 < 65535u) ? ((float)tp_q16 / 65535.0f) : 1.0f;
+                        const uint32_t nsl = D->tp * SAMPLE_SPLIT;
+                        uint8_t cur[MAX_TP * SAMPLE_SPLIT];
+                        float gv[GCPU_TOP_K_MAX];
+                        uint32_t gi[GCPU_TOP_K_MAX];
+                        for (uint32_t p = 0; p < nsl; ++p) cur[p] = 0;
+                        uint32_t cnt = 0;
+                        for (uint32_t m = 0; m < K; ++m) {
+                            float mv = -INFINITY; uint32_t mi = 0xFFFFFFFFu, best_p = 0xFFFFFFFFu;
+                            for (uint32_t r = 0; r < D->tp; ++r) {
+                                for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q) {
+                                    const uint32_t p = r * SAMPLE_SPLIT + q;
+                                    if (cur[p] >= K) continue;
+                                    const size_t off = (size_t)(j * SAMPLE_SPLIT + q) * GCPU_TOP_K_MAX + cur[p];
+                                    const float vv = __ldcg(&D->parts->tk_val[r][off]);
+                                    const uint32_t vi = __ldcg(&D->parts->tk_idx[r][off]);
+                                    if (vi != 0xFFFFFFFFu && is_better(vv, vi, mv, mi)) { mv = vv; mi = vi; best_p = p; }
+                                }
+                            }
+                            if (best_p == 0xFFFFFFFFu) break;
+                            gv[cnt] = mv; gi[cnt] = mi; cnt++;
+                            cur[best_p]++;
+                        }
+                        if (cnt > 0) {
+                            const float gmax = gv[0], invT = 1.0f / T;
+                            float denom = 0.0f;
+                            if (tk_raw > 0u) {
+                                for (uint32_t m = 0; m < cnt; ++m) denom += expf((gv[m] - gmax) * invT);
+                            } else {
+                                for (uint32_t r = 0; r < D->tp; ++r)
+                                    for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q) {
+                                        const float sm = __ldcg(&D->parts->tk_max[r][j * SAMPLE_SPLIT + q]);
+                                        const float ss = __ldcg(&D->parts->tk_sum[r][j * SAMPLE_SPLIT + q]);
+                                        if (sm > -INFINITY) denom += ss * expf((sm - gmax) * invT);
+                                    }
+                            }
+                            const uint32_t sd = S->lg_seed[j], rq = S->lg_rid[j], st = S->lg_step[j];
+                            float cum = 0.0f;
+                            for (uint32_t m = 0; m < cnt; ++m) {
+                                const float x = gv[m] * invT - logf(-logf(uniform01(sd, rq, st, gi[m])));
+                                better(bv, bt, x, gi[m]);
+                                if (denom > 0.0f) cum += expf((gv[m] - gmax) * invT) / denom;
+                                if (top_p < 1.0f && cum >= top_p) break;
+                            }
+                        }
+                    } else {
+                        for (uint32_t r = 0; r < D->tp; ++r)
+                            for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q)
+                                better(bv, bt, __ldcg(&D->parts->val[r][j * SAMPLE_SPLIT + q]), __ldcg(&D->parts->idx[r][j * SAMPLE_SPLIT + q]));
+                    }
                     const uint32_t tok = bt == 0xFFFFFFFFu ? 0u : bt;
                     const uint32_t draft = i < nd ? D->hist[(size_t)s * L + L0 + i] : 0u;
                     D->hist[(size_t)s * L + sl.len] = tok;         // len < max_model_len: max_new is clamped
@@ -985,6 +1131,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                             sl->lane = lane;                       // this turn's tokens go to the lane that asked
                             sl->len = len; sl->state = SLOT_WAIT; sl->gen = 0; sl->max_new = max_new;
                             sl->temperature = h->temperature; sl->seed = h->seed; sl->priority = h->priority;
+                            sl->top_kp = h->top_kp;
                             sl->flags = h->flags;
                             sl->deadline = h->deadline_us ? now + 1000ull * h->deadline_us : 0ull;
                             sl->n_eos = h->n_eos < GCPU_MAX_EOS ? h->n_eos : GCPU_MAX_EOS;
@@ -1606,7 +1753,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             for (uint32_t i = 0; i <= S->row_d[r]; ++i) {
                 const uint32_t j = S->row_lg[r] + i;
                 S->lg_on[j] = S->row_sample[r]; S->lg_temp[j] = sl.temperature; S->lg_seed[j] = sl.seed;
-                S->lg_rid[j] = (uint32_t)sl.req_id; S->lg_step[j] = sl.len + i;
+                S->lg_rid[j] = (uint32_t)sl.req_id; S->lg_step[j] = sl.len + i; S->lg_top_kp[j] = sl.top_kp;
             }
         }
         for (uint32_t r = tid; r <= R; r += blockDim.x)
@@ -1648,7 +1795,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             for (uint32_t j = tid; j < nidx; j += blockDim.x) P->logits_idx[j] = b.logits_idx[j];
             for (uint32_t j = tid; j < nlog; j += blockDim.x) {
                 P->lg_temp[j] = S->lg_temp[j]; P->lg_seed[j] = S->lg_seed[j]; P->lg_rid[j] = S->lg_rid[j];
-                P->lg_step[j] = S->lg_step[j]; P->lg_on[j] = S->lg_on[j];
+                P->lg_step[j] = S->lg_step[j]; P->lg_on[j] = S->lg_on[j]; P->lg_top_kp[j] = S->lg_top_kp[j];
             }
             for (uint32_t r = tid; r <= R; r += blockDim.x) P->qsl[r] = b.query_start_loc[r];
             for (uint32_t r = tid; r < n; r += blockDim.x) { P->nb[r] = D->slots[S->rows[r]].nblocks; P->row_d[r] = S->row_d[r]; }
@@ -1739,7 +1886,7 @@ struct FState {
     uint32_t fill_n;                  // EAGLE: rows whose drafts go into the inputs
     uint32_t row_qs[MAXB + 1], row_d[MAXB];
     float lg_temp[MAXLOG];
-    uint32_t lg_seed[MAXLOG], lg_rid[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG];
+    uint32_t lg_seed[MAXLOG], lg_rid[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG], lg_top_kp[MAXLOG];
 };
 struct FDev {
     GcpuBoot b;
@@ -1800,6 +1947,7 @@ __global__ void __launch_bounds__(FOLLOW_THREADS) follow_kernel(const FDev *__re
         pull(F->lg_rid, P->lg_rid, s_nlog);
         pull(F->lg_step, P->lg_step, s_nlog);
         pull(F->lg_on, P->lg_on, s_nlog);
+        pull(F->lg_top_kp, P->lg_top_kp, s_nlog);
         if (s_dbs) {                                           // EAGLE: this rank's draft state and the fill layout
             pull(b.d_ids, P->d_ids, s_dbs); pull(b.d_pos, P->d_pos, s_dbs);
             pull(b.d_lim, P->d_lim, s_dbs); pull(b.d_gidx, P->d_gidx, s_dbs);
@@ -1909,7 +2057,7 @@ __global__ void __launch_bounds__(SAMPLE_THREADS) fsample_kernel(const FDev *__r
     if (F->op == OP_NONE) return;
     const uint32_t r = D->b.tp_rank;
     sample_block(D->b.logits, D->b.logits_stride, D->b.vocab, D->b.vocab_offset, F->nlog, F->lg_temp, F->lg_seed,
-                 F->lg_rid, F->lg_step, F->lg_on, D->parts->val[r], D->parts->idx[r], true);
+                 F->lg_rid, F->lg_step, F->lg_on, F->lg_top_kp, D->parts, r, true);
 }
 __global__ void fdone_kernel(const FDev *__restrict__ D) {
     if (D->fs->op != OP_NONE) st_release_sys(&D->parts->done[D->b.tp_rank], D->fs->plans);
@@ -2277,7 +2425,9 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     E->cc_explicit = (cc_env && atoi(cc_env) != 0);
     if (E->cc_explicit) {
         // Confidential Computing explicit-copy DMA mode: rings live ONLY in GPU HBM (zero cudaHostRegisterMapped!).
-        TRY(cudaDeviceSetLimit(cudaLimitStackSize, 4096));
+        size_t cur_stk = 0;
+        cudaDeviceGetLimit(&cur_stk, cudaLimitStackSize);
+        if (cur_stk < 4096) TRY(cudaDeviceSetLimit(cudaLimitStackSize, 4096));
         TRY(cudaMalloc(&E->d_shm, E->shm_bytes));
         TRY(cudaMemset(E->d_shm, 0, E->shm_bytes));
         GcpuCtrl hctrl{};
@@ -2443,6 +2593,7 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
 }
 
 extern "C" void *gcpu_engine_shm(void *e) { return ((Engine *)e)->shm; }
+extern "C" void *gcpu_engine_dshm(void *e) { return ((Engine *)e)->d_shm; }
 
 // Resident services (agentd): another library adds its persistent kernel as an independent root node of the resident
 // graph (cudaGraph_t is a driver handle, valid across runtime instances), then the graph is instantiated again. One

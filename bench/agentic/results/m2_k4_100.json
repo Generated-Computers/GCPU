@@ -1,0 +1,950 @@
+{
+  "summary": {
+    "tag": "m2_k4_100",
+    "stack": "gcpu-m2-k4-branch-gpu-only-topkp-npyvm-mps",
+    "shards": [
+      "m2_k4_p1",
+      "m2_k4_p2",
+      "m2_k4_p3"
+    ],
+    "n_tasks": 100,
+    "k": 4,
+    "kway_passed": 83,
+    "tasks_1_40_passed": 38,
+    "tasks_41_100_passed": 45,
+    "rescued_vs_k1_count": 19,
+    "rescued_vs_k1": [
+      "06_money_rounding_allocation",
+      "18_config_include",
+      "19_log_summary",
+      "25_retry_kwonly_backoff",
+      "28_makefile_fixes",
+      "33_clean_users_json",
+      "35_errors_per_hour",
+      "39_normalize_windows_paths",
+      "44_conf_lexer_strings",
+      "51_pkg_dependency_resolver",
+      "53_cron_expression_next",
+      "54_contacts_csv_import",
+      "58_sensor_import_bad_rows",
+      "63_c_wrapln_width_option",
+      "66_c_strbuf_realloc",
+      "67_textkit_module_to_package",
+      "72_sqlite_migrations_fix",
+      "92_p95_latency_per_endpoint",
+      "93_minimal_crash_lines"
+    ],
+    "total_branches_cancelled": 245,
+    "median_task_s": 66.16,
+    "median_pass_wall_s": 56.93,
+    "max_shard_wall_s": 1993.6,
+    "sum_shard_wall_s": 4628.6,
+    "boot_cpu_s_while_frozen_total": 0.01,
+    "gpu_calls": 9337,
+    "total_calls": 10171,
+    "gpu_placement_pct": 91.8,
+    "native_gpu_py_calls": 3864
+  },
+  "tasks": {
+    "01_stats_median": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 14.64,
+      "gpu_calls": 26,
+      "total_calls": 26
+    },
+    "02_lru_cache_recency": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 32.03,
+      "gpu_calls": 48,
+      "total_calls": 48
+    },
+    "03_dotenv_quoted_values": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 37.9,
+      "gpu_calls": 59,
+      "total_calls": 59
+    },
+    "04_config_merge_isolation": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 59.12,
+      "gpu_calls": 80,
+      "total_calls": 80
+    },
+    "05_paginator_page_count": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 1,
+      "wall_s": 255.02,
+      "gpu_calls": 99,
+      "total_calls": 99
+    },
+    "06_money_rounding_allocation": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 72.1,
+      "gpu_calls": 106,
+      "total_calls": 106
+    },
+    "07_retry_backoff_policy": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 26.13,
+      "gpu_calls": 54,
+      "total_calls": 54
+    },
+    "08_build_order_false_cycle": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 31.86,
+      "gpu_calls": 84,
+      "total_calls": 84
+    },
+    "09_calc_python_semantics": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 3,
+      "wall_s": 255.03,
+      "gpu_calls": 84,
+      "total_calls": 84
+    },
+    "10_business_days_arith": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 132.82,
+      "gpu_calls": 86,
+      "total_calls": 86
+    },
+    "11_tidy_dry_run": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 34.29,
+      "gpu_calls": 91,
+      "total_calls": 91
+    },
+    "12_report_markdown": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 28.45,
+      "gpu_calls": 60,
+      "total_calls": 60
+    },
+    "13_inventory_validation": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 65.34,
+      "gpu_calls": 76,
+      "total_calls": 77
+    },
+    "14_fetch_retry": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 68.69,
+      "gpu_calls": 95,
+      "total_calls": 95
+    },
+    "15_lru_ttl": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 93.88,
+      "gpu_calls": 96,
+      "total_calls": 96
+    },
+    "16_textpipe_plugins": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 35.33,
+      "gpu_calls": 65,
+      "total_calls": 65
+    },
+    "17_todo_filter_sort": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 68.23,
+      "gpu_calls": 83,
+      "total_calls": 83
+    },
+    "18_config_include": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 2,
+      "wall_s": 111.5,
+      "gpu_calls": 141,
+      "total_calls": 142
+    },
+    "19_log_summary": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 2,
+      "wall_s": 49.62,
+      "gpu_calls": 69,
+      "total_calls": 69
+    },
+    "20_ledger_regressions": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 85.33,
+      "gpu_calls": 90,
+      "total_calls": 90
+    },
+    "21_rename_calc_total": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 51.46,
+      "gpu_calls": 134,
+      "total_calls": 134
+    },
+    "22_move_helpers_to_util": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 52.13,
+      "gpu_calls": 119,
+      "total_calls": 119
+    },
+    "23_extract_formatting_helpers": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 34.25,
+      "gpu_calls": 69,
+      "total_calls": 69
+    },
+    "24_c_ringbuf_prefix": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 67.97,
+      "gpu_calls": 77,
+      "total_calls": 147
+    },
+    "25_retry_kwonly_backoff": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 36.44,
+      "gpu_calls": 63,
+      "total_calls": 63
+    },
+    "26_split_inventory_core": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 72.08,
+      "gpu_calls": 85,
+      "total_calls": 85
+    },
+    "27_service_config_update": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 33.52,
+      "gpu_calls": 38,
+      "total_calls": 38
+    },
+    "28_makefile_fixes": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 2,
+      "wall_s": 64.25,
+      "gpu_calls": 39,
+      "total_calls": 131
+    },
+    "29_readme_cli_options": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 30.22,
+      "gpu_calls": 41,
+      "total_calls": 41
+    },
+    "30_release_version_bump": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 21.65,
+      "gpu_calls": 65,
+      "total_calls": 65
+    },
+    "31_category_totals": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 91.21,
+      "gpu_calls": 94,
+      "total_calls": 94
+    },
+    "32_fix_error_report": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 56.98,
+      "gpu_calls": 108,
+      "total_calls": 162
+    },
+    "33_clean_users_json": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 45.81,
+      "gpu_calls": 71,
+      "total_calls": 101
+    },
+    "34_csv_to_jsonl": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 13.32,
+      "gpu_calls": 12,
+      "total_calls": 12
+    },
+    "35_errors_per_hour": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 25.37,
+      "gpu_calls": 27,
+      "total_calls": 27
+    },
+    "36_merge_customer_orders": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 13.28,
+      "gpu_calls": 22,
+      "total_calls": 22
+    },
+    "37_queue_sim_sweep": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 35.57,
+      "gpu_calls": 19,
+      "total_calls": 19
+    },
+    "38_find_invalid_records": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 24.29,
+      "gpu_calls": 16,
+      "total_calls": 16
+    },
+    "39_normalize_windows_paths": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 17.2,
+      "gpu_calls": 24,
+      "total_calls": 24
+    },
+    "40_rename_txt_logs": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 20.14,
+      "gpu_calls": 47,
+      "total_calls": 50
+    },
+    "41_tz_fixed_offsets": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 85.7,
+      "gpu_calls": 135,
+      "total_calls": 135
+    },
+    "42_decimal_invoice_context": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 50.51,
+      "gpu_calls": 94,
+      "total_calls": 94
+    },
+    "43_casefold_usernames": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 90.41,
+      "gpu_calls": 87,
+      "total_calls": 87
+    },
+    "44_conf_lexer_strings": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 78.61,
+      "gpu_calls": 98,
+      "total_calls": 99
+    },
+    "45_page_range_merge": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 37.43,
+      "gpu_calls": 63,
+      "total_calls": 63
+    },
+    "46_settings_cache_invalidation": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 65.99,
+      "gpu_calls": 98,
+      "total_calls": 98
+    },
+    "47_envmap_flatten_roundtrip": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 2,
+      "wall_s": 255.03,
+      "gpu_calls": 122,
+      "total_calls": 122
+    },
+    "48_bookmarks_export_cmd": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 0,
+      "wall_s": 120.62,
+      "gpu_calls": 136,
+      "total_calls": 136
+    },
+    "49_record_query_language": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 1,
+      "wall_s": 247.22,
+      "gpu_calls": 180,
+      "total_calls": 180
+    },
+    "50_deploy_config_validation": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 63.97,
+      "gpu_calls": 72,
+      "total_calls": 72
+    },
+    "51_pkg_dependency_resolver": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 89.31,
+      "gpu_calls": 149,
+      "total_calls": 149
+    },
+    "52_textdiff_patch_apply": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 1,
+      "wall_s": 240.06,
+      "gpu_calls": 188,
+      "total_calls": 188
+    },
+    "53_cron_expression_next": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 2,
+      "wall_s": 180.27,
+      "gpu_calls": 184,
+      "total_calls": 184
+    },
+    "54_contacts_csv_import": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 60.96,
+      "gpu_calls": 124,
+      "total_calls": 124
+    },
+    "55_roomcheck_perf": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 4,
+      "wall_s": 255.04,
+      "gpu_calls": 33,
+      "total_calls": 33
+    },
+    "56_shipcalc_regressions": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 147.34,
+      "gpu_calls": 119,
+      "total_calls": 119
+    },
+    "57_loyalty_top_customer": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 44.95,
+      "gpu_calls": 45,
+      "total_calls": 45
+    },
+    "58_sensor_import_bad_rows": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 66.33,
+      "gpu_calls": 74,
+      "total_calls": 74
+    },
+    "59_write_tests_slugify": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 51.3,
+      "gpu_calls": 52,
+      "total_calls": 52
+    },
+    "60_write_tests_token_bucket": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 42.11,
+      "gpu_calls": 41,
+      "total_calls": 41
+    },
+    "61_c_fieldcut_empty_fields": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 58.67,
+      "gpu_calls": 105,
+      "total_calls": 119
+    },
+    "62_c_hashtable_tombstones": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 168.32,
+      "gpu_calls": 124,
+      "total_calls": 136
+    },
+    "63_c_wrapln_width_option": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 2,
+      "wall_s": 75.1,
+      "gpu_calls": 133,
+      "total_calls": 158
+    },
+    "64_c_makefile_libdeps": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 0,
+      "wall_s": 55.1,
+      "gpu_calls": 38,
+      "total_calls": 165
+    },
+    "65_c_ctypes_stats_binding": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 0,
+      "wall_s": 139.8,
+      "gpu_calls": 148,
+      "total_calls": 179
+    },
+    "66_c_strbuf_realloc": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 103.03,
+      "gpu_calls": 146,
+      "total_calls": 165
+    },
+    "67_textkit_module_to_package": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 117.68,
+      "gpu_calls": 134,
+      "total_calls": 134
+    },
+    "68_rename_fetch_all_deprecation": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 0,
+      "wall_s": 219.33,
+      "gpu_calls": 172,
+      "total_calls": 172
+    },
+    "69_notes_global_to_di": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 0,
+      "wall_s": 205.45,
+      "gpu_calls": 208,
+      "total_calls": 208
+    },
+    "70_duration_returns_timedelta": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 2,
+      "wall_s": 114.37,
+      "gpu_calls": 211,
+      "total_calls": 211
+    },
+    "71_exporters_callbacks_to_classes": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 138.24,
+      "gpu_calls": 154,
+      "total_calls": 157
+    },
+    "72_sqlite_migrations_fix": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 0,
+      "wall_s": 206.42,
+      "gpu_calls": 178,
+      "total_calls": 178
+    },
+    "73_sales_report_query": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 33.98,
+      "gpu_calls": 64,
+      "total_calls": 65
+    },
+    "74_user_email_index": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 25.75,
+      "gpu_calls": 56,
+      "total_calls": 56
+    },
+    "75_products_csv_upsert": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 2,
+      "wall_s": 132.95,
+      "gpu_calls": 121,
+      "total_calls": 121
+    },
+    "76_cli_reference_generator": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 1,
+      "wall_s": 83.07,
+      "gpu_calls": 119,
+      "total_calls": 120
+    },
+    "77_json_config_extends": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 0,
+      "wall_s": 220.99,
+      "gpu_calls": 187,
+      "total_calls": 187
+    },
+    "78_version_bump_mixed": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 22.97,
+      "gpu_calls": 82,
+      "total_calls": 82
+    },
+    "79_review_ratelimit": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 37.84,
+      "gpu_calls": 62,
+      "total_calls": 62
+    },
+    "80_review_orders": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 2,
+      "wall_s": 144.6,
+      "gpu_calls": 179,
+      "total_calls": 180
+    },
+    "81_rollup_access_logs": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 0,
+      "wall_s": 126.9,
+      "gpu_calls": 131,
+      "total_calls": 161
+    },
+    "82_reorder_report": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 14.83,
+      "gpu_calls": 29,
+      "total_calls": 29
+    },
+    "83_review_stats_jq": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 1,
+      "wall_s": 255.05,
+      "gpu_calls": 62,
+      "total_calls": 128
+    },
+    "84_fix_collect_csv_script": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 0,
+      "wall_s": 83.1,
+      "gpu_calls": 122,
+      "total_calls": 199
+    },
+    "85_reproducible_release": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 0,
+      "wall_s": 82.87,
+      "gpu_calls": 61,
+      "total_calls": 191
+    },
+    "86_reconcile_user_lists": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 40.99,
+      "gpu_calls": 63,
+      "total_calls": 74
+    },
+    "87_line_endings_text_only": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 42.76,
+      "gpu_calls": 44,
+      "total_calls": 47
+    },
+    "88_organize_downloads": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 3,
+      "wall_s": 38.66,
+      "gpu_calls": 30,
+      "total_calls": 30
+    },
+    "89_fix_build_ini_paths": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 1,
+      "cancelled_branches": 2,
+      "wall_s": 52.06,
+      "gpu_calls": 62,
+      "total_calls": 85
+    },
+    "90_bisect_shipping_versions": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 37.16,
+      "gpu_calls": 47,
+      "total_calls": 47
+    },
+    "91_validator_false_rejects": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 137.01,
+      "gpu_calls": 38,
+      "total_calls": 38
+    },
+    "92_p95_latency_per_endpoint": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 36.23,
+      "gpu_calls": 57,
+      "total_calls": 57
+    },
+    "93_minimal_crash_lines": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 241.28,
+      "gpu_calls": 55,
+      "total_calls": 55
+    },
+    "94_tasktrack_export_feature": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 87.26,
+      "gpu_calls": 98,
+      "total_calls": 98
+    },
+    "95_mailer_ini_to_json": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 2,
+      "cancelled_branches": 3,
+      "wall_s": 127.64,
+      "gpu_calls": 219,
+      "total_calls": 221
+    },
+    "96_lintkit_rule_plugin": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 75.32,
+      "gpu_calls": 140,
+      "total_calls": 140
+    },
+    "97_invoicer_triage_issues": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 0,
+      "wall_s": 223.88,
+      "gpu_calls": 240,
+      "total_calls": 240
+    },
+    "98_bugbox_priority_field": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 201.6,
+      "gpu_calls": 158,
+      "total_calls": 158
+    },
+    "99_dedupe_scans": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 29.83,
+      "gpu_calls": 32,
+      "total_calls": 32
+    },
+    "100_kebab_case_docs": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 0,
+      "wall_s": 185.77,
+      "gpu_calls": 172,
+      "total_calls": 178
+    }
+  }
+}

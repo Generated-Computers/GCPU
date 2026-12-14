@@ -12,7 +12,10 @@ import struct
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LIB = os.environ.get("GCPU_AGENTD_LIB") or os.path.join(HERE, "..", "csrc", "libsbx_agentd.so")   # override: a dev build
+_NPY_LIB = os.path.join(HERE, "..", "csrc", "libsbx_agentd_npy.so")
+_RV_LIB = os.path.join(HERE, "..", "csrc", "libsbx_agentd.so")
+_HAS_NPY = bool(os.environ.get("AGENTD_PYTHON_NATIVE")) or os.path.isfile(os.path.join(HERE, "..", "data", "python_sql.cubin"))
+LIB = os.environ.get("GCPU_AGENTD_LIB") or (_NPY_LIB if (_HAS_NPY and os.path.isfile(_NPY_LIB)) else _RV_LIB)
 
 # AgdCtrl
 C32 = dict(magic=0, version=4, max_agents=8, think=12, ntask=16, task_bytes=20, nev=24, ev_bytes=28, njail=32,

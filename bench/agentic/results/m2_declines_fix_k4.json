@@ -1,0 +1,82 @@
+{
+  "summary": {
+    "tag": "m2_declines_fix_k4",
+    "fixes": [
+      "AGENTD_STACK default raised 7168 B -> 16384 B (g_sh_room 10688 B, g_mk_stack_room 11008 B)",
+      "sbx_gz.h reproducible tar (-T/--files-from, --null/-0, --verbatim-files-from, --mode=, space-separated long options) and gzip (-h/--help, --no-name, --best, --fast)"
+    ],
+    "tasks_retested": 6,
+    "before_passed": 0,
+    "after_passed": 5,
+    "before_gpu_calls": 562,
+    "before_total_calls": 1023,
+    "before_gpu_pct": 54.94,
+    "after_gpu_calls": 657,
+    "after_total_calls": 726,
+    "after_gpu_pct": 90.5,
+    "combined_100_passed": 88,
+    "combined_1_40_passed": 38,
+    "combined_41_100_passed": 50,
+    "combined_100_gpu_calls": 9432,
+    "combined_100_total_calls": 9874,
+    "combined_100_gpu_pct": 95.52,
+    "boot_cpu_s_while_frozen": 0.0,
+    "jail_calls": 0
+  },
+  "tasks": {
+    "64_c_makefile_libdeps": {
+      "greedy_passed": false,
+      "kway_passed": false,
+      "winner_branch": null,
+      "cancelled_branches": 3,
+      "wall_s": 255.03,
+      "gpu_calls": 85,
+      "total_calls": 86
+    },
+    "65_c_ctypes_stats_binding": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 91.37,
+      "gpu_calls": 149,
+      "total_calls": 158
+    },
+    "81_rollup_access_logs": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 0,
+      "wall_s": 123.86,
+      "gpu_calls": 154,
+      "total_calls": 196
+    },
+    "83_review_stats_jq": {
+      "greedy_passed": true,
+      "kway_passed": true,
+      "winner_branch": 0,
+      "cancelled_branches": 3,
+      "wall_s": 28.02,
+      "gpu_calls": 59,
+      "total_calls": 59
+    },
+    "84_fix_collect_csv_script": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 3,
+      "wall_s": 32.34,
+      "gpu_calls": 71,
+      "total_calls": 73
+    },
+    "85_reproducible_release": {
+      "greedy_passed": false,
+      "kway_passed": true,
+      "winner_branch": 3,
+      "cancelled_branches": 1,
+      "wall_s": 72.56,
+      "gpu_calls": 139,
+      "total_calls": 154
+    }
+  }
+}

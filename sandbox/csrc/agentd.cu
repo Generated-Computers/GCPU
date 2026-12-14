@@ -58,6 +58,7 @@ __device__ __forceinline__ void agd_wmon(uint32_t kind, uint32_t aux, bool start
 #define SBX_CALL_DEADLINE() agd_call_deadline_ns()
 #define SBX_CC_WMON(slot) agd_wmon(3u /* AGW_CC */, (slot), false)
 #include "sbx_cc.h"
+#include "sbx_net_crypto.h"
 #include "../../core/csrc/abi.h"
 
 #define AGD_MAGIC 0x44474741u   // 'AGGD'
@@ -214,6 +215,7 @@ __device__ __noinline__ bool agd_append(Agd *D, uint32_t type, uint64_t req_id, 
             uint32_t tbits = 0; memcpy(&tbits, &tf, 4);
             hdr[8] = tbits;
             hdr[9] = sample >> 16;
+            if (tf > 0.0f) hdr[23] = GCPU_PACK_TOPKP(40u, 62258u);   // top_k=40, top_p=0.95 for coherent branch search
         }
         hdr[12] = Q4_IM_END; hdr[13] = Q4_ENDOFTEXT;
         hdr[20] = park ? GCPU_REQF_PARK : 0; hdr[21] = 0;
@@ -1174,8 +1176,182 @@ __global__ void __launch_bounds__(256) agd_kernel(Agd *D) {
 __device__ __noinline__ int agd_warm_rec(volatile int *p, int d) { int x[8]; for (int k = 0; k < 8; k++) x[k] = p[k % 2] + d; return d > 0 ? agd_warm_rec(p, d - 1) + x[d % 8] : x[0]; }
 __global__ void agd_warm(int *p) { int v[2] = {0, 1}; int r = agd_warm_rec(v, 2); if (p && r == 12345) *p = r; }
 
+// ------------------------------------------------------------------ Confidential Computing explicit-DMA gateway
+// When GCPU_CC_EXPLICIT=1 (or AGENTD_CC_EXPLICIT=1), AgdCtrl, task_ring, and ev_ring live ONLY in GPU HBM
+// (zero /dev/shm, zero cudaHostRegisterMapped, forced gpu_only=1). Tasks and events cross PCIe exclusively
+// as ChaCha20-Poly1305 ciphertext via explicit cudaMemcpyAsync on a dedicated non-blocking stream.
+struct AgdCcState {
+    uint8_t k_c2g[32];
+    uint8_t k_g2c[32];
+    uint64_t last_seq_in;
+    uint32_t ready;
+    uint32_t pad;
+    NetCcp ccp;
+    NetX25519 x25519_ws;
+    NetHmac hmac_ws;
+};
+
+__device__ static inline void agd_cc_nonce(uint8_t out12[12], uint8_t dir, uint64_t seq) {
+    out12[0] = dir; out12[1] = 0; out12[2] = 0; out12[3] = 0;
+    for (int i = 0; i < 8; i++) out12[4 + i] = (uint8_t)(seq >> (8 * i));
+}
+
+__global__ void k_agd_cc_seed(NetRng *drbg, const uint8_t *seed32) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && drbg) rng_seed(drbg, seed32);
+}
+
+__global__ void k_agd_cc_selftest(uint32_t *ok_out) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !ok_out) return;
+    const uint8_t key[32] = {
+        0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+        0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f};
+    const uint8_t nonce[12] = {0x07,0x00,0x00,0x00,0x40,0x41,0x42,0x43,0x44,0x45,0x46,0x47};
+    const uint8_t aad[12] = {0x50,0x51,0x52,0x53,0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7};
+    const char pt_str[] = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    const uint8_t exp_tag[16] = {
+        0x1a,0xe1,0x0b,0x59,0x4f,0x09,0xe2,0x6a,0x7e,0x90,0x2e,0xcb,0xd0,0x60,0x06,0x91};
+    NetCcp ccp;
+    uint8_t ct[120], dec[120], tag[16], tag2[16];
+    chacha_setkey(&ccp.c, key);
+    ccp_crypt(&ccp, nonce, aad, 12, (const uint8_t *)pt_str, ct, 114, false, tag);
+    bool ok = nc_ct_eq(tag, exp_tag, 16);
+    chacha_setkey(&ccp.c, key);
+    ccp_crypt(&ccp, nonce, aad, 12, ct, dec, 114, true, tag2);
+    ok = ok && nc_ct_eq(tag2, exp_tag, 16) && nc_ct_eq(dec, (const uint8_t *)pt_str, 114);
+    *ok_out = ok ? 0u : 1u;
+}
+
+__global__ void k_agd_cc_handshake(AgdCcState *cc, NetRng *drbg, const uint8_t *client_pub32,
+                                   uint8_t *out48, uint32_t *meta) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !cc) return;
+    uint8_t priv[32], pub[32], shared[32], salt[16], prk[32];
+    rng_bytes(drbg, priv, 32);
+    rng_bytes(drbg, salt, 16);
+    bool ok = x25519_base(&cc->x25519_ws, pub, priv);
+    if (ok) ok = x25519(&cc->x25519_ws, shared, priv, client_pub32);
+    if (ok) {
+        hkdf_extract(&cc->hmac_ws, NH_SHA256, salt, 16, shared, 32, prk);
+        hkdf_expand(&cc->hmac_ws, NH_SHA256, prk, 32, (const uint8_t *)"gcpu-agentd-c2g", 15, cc->k_c2g, 32);
+        hkdf_expand(&cc->hmac_ws, NH_SHA256, prk, 32, (const uint8_t *)"gcpu-agentd-g2c", 15, cc->k_g2c, 32);
+        cc->last_seq_in = 0;
+        cc->ready = 1;
+        nc_cpy(out48, pub, 32);
+        nc_cpy(out48 + 32, salt, 16);
+        meta[0] = 0;
+    } else {
+        meta[0] = 1;
+    }
+    nc_zero(priv, 32); nc_zero(shared, 32); nc_zero(prk, 32);
+}
+
+__global__ void k_agd_cc_submit(AgdCcState *cc, AgdCtrl *ctl, uint8_t *task_ring, uint64_t seq,
+                                const uint8_t *ct_in, uint32_t ct_len, const uint8_t *tag_in16,
+                                uint8_t *pt_buf, uint32_t *meta) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !cc) return;
+    if (!cc->ready || seq == 0 || seq <= cc->last_seq_in || ct_len < sizeof(AgdTask) || ct_len > ctl->task_bytes) {
+        meta[0] = 2; return;
+    }
+    uint8_t nonce[12], calc_tag[16];
+    agd_cc_nonce(nonce, 0, seq);
+    chacha_setkey(&cc->ccp.c, cc->k_c2g);
+    ccp_crypt(&cc->ccp, nonce, (const uint8_t *)"GCPU-AGD-TASK", 13, ct_in, pt_buf, ct_len, true, calc_tag);
+    if (!nc_ct_eq(calc_tag, tag_in16, 16)) {
+        nc_zero(pt_buf, ct_len);
+        meta[0] = 13; return;
+    }
+    const AgdTask *tk = (const AgdTask *)pt_buf;
+    const size_t need = sizeof(AgdTask) + (size_t)tk->n_prompt * 4u + (size_t)tk->ws_len;
+    if (need > ct_len) {
+        nc_zero(pt_buf, ct_len);
+        meta[0] = 3; return;
+    }
+    const uint64_t tail = vload64((volatile uint64_t *)&ctl->task_tail);
+    const uint64_t head = vload64((volatile uint64_t *)&ctl->task_head);
+    if (tail - head >= ctl->ntask) {
+        nc_zero(pt_buf, ct_len);
+        meta[0] = 11; return;
+    }
+    cc->last_seq_in = seq;
+    uint8_t *dst = task_ring + (tail % ctl->ntask) * (size_t)ctl->task_bytes;
+    // Copy payload and header (leaving seq=0 first, then writing seq=tail+1 last with fence)
+    nc_cpy(dst + 8, pt_buf + 8, ct_len - 8);
+    nc_zero(pt_buf, ct_len);
+    __threadfence();
+    vstore64((volatile uint64_t *)dst, tail + 1);
+    __threadfence();
+    vstore64((volatile uint64_t *)&ctl->task_tail, tail + 1);
+    meta[0] = 0;
+}
+
+__global__ void k_agd_cc_poll(AgdCcState *cc, AgdCtrl *ctl, const uint8_t *ev_ring, uint64_t seq,
+                              uint32_t max_ev, uint32_t out_cap, uint8_t *pt_buf, uint8_t *ct_out, uint32_t *meta) {
+    if (threadIdx.x != 0 || blockIdx.x != 0 || !cc) return;
+    if (!cc->ready || seq == 0 || out_cap < 32) { meta[0] = 2; meta[1] = 0; meta[2] = 0; return; }
+    const uint64_t tail = vload64((volatile uint64_t *)&ctl->ev_tail);
+    uint64_t head = vload64((volatile uint64_t *)&ctl->ev_head);
+    uint32_t count = 0;
+    uint32_t off = 4; // reserve [u32 count]
+    while (head < tail && count < max_ev) {
+        const AgdEvent *ev = (const AgdEvent *)(ev_ring + (head % ctl->nev) * (size_t)ctl->ev_bytes);
+        if (vload64((const volatile uint64_t *)&ev->seq) != head + 1) break;
+        const uint32_t rec_len = (uint32_t)sizeof(AgdEvent) + ev->len;
+        if (off + rec_len + 16 > out_cap) break;
+        nc_cpy(pt_buf + off, (const uint8_t *)ev, rec_len);
+        off += rec_len;
+        head++;
+        count++;
+    }
+    if (count == 0) {
+        meta[0] = 0; meta[1] = 0; meta[2] = 0; return;
+    }
+    nc_putle32(pt_buf, count);
+    __threadfence();
+    vstore64((volatile uint64_t *)&ctl->ev_head, head);
+    uint8_t nonce[12];
+    agd_cc_nonce(nonce, 1, seq);
+    chacha_setkey(&cc->ccp.c, cc->k_g2c);
+    ccp_crypt(&cc->ccp, nonce, (const uint8_t *)"GCPU-AGD-EVNT", 13, pt_buf, ct_out, off, false, ct_out + off);
+    nc_zero(pt_buf, off);
+    meta[0] = 0;
+    meta[1] = count;
+    meta[2] = off;
+}
+
+__global__ void k_agd_cc_mark_running(AgdCtrl *ctl) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && ctl) {
+        ctl->magic = AGD_MAGIC; ctl->version = 2; ctl->state = 1;
+        __threadfence_system();
+    }
+}
+
+__global__ void k_agd_cc_stop(AgdCtrl *ctl, AgdCcState *cc) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        if (ctl) { VU32(ctl->stop) = 1u; __threadfence_system(); }
+        if (cc) nc_zero(cc, (uint32_t)sizeof(AgdCcState));
+    }
+}
+
+__global__ void k_agd_cc_stats(const AgdCtrl *ctl, uint64_t *out18) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && ctl && out18) {
+        for (int i = 0; i < AGD_STATS; i++) out18[i] = vload64((const volatile uint64_t *)&ctl->stat[i]);
+        out18[AGD_STATS] = vload64((const volatile uint64_t *)&ctl->heartbeat);
+        out18[AGD_STATS + 1] = (uint64_t)VU32(ctl->state);
+    }
+}
+
 // ------------------------------------------------------------------ host API (called from the boot process)
-struct AgdHost { Agd *D; AgdCtrl *ctl; size_t bytes; cudaStream_t s; uint8_t *tokimg; int folded; uint32_t nworkers; };
+struct AgdHost {
+    Agd *D; AgdCtrl *ctl; size_t bytes; cudaStream_t s; uint8_t *tokimg; int folded; uint32_t nworkers;
+    int cc_explicit;
+    uint8_t *d_region;
+    AgdCcState *d_cc;
+    NetRng *d_cc_drbg;
+    uint8_t *d_cc_in, *d_cc_out, *d_cc_pt;
+    uint32_t *d_cc_meta;
+    uint64_t *d_cc_stats;
+    size_t cc_in_cap, cc_out_cap;
+    cudaStream_t cc_stream;
+};
 
 #define HCK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "agentd: %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); return -1; } } while (0)
 
@@ -1185,7 +1361,7 @@ extern "C" size_t agentd_region_bytes(uint32_t ntask, uint32_t task_bytes, uint3
 
 // Phase 1 (before the engine's resident loop is launched: allocations, copies and the stack limit would wait
 // for an idle device afterwards): claim a lane, create the region, load tables, carve the agents.
-// shm_name: the agentd region (/dev/shm/<shm_name>); engine_shm: the engine region's host pointer.
+// shm_name: the agentd region (/dev/shm/<shm_name>); engine_shm: the engine region's host pointer (or HBM ptr in CC explicit mode).
 // Workers: AGENTD_WORKERS (default 4) worker blocks next to the dispatcher block.
 extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char *tok_path, uint32_t max_agents, uint32_t think,
                             uint32_t ino, uint64_t data_bytes, uint64_t arena_bytes, uint32_t max_turn_tokens, void **out) {
@@ -1196,46 +1372,98 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
     if (nworkers < 1) nworkers = 1;
     if (nworkers > AGD_MAX_WORKERS) nworkers = AGD_MAX_WORKERS;
     if (nworkers > max_agents) nworkers = max_agents;
-    GcpuCtrl *ec = (GcpuCtrl *)engine_shm;
+
+    const char *cc_env1 = getenv("GCPU_CC_EXPLICIT"), *cc_env2 = getenv("AGENTD_CC_EXPLICIT");
+    int cc_explicit = ((cc_env1 && atoi(cc_env1) != 0) || (cc_env2 && atoi(cc_env2) != 0)) ? 1 : 0;
+    if (!cc_explicit && engine_shm) {
+        cudaPointerAttributes attr{};
+        if (cudaPointerGetAttributes(&attr, engine_shm) == cudaSuccess && attr.type == cudaMemoryTypeDevice)
+            cc_explicit = 1;
+        else cudaGetLastError();
+    }
+
+    GcpuCtrl ec_copy{};
+    GcpuCtrl *ec = &ec_copy;
+    if (cc_explicit) {
+        HCK(cudaMemcpy(&ec_copy, engine_shm, sizeof(GcpuCtrl), cudaMemcpyDeviceToHost));
+    } else {
+        ec = (GcpuCtrl *)engine_shm;
+    }
     // claim a lane (boot time: no client is connected yet)
     int lane = -1;
     for (uint32_t k = 0; k < ec->nlanes; k++)
         if (ec->lane_in[k].tok_head == GCPU_CLIENT_OFF && ec->lane_in[k].req_tail == ec->lane_out[k].req_head) { lane = (int)k; break; }
     if (lane < 0) { fprintf(stderr, "agentd: no free engine lane\n"); return -1; }
-    ec->lane_in[lane].tok_head = ec->lane_out[lane].tok_tail;
-    // region
-    const uint32_t ntask = 16, task_bytes = 8u << 20, nev = 4096, ev_bytes = 64u << 10, njail = 8, jail_bytes = 32u << 20;
-    size_t bytes = agentd_region_bytes(ntask, task_bytes, nev, ev_bytes, njail, jail_bytes);
-    char path[256]; snprintf(path, sizeof path, "/dev/shm/%s", shm_name);
-    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0 || ftruncate(fd, (off_t)bytes) != 0) { fprintf(stderr, "agentd: cannot create %s\n", path); return -1; }
-    uint8_t *base = (uint8_t *)mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (base == MAP_FAILED) return -1;
-    memset(base, 0, 4096);
-    HCK(cudaHostRegister(base, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable));
-    AgdCtrl *ctl = (AgdCtrl *)base;
-    ctl->max_agents = max_agents; ctl->think = think; ctl->ntask = ntask; ctl->task_bytes = task_bytes; ctl->nev = nev;
-    ctl->ev_bytes = ev_bytes; ctl->njail = njail; ctl->jail_bytes = jail_bytes; ctl->lane = (uint32_t)lane;
-    ctl->nworkers = nworkers;
-    // device views
-    uint8_t *dbase, *debase;
-    HCK(cudaHostGetDevicePointer((void **)&dbase, base, 0));
-    if (cudaHostGetDevicePointer((void **)&debase, engine_shm, 0) != cudaSuccess) {   // not registered (test harness)
-        cudaGetLastError();
-        HCK(cudaHostRegister(engine_shm, ec->tok_off + (size_t)ec->nlanes * ec->tok_cap * sizeof(GcpuTok), cudaHostRegisterMapped | cudaHostRegisterPortable));
-        HCK(cudaHostGetDevicePointer((void **)&debase, engine_shm, 0));
+    if (cc_explicit) {
+        uint64_t th = ec->lane_out[lane].tok_tail;
+        size_t off = offsetof(GcpuCtrl, lane_in) + (size_t)lane * sizeof(GcpuLaneIn) + offsetof(GcpuLaneIn, tok_head);
+        HCK(cudaMemcpy((uint8_t *)engine_shm + off, &th, sizeof(uint64_t), cudaMemcpyHostToDevice));
+        ec->lane_in[lane].tok_head = th;
+    } else {
+        ec->lane_in[lane].tok_head = ec->lane_out[lane].tok_tail;
     }
+
     Agd H; memset(&H, 0, sizeof(H));
-    H.ctl = (AgdCtrl *)dbase;
-    H.task = dbase + 4096; H.ev = H.task + (size_t)ntask * task_bytes; H.jq = H.ev + (size_t)nev * ev_bytes; H.jr = H.jq + (size_t)njail * jail_bytes;
-    H.ectl = (GcpuCtrl *)debase;
-    H.req_cap = ec->req_cap; H.req_rec_bytes = ec->req_rec_bytes; H.tok_cap = ec->tok_cap; H.max_prompt = ec->max_prompt;
-    H.ereq = debase + ec->req_off + (size_t)lane * ec->req_cap * ec->req_rec_bytes;
-    H.etok = (GcpuTok *)(debase + ec->tok_off + (size_t)lane * ec->tok_cap * sizeof(GcpuTok));
-    H.tok_head = ec->lane_out[lane].tok_tail; H.req_tail = ec->lane_in[lane].req_tail; H.lane = (uint32_t)lane;
-    H.nworkers = nworkers; H.max_agents = max_agents;
-    { const char *go = getenv("AGENTD_GPU_ONLY"); H.gpu_only = go && atoi(go) ? 1u : 0u; ctl->gpu_only = H.gpu_only; }
+    AgdCtrl *ctl_host_or_dev = nullptr;
+    uint8_t *d_region = nullptr;
+    size_t bytes = 0;
+    uint32_t ntask, task_bytes, nev, ev_bytes, njail, jail_bytes;
+    if (cc_explicit) {
+        // Confidential Computing explicit-copy DMA mode: rings live ONLY in GPU HBM (zero /dev/shm, zero cudaHostRegisterMapped!).
+        ntask = 8; task_bytes = 8u << 20; nev = 2048; ev_bytes = 64u << 10; njail = 1; jail_bytes = 4096;
+        bytes = agentd_region_bytes(ntask, task_bytes, nev, ev_bytes, njail, jail_bytes);
+        HCK(cudaMalloc(&d_region, bytes));
+        HCK(cudaMemset(d_region, 0, bytes));
+        AgdCtrl hctl{};
+        hctl.max_agents = max_agents; hctl.think = think; hctl.ntask = ntask; hctl.task_bytes = task_bytes;
+        hctl.nev = nev; hctl.ev_bytes = ev_bytes; hctl.njail = njail; hctl.jail_bytes = jail_bytes;
+        hctl.lane = (uint32_t)lane; hctl.nworkers = nworkers; hctl.gpu_only = 1u;
+        HCK(cudaMemcpy(d_region, &hctl, sizeof(AgdCtrl), cudaMemcpyHostToDevice));
+        ctl_host_or_dev = (AgdCtrl *)d_region;
+        uint8_t *dbase = d_region;
+        uint8_t *debase = (uint8_t *)engine_shm;
+        H.ctl = (AgdCtrl *)dbase;
+        H.task = dbase + 4096; H.ev = H.task + (size_t)ntask * task_bytes; H.jq = H.ev + (size_t)nev * ev_bytes; H.jr = H.jq + (size_t)njail * jail_bytes;
+        H.ectl = (GcpuCtrl *)debase;
+        H.req_cap = ec->req_cap; H.req_rec_bytes = ec->req_rec_bytes; H.tok_cap = ec->tok_cap; H.max_prompt = ec->max_prompt;
+        H.ereq = debase + ec->req_off + (size_t)lane * ec->req_cap * ec->req_rec_bytes;
+        H.etok = (GcpuTok *)(debase + ec->tok_off + (size_t)lane * ec->tok_cap * sizeof(GcpuTok));
+        H.tok_head = ec->lane_out[lane].tok_tail; H.req_tail = ec->lane_in[lane].req_tail; H.lane = (uint32_t)lane;
+        H.nworkers = nworkers; H.max_agents = max_agents;
+        H.gpu_only = 1u;
+    } else {
+        ntask = 16; task_bytes = 8u << 20; nev = 4096; ev_bytes = 64u << 10; njail = 8; jail_bytes = 32u << 20;
+        bytes = agentd_region_bytes(ntask, task_bytes, nev, ev_bytes, njail, jail_bytes);
+        char path[256]; snprintf(path, sizeof path, "/dev/shm/%s", shm_name);
+        int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0 || ftruncate(fd, (off_t)bytes) != 0) { fprintf(stderr, "agentd: cannot create %s\n", path); return -1; }
+        uint8_t *base = (uint8_t *)mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (base == MAP_FAILED) return -1;
+        memset(base, 0, 4096);
+        HCK(cudaHostRegister(base, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable));
+        AgdCtrl *ctl = (AgdCtrl *)base;
+        ctl->max_agents = max_agents; ctl->think = think; ctl->ntask = ntask; ctl->task_bytes = task_bytes; ctl->nev = nev;
+        ctl->ev_bytes = ev_bytes; ctl->njail = njail; ctl->jail_bytes = jail_bytes; ctl->lane = (uint32_t)lane;
+        ctl->nworkers = nworkers;
+        ctl_host_or_dev = ctl;
+        uint8_t *dbase, *debase;
+        HCK(cudaHostGetDevicePointer((void **)&dbase, base, 0));
+        if (cudaHostGetDevicePointer((void **)&debase, engine_shm, 0) != cudaSuccess) {   // not registered (test harness)
+            cudaGetLastError();
+            HCK(cudaHostRegister(engine_shm, ec->tok_off + (size_t)ec->nlanes * ec->tok_cap * sizeof(GcpuTok), cudaHostRegisterMapped | cudaHostRegisterPortable));
+            HCK(cudaHostGetDevicePointer((void **)&debase, engine_shm, 0));
+        }
+        H.ctl = (AgdCtrl *)dbase;
+        H.task = dbase + 4096; H.ev = H.task + (size_t)ntask * task_bytes; H.jq = H.ev + (size_t)nev * ev_bytes; H.jr = H.jq + (size_t)njail * jail_bytes;
+        H.ectl = (GcpuCtrl *)debase;
+        H.req_cap = ec->req_cap; H.req_rec_bytes = ec->req_rec_bytes; H.tok_cap = ec->tok_cap; H.max_prompt = ec->max_prompt;
+        H.ereq = debase + ec->req_off + (size_t)lane * ec->req_cap * ec->req_rec_bytes;
+        H.etok = (GcpuTok *)(debase + ec->tok_off + (size_t)lane * ec->tok_cap * sizeof(GcpuTok));
+        H.tok_head = ec->lane_out[lane].tok_tail; H.req_tail = ec->lane_in[lane].req_tail; H.lane = (uint32_t)lane;
+        H.nworkers = nworkers; H.max_agents = max_agents;
+        { const char *go = getenv("AGENTD_GPU_ONLY"); H.gpu_only = go && atoi(go) ? 1u : 0u; ctl->gpu_only = H.gpu_only; }
+    }
     // tokenizer tables in device memory
     FILE *f = fopen(tok_path, "rb"); if (!f) { fprintf(stderr, "agentd: no tokenizer tables %s\n", tok_path); return -1; }
     fseek(f, 0, SEEK_END); long tn = ftell(f); fseek(f, 0, SEEK_SET);
@@ -1305,21 +1533,21 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
         if (cc) cvm_set_stop(&dD->stop);
         if (cc && cvm_set_mirror) cvm_set_mirror((uint8_t *)H.ctl + offsetof(AgdCtrl, cmon), (uint32_t)sizeof(H.ctl->cmon[0]), AGD_CMON);   // host-visible slot states
     }
-    // per-thread stack: the deepest static tool chain is ~4.8 KB (kernel -> agent step -> shell -> grep) plus the
-    // shell language's guarded recursion (SBX_SH_STACK, sbx_tools.h: sized for 7168); 7 KB costs ~1.4 GB of
-    // device-wide local memory on an A100
+    // per-thread stack: the deepest static tool chain is ~5.1 KB (kernel -> agent step -> shell -> grep), while
+    // make recipes and nested bash scripts (awk/jq/tar) need ~10 KB of recursion headroom. Defaulting to 16 KB
+    // (~3.2 GB on A100, +1.8 GB over 7 KB) eliminates GPU stack-guard declines on make and nested scripts.
     const char *stk = getenv("AGENTD_STACK");
-    HCK(cudaDeviceSetLimit(cudaLimitStackSize, stk ? (size_t)atol(stk) : 7168));
+    const size_t req_stk = stk ? (size_t)atol(stk) : 16384;
+    HCK(cudaDeviceSetLimit(cudaLimitStackSize, req_stk));
     agd_warm<<<1, 32>>>(nullptr);
     HCK(cudaGetLastError());
     // CUDA 12 loads kernels lazily at their first launch, and that load can wait for an idle device: a first launch
     // behind the engine's resident loop never returns. Load the persistent kernel now, while the device is idle.
     { cudaFuncAttributes fa; HCK(cudaFuncGetAttributes(&fa, agd_kernel));
       fprintf(stderr, "agentd: kernel loaded (%zu B local per thread, %d regs)\n", fa.localSizeBytes, fa.numRegs);
-      const size_t lim = stk ? (size_t)atol(stk) : 7168;
       // With -dc separate compilation, nvlink reports localSizeBytes == 0; use the measured 5120 B baseline so the stack guard stays conservative.
       const size_t base_local = fa.localSizeBytes ? fa.localSizeBytes : 5120;
-      uint32_t room = lim > base_local + 576 + 1792 ? (uint32_t)(lim - base_local - 576) : 0u;   // 0: SBX_SH_STACK
+      uint32_t room = req_stk > base_local + 576 + 1792 ? (uint32_t)(req_stk - base_local - 576) : 0u;   // 0: SBX_SH_STACK
       HCK(cudaMemcpyToSymbol(g_sh_room, &room, sizeof(room)));
       fprintf(stderr, "agentd: shell stack room %u B\n", room ? room : (uint32_t)SBX_SH_STACK); }
     HCK(cudaDeviceSynchronize());
@@ -1330,11 +1558,44 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
       HCK(cudaMemcpyToSymbol(g_mk_stack_room, &mk_room, sizeof(mk_room)));
       HCK(cudaMemcpyToSymbol(g_sbx_sh_room, &mk_room, sizeof(mk_room))); }   // and the shell's own guard (sbx_tools.h)
     cudaStream_t s; HCK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    AgdHost *h = new AgdHost{};
+    h->D = dD; h->ctl = ctl_host_or_dev; h->bytes = bytes; h->s = s; h->tokimg = dimg; h->folded = 0; h->nworkers = nworkers;
+    h->cc_explicit = cc_explicit; h->d_region = d_region;
+    if (cc_explicit) {
+        h->cc_in_cap = (size_t)task_bytes + 64u;
+        h->cc_out_cap = (4u << 20) + 64u;
+        HCK(cudaMalloc(&h->d_cc, sizeof(AgdCcState)));
+        HCK(cudaMemset(h->d_cc, 0, sizeof(AgdCcState)));
+        HCK(cudaMalloc(&h->d_cc_drbg, sizeof(NetRng)));
+        HCK(cudaMalloc(&h->d_cc_in, h->cc_in_cap));
+        HCK(cudaMalloc(&h->d_cc_out, h->cc_out_cap));
+        HCK(cudaMalloc(&h->d_cc_pt, h->cc_in_cap));
+        HCK(cudaMalloc(&h->d_cc_meta, 16));
+        HCK(cudaMalloc(&h->d_cc_stats, (AGD_STATS + 2) * sizeof(uint64_t)));
+        HCK(cudaStreamCreateWithFlags(&h->cc_stream, cudaStreamNonBlocking));
+        uint8_t seed[32];
+        int rfd = open("/dev/urandom", O_RDONLY);
+        if (rfd < 0 || read(rfd, seed, 32) != 32) { if (rfd >= 0) close(rfd); return -1; }
+        close(rfd);
+        HCK(cudaMemcpyAsync(h->d_cc_in, seed, 32, cudaMemcpyHostToDevice, h->cc_stream));
+        k_agd_cc_seed<<<1, 1, 0, h->cc_stream>>>(h->d_cc_drbg, h->d_cc_in);
+        HCK(cudaMemsetAsync(h->d_cc_in, 0, 32, h->cc_stream));
+        // Force-load CC gateway kernels BEFORE resident kernels start (CUDA 12 lazy-load safety).
+        k_agd_cc_selftest<<<1, 1, 0, h->cc_stream>>>(nullptr);
+        k_agd_cc_handshake<<<1, 1, 0, h->cc_stream>>>(nullptr, nullptr, nullptr, nullptr, nullptr);
+        k_agd_cc_submit<<<1, 1, 0, h->cc_stream>>>(nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr);
+        k_agd_cc_poll<<<1, 1, 0, h->cc_stream>>>(nullptr, nullptr, nullptr, 0, 0, 0, nullptr, nullptr, nullptr);
+        k_agd_cc_mark_running<<<1, 1, 0, h->cc_stream>>>(nullptr);
+        k_agd_cc_stop<<<1, 1, 0, h->cc_stream>>>(nullptr, nullptr);
+        k_agd_cc_stats<<<1, 1, 0, h->cc_stream>>>(nullptr, nullptr);
+        HCK(cudaStreamSynchronize(h->cc_stream));
+        nc_zero(seed, 32);
+    }
     HCK(cudaDeviceSynchronize());
-    AgdHost *h = new AgdHost{dD, ctl, bytes, s, dimg, 0, nworkers};
     *out = h;
-    fprintf(stderr, "agentd: lane %d, %u agents x %.0f MiB, %u worker blocks, region /dev/shm/%s (%.0f MiB)%s\n", lane, max_agents,
-            ab / 1048576.0, nworkers, shm_name, bytes / 1048576.0, H.gpu_only ? ", GPU-only (no host jail)" : "");
+    fprintf(stderr, "agentd: lane %d, %u agents x %.0f MiB, %u worker blocks, %s (%.0f MiB)%s\n", lane, max_agents,
+            ab / 1048576.0, nworkers, cc_explicit ? "HBM-only CC explicit-DMA (zero host-mapped shm)" : shm_name,
+            bytes / 1048576.0, H.gpu_only ? ", GPU-only (no host jail)" : "");
     return lane;
 }
 
@@ -1345,7 +1606,12 @@ extern "C" int agentd_launch(void *hp) {
     HCK(cudaGetLastError());
     if (pyvm_launch(nullptr) != 0) return -1;      // its own stream
     if (cvm_launch && cvm_launch(nullptr) != 0) return -1;   // the C toolchain's kernel: its own stream
-    h->ctl->magic = AGD_MAGIC; h->ctl->version = 2; h->ctl->state = 1;
+    if (h->cc_explicit) {
+        k_agd_cc_mark_running<<<1, 1, 0, h->cc_stream>>>(h->ctl);
+        HCK(cudaStreamSynchronize(h->cc_stream));
+    } else {
+        h->ctl->magic = AGD_MAGIC; h->ctl->version = 2; h->ctl->state = 1;
+    }
     return 0;
 }
 
@@ -1365,7 +1631,12 @@ extern "C" int agentd_fold(void *hp, void *graph) {
 }
 extern "C" int agentd_mark_running(void *hp) {
     AgdHost *h = (AgdHost *)hp;
-    h->ctl->magic = AGD_MAGIC; h->ctl->version = 2; h->ctl->state = 1;
+    if (h->cc_explicit) {
+        k_agd_cc_mark_running<<<1, 1, 0, h->cc_stream>>>(h->ctl);
+        HCK(cudaStreamSynchronize(h->cc_stream));
+    } else {
+        h->ctl->magic = AGD_MAGIC; h->ctl->version = 2; h->ctl->state = 1;
+    }
     return 0;
 }
 
@@ -1378,6 +1649,104 @@ extern "C" int agentd_start(void *engine_shm, const char *shm_name, const char *
 
 extern "C" int agentd_query(void *hp) {
     AgdHost *h = (AgdHost *)hp;
-    if (h->folded) return *(volatile uint32_t *)&h->ctl->state == 2 ? 0 : 600;   // part of the engine's graph
+    if (h->folded) {
+        if (h->cc_explicit) {
+            uint64_t st[AGD_STATS + 2] = {};
+            k_agd_cc_stats<<<1, 1, 0, h->cc_stream>>>(h->ctl, h->d_cc_stats);
+            if (cudaMemcpyAsync(st, h->d_cc_stats, sizeof(st), cudaMemcpyDeviceToHost, h->cc_stream) != cudaSuccess) return 600;
+            if (cudaStreamSynchronize(h->cc_stream) != cudaSuccess) return 600;
+            return st[AGD_STATS + 1] == 2 ? 0 : 600;
+        }
+        return *(volatile uint32_t *)&h->ctl->state == 2 ? 0 : 600;   // part of the engine's graph
+    }
     return (int)cudaStreamQuery(h->s);
+}
+
+// ---- Confidential Computing explicit-DMA + X25519/ChaCha20-Poly1305 agentd C API ----
+
+extern "C" int agentd_cc_enabled(void *hp) {
+    return (hp && ((AgdHost *)hp)->cc_explicit) ? 1 : 0;
+}
+
+extern "C" int agentd_cc_selftest(void *hp) {
+    AgdHost *h = (AgdHost *)hp;
+    if (!h || !h->cc_explicit) return -1;
+    uint32_t ok = 1;
+    k_agd_cc_selftest<<<1, 1, 0, h->cc_stream>>>(h->d_cc_meta);
+    HCK(cudaMemcpyAsync(&ok, h->d_cc_meta, 4, cudaMemcpyDeviceToHost, h->cc_stream));
+    HCK(cudaStreamSynchronize(h->cc_stream));
+    return (int)ok;
+}
+
+extern "C" int agentd_cc_handshake(void *hp, const uint8_t client_pub32[32],
+                                   uint8_t gpu_pub32[32], uint8_t salt16[16]) {
+    AgdHost *h = (AgdHost *)hp;
+    if (!h || !h->cc_explicit) return -1;
+    uint8_t out48[48]; uint32_t st = 1;
+    HCK(cudaMemcpyAsync(h->d_cc_in, client_pub32, 32, cudaMemcpyHostToDevice, h->cc_stream));
+    k_agd_cc_handshake<<<1, 1, 0, h->cc_stream>>>(h->d_cc, h->d_cc_drbg, h->d_cc_in, h->d_cc_out, h->d_cc_meta);
+    HCK(cudaMemcpyAsync(out48, h->d_cc_out, 48, cudaMemcpyDeviceToHost, h->cc_stream));
+    HCK(cudaMemcpyAsync(&st, h->d_cc_meta, 4, cudaMemcpyDeviceToHost, h->cc_stream));
+    HCK(cudaStreamSynchronize(h->cc_stream));
+    if (st != 0) return -(int)st;
+    memcpy(gpu_pub32, out48, 32);
+    memcpy(salt16, out48 + 32, 16);
+    return 0;
+}
+
+extern "C" int agentd_cc_submit_sealed(void *hp, uint64_t seq, const uint8_t *ct, uint32_t ct_len,
+                                       const uint8_t tag16[16]) {
+    AgdHost *h = (AgdHost *)hp;
+    if (!h || !h->cc_explicit || (size_t)ct_len + 16u > h->cc_in_cap) return -1;
+    uint32_t st = 1;
+    HCK(cudaMemcpyAsync(h->d_cc_in, ct, ct_len, cudaMemcpyHostToDevice, h->cc_stream));
+    HCK(cudaMemcpyAsync(h->d_cc_in + ct_len, tag16, 16, cudaMemcpyHostToDevice, h->cc_stream));
+    uint8_t *task_ring = h->d_region + 4096;
+    k_agd_cc_submit<<<1, 1, 0, h->cc_stream>>>(h->d_cc, h->ctl, task_ring, seq,
+                                               h->d_cc_in, ct_len, h->d_cc_in + ct_len, h->d_cc_pt, h->d_cc_meta);
+    HCK(cudaMemcpyAsync(&st, h->d_cc_meta, 4, cudaMemcpyDeviceToHost, h->cc_stream));
+    HCK(cudaStreamSynchronize(h->cc_stream));
+    return -(int)st;
+}
+
+extern "C" int agentd_cc_poll_sealed(void *hp, uint64_t seq, uint32_t max_ev, uint8_t *ct_out, uint32_t out_cap,
+                                     uint32_t *n_ev_out, uint32_t *ct_len_out, uint8_t tag16_out[16]) {
+    AgdHost *h = (AgdHost *)hp;
+    if (!h || !h->cc_explicit) return -1;
+    const uint32_t cap = (uint32_t)((size_t)out_cap < h->cc_out_cap ? out_cap : h->cc_out_cap);
+    uint8_t *ev_ring = h->d_region + 4096 + (size_t)8 * (8u << 20);
+    uint32_t meta[3] = {1, 0, 0};
+    k_agd_cc_poll<<<1, 1, 0, h->cc_stream>>>(h->d_cc, h->ctl, ev_ring, seq, max_ev, cap,
+                                             h->d_cc_pt, h->d_cc_out, h->d_cc_meta);
+    HCK(cudaMemcpyAsync(meta, h->d_cc_meta, 12, cudaMemcpyDeviceToHost, h->cc_stream));
+    HCK(cudaStreamSynchronize(h->cc_stream));
+    if (meta[0] != 0) return -(int)meta[0];
+    if (n_ev_out) *n_ev_out = meta[1];
+    if (ct_len_out) *ct_len_out = meta[2];
+    if (meta[1] > 0 && meta[2] > 0) {
+        HCK(cudaMemcpyAsync(ct_out, h->d_cc_out, meta[2], cudaMemcpyDeviceToHost, h->cc_stream));
+        HCK(cudaMemcpyAsync(tag16_out, h->d_cc_out + meta[2], 16, cudaMemcpyDeviceToHost, h->cc_stream));
+        HCK(cudaStreamSynchronize(h->cc_stream));
+    }
+    return 0;
+}
+
+extern "C" int agentd_cc_stop(void *hp) {
+    AgdHost *h = (AgdHost *)hp;
+    if (!h || !h->cc_explicit) return -1;
+    k_agd_cc_stop<<<1, 1, 0, h->cc_stream>>>(h->ctl, h->d_cc);
+    HCK(cudaStreamSynchronize(h->cc_stream));
+    return 0;
+}
+
+extern "C" int agentd_cc_stats(void *hp, uint64_t out_stats[AGD_STATS], uint64_t *heartbeat_out) {
+    AgdHost *h = (AgdHost *)hp;
+    if (!h || !h->cc_explicit) return -1;
+    uint64_t st[AGD_STATS + 2] = {};
+    k_agd_cc_stats<<<1, 1, 0, h->cc_stream>>>(h->ctl, h->d_cc_stats);
+    HCK(cudaMemcpyAsync(st, h->d_cc_stats, sizeof(st), cudaMemcpyDeviceToHost, h->cc_stream));
+    HCK(cudaStreamSynchronize(h->cc_stream));
+    if (out_stats) memcpy(out_stats, st, AGD_STATS * sizeof(uint64_t));
+    if (heartbeat_out) *heartbeat_out = st[AGD_STATS];
+    return 0;
 }

@@ -105,9 +105,16 @@ bench-sandbox: sandbox-gpu $(S)/vfs_fork_bench
 bench-scale: sandbox-gpu $(S)/vfs_fork_bench
 	python3 bench/sandbox_scale_bench.py --gpu $(or $(GPU),0)
 
+bench-nvptx: sandbox-gpu
+	python3 bench/native_nvptx_bench.py --gpu $(or $(GPU),0) --slots $(or $(SLOTS),8)
+
 test-core-cc: core
 	$(NVCC) -O2 -std=c++17 -arch=$(ARCH) -o /tmp/test_cc_explicit_lane core/tests/test_cc_explicit_lane.cu -Lcore/gcpu_core -Xlinker -rpath,$(abspath core/gcpu_core) -lgcpu_core
 	CUDA_VISIBLE_DEVICES=$(or $(GPU),0) /tmp/test_cc_explicit_lane
+
+test-top-kp: core
+	$(NVCC) -O2 -std=c++17 -arch=$(ARCH) -o /tmp/test_top_kp_sampling core/tests/test_top_kp_sampling.cu -Lcore/gcpu_core -Xlinker -rpath,$(abspath core/gcpu_core) -lgcpu_core
+	CUDA_VISIBLE_DEVICES=$(or $(GPU),0) /tmp/test_top_kp_sampling
 
 stack-check:
 	cd sandbox && python3 tests/stack_budget.py $(if $(LOG),--log $(abspath $(LOG)),)
@@ -115,4 +122,4 @@ stack-check:
 clean:
 	rm -rf $(S)/obj; $(MAKE) -C vm clean; rm -f $(S)/*.so $(S)/sh_gpu_test $(S)/tok_gpu_test core/gcpu_core/*.so core/gcpu_core/gcpu-rdma
 
-.PHONY: all core sandbox sandbox-gpu vm stack-check gpu-tests tokenizer test demo bench-sandbox bench-scale test-core-cc clean
+.PHONY: all core sandbox sandbox-gpu agentd-npy agentd-rdma vm stack-check gpu-tests tokenizer test demo bench-sandbox bench-scale bench-nvptx test-core-cc test-top-kp clean

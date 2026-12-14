@@ -44,10 +44,11 @@ class EngineLane:
     def new_id(self):
         return self._base | next(self._ids)
 
-    def submit(self, rid, ids, max_new, cb, temperature=0.0, seed=0, eos=EOS, ckpt=0):
+    def submit(self, rid, ids, max_new, cb, temperature=0.0, seed=0, eos=EOS, ckpt=0, top_k=0, top_p=1.0):
         with self._lock:
             self._subs[rid] = cb
-        self.c.submit(rid, ids, max_new, temperature=temperature, seed=seed, eos=eos, ckpt=ckpt)
+        self.c.submit(rid, ids, max_new, temperature=temperature, seed=seed, eos=eos, ckpt=ckpt,
+                      top_k=top_k, top_p=top_p)
         self._wake.set()
 
     def cancel(self, rid):
@@ -386,9 +387,18 @@ class ChatService:
         stop = [stop] if isinstance(stop, str) else [s for s in (stop or []) if s]
         temp = body.get("temperature")
         temp = self.default_temperature if temp is None else float(temp)
+        top_p = body.get("top_p")
+        top_p = 1.0 if top_p is None else float(top_p)
+        if not (0.0 < top_p <= 1.0):
+            raise BadRequest("top_p must be in (0, 1]")
+        top_k = body.get("top_k")
+        top_k = 0 if top_k is None else int(top_k)
+        if top_k < 0:
+            raise BadRequest("top_k must be >= 0")
         seed = body.get("seed")
         seed = secrets.randbits(31) if seed is None else int(seed) & 0x7FFFFFFF
-        return dict(ids=ids, ckpt=ckpt, max_new=min(mx, room), stop=stop[:8], temperature=max(0.0, temp), seed=seed,
+        return dict(ids=ids, ckpt=ckpt, max_new=min(mx, room), stop=stop[:8], temperature=max(0.0, temp),
+                    top_k=top_k, top_p=top_p, seed=seed,
                     thinking=bool(think), tools=tools or [],
                     stream=bool(body.get("stream")),
                     include_usage=bool((body.get("stream_options") or {}).get("include_usage")))
@@ -430,7 +440,8 @@ class ChatService:
         n_tok, finish, t_first = 0, None, None
         async with self.slots:
             self.lane.submit(rid, p["ids"], p["max_new"], lambda recs: loop.call_soon_threadsafe(q.put_nowait, recs),
-                             temperature=p["temperature"], seed=p["seed"], ckpt=p.get("ckpt", 0))
+                             temperature=p["temperature"], seed=p["seed"], ckpt=p.get("ckpt", 0),
+                             top_k=p.get("top_k", 0), top_p=p.get("top_p", 1.0))
             self.stats["requests"] += 1
             try:
                 while finish is None:

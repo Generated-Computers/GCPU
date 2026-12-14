@@ -60,11 +60,33 @@ std::string g_mps_shm;
 
 #define NCK(x) do { CUresult e_ = (x); if (e_ != CUDA_SUCCESS) { const char *s_ = "?"; cuGetErrorString(e_, &s_); fprintf(stderr, "npyvm: %s at %s:%d\n", s_, __FILE__, __LINE__); return nullptr; } } while (0)
 
-// writable globals of a module (ELF symtab of the cubin: objects in .nv.global / .nv.global.init), except gcpu_ctl
+// Fast GPU snapshot kernel: copies all ntab global entries [src, dst, len] into the snapshot slab in one launch.
+__global__ void npy_snapshot_globals_kernel(const uint64_t *tab, uint32_t ntab) {
+    for (uint32_t e = blockIdx.x * blockDim.x + threadIdx.x; e < ntab; e += gridDim.x * blockDim.x) {
+        const uint8_t *src = (const uint8_t *)tab[3 * e];
+        uint8_t *dst = (uint8_t *)tab[3 * e + 1];
+        const uint64_t n = tab[3 * e + 2];
+        if (!((uintptr_t)dst & 7) && !((uintptr_t)src & 7) && !(n & 7)) {
+            uint64_t *d64 = (uint64_t *)dst; const uint64_t *s64 = (const uint64_t *)src;
+            for (uint64_t b = 0; b < n / 8; b++) d64[b] = s64[b];
+        } else {
+            for (uint64_t b = 0; b < n; b++) dst[b] = src[b];
+        }
+    }
+}
+
+// Writable globals of a module (ELF symtab: .nv.global / .nv.global.init, except gcpu_ctl).
+// Uses 2-probe ELF section linearity (4 driver calls instead of ~23k cuModuleGetGlobal calls per slot).
 bool globals(const std::vector<char> &img, CUmodule m, std::vector<std::pair<CUdeviceptr, size_t>> &out) {
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)img.data();
     const Elf64_Shdr *sh = (const Elf64_Shdr *)(img.data() + eh->e_shoff);
     const char *shstr = img.data() + sh[eh->e_shstrndx].sh_offset;
+    struct SymInfo { const char *name; uint64_t val, size; uint16_t shndx; };
+    std::vector<SymInfo> syms;
+    std::vector<CUdeviceptr> sec_base(eh->e_shnum, 0);
+    std::vector<bool> sec_linear(eh->e_shnum, false);
+    std::vector<int> sec_first(eh->e_shnum, -1), sec_last(eh->e_shnum, -1);
+
     for (int i = 0; i < eh->e_shnum; i++) {
         if (sh[i].sh_type != SHT_SYMTAB) continue;
         const Elf64_Sym *sy = (const Elf64_Sym *)(img.data() + sh[i].sh_offset);
@@ -73,9 +95,32 @@ bool globals(const std::vector<char> &img, CUmodule m, std::vector<std::pair<CUd
             if (ELF64_ST_TYPE(sy[k].st_info) != STT_OBJECT || sy[k].st_shndx == 0 || sy[k].st_shndx >= eh->e_shnum) continue;
             std::string sn = shstr + sh[sy[k].st_shndx].sh_name;
             if (sn != ".nv.global" && sn != ".nv.global.init") continue;
-            if (!strcmp(str + sy[k].st_name, "gcpu_ctl")) continue;
+            const char *nm = str + sy[k].st_name;
+            if (!strcmp(nm, "gcpu_ctl")) continue;
+            int idx = (int)syms.size();
+            syms.push_back({nm, sy[k].st_value, sy[k].st_size, sy[k].st_shndx});
+            if (sec_first[sy[k].st_shndx] < 0) sec_first[sy[k].st_shndx] = idx;
+            sec_last[sy[k].st_shndx] = idx;
+        }
+    }
+    for (int s = 0; s < eh->e_shnum; s++) {
+        int a = sec_first[s], b = sec_last[s];
+        if (a < 0) continue;
+        CUdeviceptr pa = 0, pb = 0; size_t na = 0, nb = 0;
+        if (cuModuleGetGlobal(&pa, &na, m, syms[a].name) == CUDA_SUCCESS &&
+            cuModuleGetGlobal(&pb, &nb, m, syms[b].name) == CUDA_SUCCESS &&
+            (pb - pa) == (syms[b].val - syms[a].val)) {
+            sec_base[s] = pa - syms[a].val;
+            sec_linear[s] = true;
+        }
+    }
+    out.reserve(syms.size());
+    for (const auto &s : syms) {
+        if (sec_linear[s.shndx]) {
+            out.push_back({sec_base[s.shndx] + s.val, (size_t)s.size});
+        } else {
             CUdeviceptr p; size_t n;
-            if (cuModuleGetGlobal(&p, &n, m, str + sy[k].st_name) != CUDA_SUCCESS) return false;
+            if (cuModuleGetGlobal(&p, &n, m, s.name) != CUDA_SUCCESS) return false;
             out.push_back({p, n});
         }
     }
@@ -246,7 +291,8 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
         }
         std::vector<std::pair<CUdeviceptr, size_t>> gl;
         if (!globals(img, M.m, gl)) { fprintf(stderr, "npyvm: cannot list the module's globals\n"); return nullptr; }
-        // Pack all writable globals (8-byte aligned so gcpu_serve uses 64-bit copies) into one slab instead of ~23k cuMemAllocs.
+        // Pack all writable globals (8-byte aligned so gcpu_serve uses 64-bit copies) into one slab,
+        // and snapshot all ~23k globals in ONE GPU kernel launch instead of 23k host cuMemcpyDtoDAsync calls.
         size_t slab_bytes = 0;
         for (auto &[p, n] : gl) slab_bytes += (n + 7) & ~size_t(7);
         CUdeviceptr slab = 0;
@@ -256,18 +302,19 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
         size_t off = 0;
         for (auto &[p, n] : gl) {
             CUdeviceptr s = slab + off;
-            NCK(cuMemcpyDtoDAsync(s, p, n, st[k]));
             tab.push_back(p); tab.push_back(s); tab.push_back(n);
             off += (n + 7) & ~size_t(7);
             gbytes += n;
         }
-        NCK(cuStreamSynchronize(st[k]));
         ntab = gl.size();
         NSlotH S; memset(&S, 0, sizeof S);
         S.c = (CUdeviceptr)g_dctl; S.k = k; S.ntab = (uint32_t)gl.size();
-        NCK(cuMemAlloc(&S.tab, tab.size() * 8)); NCK(cuMemcpyHtoD(S.tab, tab.data(), tab.size() * 8));
-        NCK(cuMemAlloc(&S.snap_ram, H.ram_size)); NCK(cuMemcpyDtoD(S.snap_ram, (CUdeviceptr)J.ram, H.ram_size));
-        NCK(cuMemAlloc(&S.snap_kmem, H.ksize)); NCK(cuMemcpyDtoD(S.snap_kmem, (CUdeviceptr)J.kmem, H.ksize));
+        NCK(cuMemAlloc(&S.tab, tab.size() * 8));
+        NCK(cuMemcpyHtoDAsync(S.tab, tab.data(), tab.size() * 8, st[k]));
+        npy_snapshot_globals_kernel<<<64, 256, 0, (cudaStream_t)st[k]>>>((const uint64_t *)S.tab, S.ntab);
+        NCK(cuMemAlloc(&S.snap_ram, H.ram_size)); NCK(cuMemcpyDtoDAsync(S.snap_ram, (CUdeviceptr)J.ram, H.ram_size, st[k]));
+        NCK(cuMemAlloc(&S.snap_kmem, H.ksize)); NCK(cuMemcpyDtoDAsync(S.snap_kmem, (CUdeviceptr)J.kmem, H.ksize, st[k]));
+        NCK(cuStreamSynchronize(st[k]));
         uint32_t mlow = 0; NCK(cuMemcpyDtoH(&mlow, (CUdeviceptr)J.kmem + rv::lx::K_MLOW, 4));
         S.lo_end = (c.brk + 4095) & ~4095u; S.hi_start = mlow & ~4095u; S.snap_brk = c.brk;
         NCK(cuMemAlloc(&M.slot, sizeof S)); NCK(cuMemcpyHtoD(M.slot, &S, sizeof S));

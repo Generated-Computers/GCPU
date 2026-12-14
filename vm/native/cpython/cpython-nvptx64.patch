@@ -1,0 +1,36 @@
+--- Python-3.12.16/Include/pyport.h	2026-10-25 19:24:37.000000000 +0100
++++ Python-3.12.16/Include/pyport.h	2026-12-10 12:03:17.018619802 +0100
+@@ -663,7 +663,9 @@
+ #      error "HAVE_THREAD_LOCAL is already defined"
+ #    endif
+ #    define HAVE_THREAD_LOCAL 1
+-#    ifdef thread_local
++#    if defined(__NVPTX__)  /* GCPU: one thread per module (process): a plain global */
++#      define _Py_thread_local
++#    elif defined(thread_local)
+ #      define _Py_thread_local thread_local
+ #    elif __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+ #      define _Py_thread_local _Thread_local
+--- Python-3.12.16/Include/cpython/pystate.h	2026-10-25 19:24:37.000000000 +0100
++++ Python-3.12.16/Include/cpython/pystate.h	2026-12-10 21:48:53.814501367 +0100
+@@ -248,6 +248,9 @@
+     _PyCFrame root_cframe;
+ };
+ 
++#ifndef GCPU_C_RECURSION_LIMIT
++#  define GCPU_C_RECURSION_LIMIT 200
++#endif
+ /* WASI has limited call stack. Python's recursion limit depends on code
+    layout, optimization, and WASI runtime. Wasmtime can handle about 700
+    recursions, sometimes less. 500 is a more conservative limit. */
+@@ -258,7 +261,9 @@
+ #    define C_RECURSION_LIMIT 500
+ #  endif
+ #else
+-#  if defined(__wasi__)
++#  if defined(__NVPTX__)  /* GCPU: the C stack is the GPU thread's local memory (cudaLimitStackSize) */
++#    define C_RECURSION_LIMIT GCPU_C_RECURSION_LIMIT
++#  elif defined(__wasi__)
+ #    define C_RECURSION_LIMIT 500
+ #  elif defined(__s390x__)
+ #    define C_RECURSION_LIMIT 800

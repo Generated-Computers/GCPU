@@ -1,0 +1,118 @@
+#!/bin/sh
+# GCPU native python3: CPython 3.12 compiled to NVIDIA GPU code (nvptx64, sm_80), with musl 1.2.5 ported to
+# nvptx64 as its libc and rvvm's Linux layer (vm/src/linux.h) as its kernel (device runtime gcpu_rt.cpp).
+# Everything is built under $NPY (RAID); nothing is installed system-wide.
+#
+#   vm/native/build.sh toolchain   clang/LLVM 23 from conda-forge into $NPY/llvm (micromamba, new env)
+#   vm/native/build.sh musl        musl-nvptx64: arch port (vm/native/musl) -> $NPY/sysroot (headers, libc.a, bc/libc.bc)
+#   vm/native/build.sh cpython     configure + compile CPython to bitcode (ncc.py) -> $NPY/out/py.bc (+ npy_glue)
+#   vm/native/build.sh usr         /usr tree: the rv32 stdlib (hard links) + _gcpu_zygote_n.py + _sysconfigdata
+#   vm/native/build.sh rt          device runtime -> $NPY/obj/gcpu_rt.bc
+#   vm/native/build.sh cubin [PROG.bc OUT]   link + internalize + O2 + break_cycles + llc + ptxas (default: python)
+#   vm/native/build.sh harness     host test harness -> $NPY/bin/npy_run
+# Toolchain notes: llvm-link's --only-needed applies to every input but the first (link the program first, then
+# libc); musl's libc.a has duplicate member names (merge obj/ instead); NVPTX rejects cyclic global initializers
+# (break_cycles.py); libm calls must stay calls (-fmath-errno: NVPTX cannot lower llvm.pow & co.); llc needs a big
+# host stack (ulimit -s unlimited) for CPython's global initializer chains.
+set -e
+NPY=${NPY:-/opt/gcpu-data/npy}
+PYRV=${PYRV:-/opt/gcpu-data/pyrv}
+L=$NPY/llvm/bin
+CUDA=${CUDA:-/usr/local/cuda-12.8}
+HERE=$(cd "$(dirname "$0")" && pwd)
+mkdir -p $NPY/obj $NPY/bin $NPY/out $NPY/src $NPY/build
+case $1 in
+toolchain)
+  MAMBA_ROOT_PREFIX=$NPY/mamba ~/bin/micromamba create -y -p $NPY/llvm -c conda-forge 'clang>=20' llvm-tools lld
+  cp $HERE/ncc.py $NPY/bin/ncc.py && chmod +x $NPY/bin/ncc.py
+  printf '#!/bin/sh\nexec %s/clang --target=nvptx64-nvidia-cuda -march=sm_80 -nogpulib -emit-llvm "$@"\n' $L > $NPY/bin/ncc
+  chmod +x $NPY/bin/ncc ;;
+musl)
+  M=$NPY/src/musl-1.2.5
+  if [ ! -d $M ]; then
+    tar xzf $PYRV/src/musl-1.2.5.tar.gz -C $NPY/src
+    cp -r $HERE/musl/arch $HERE/musl/src $M/
+    (cd $NPY/src && patch -p0 < $HERE/musl/musl-nvptx64.patch)
+    # VLAs (not supported on nvptx) in code python3 does not need: DNS, exec*, lsearch
+    (cd $M/src && rm -f network/if_nameindex.c search/lsearch.c process/execl.c process/execle.c process/execvp.c \
+       process/execlp.c network/recvmmsg.c network/res_msend.c)
+  fi
+  mkdir -p $NPY/build/musl && cd $NPY/build/musl
+  cat > config.mak <<EOF
+AR = $L/llvm-ar
+RANLIB = $L/llvm-ranlib
+ARCH = nvptx64
+srcdir = $M
+prefix = $NPY/sysroot
+exec_prefix = \$(prefix)
+bindir = \$(exec_prefix)/bin
+libdir = \$(prefix)/lib
+includedir = \$(prefix)/include
+syslibdir = /lib
+CC = $NPY/bin/ncc
+CFLAGS = -O2
+CFLAGS_AUTO = -fno-unwind-tables -fno-asynchronous-unwind-tables -w -Werror=implicit-function-declaration -Werror=implicit-int -Werror=int-conversion -Werror=incompatible-pointer-types -Qunused-arguments
+CFLAGS_C99FSE = -std=c99 -nostdinc -ffreestanding -fexcess-precision=standard -frounding-math -fno-strict-aliasing
+CFLAGS_NOSSP = -fno-stack-protector
+ADD_CFI = no
+MALLOC_DIR = mallocng
+SHARED_LIBS =
+EOF
+  cp $M/Makefile . && sed -i "s|^srcdir = .*||" Makefile
+  make -j48 lib/libc.a && make install-headers install-libs prefix=$NPY/sysroot
+  mkdir -p $NPY/sysroot/bc
+  # merge the objects (not the archive: duplicate member names such as free.o would be lost)
+  $L/llvm-link -o $NPY/sysroot/bc/libc.bc $(find obj/src -name '*.o' | sort) ;;
+cpython)
+  P=$NPY/src/Python-3.12.16
+  if [ ! -d $P ]; then
+    tar xf $PYRV/src/Python-3.12.16.tar.xz -C $NPY/src && (cd $NPY/src && patch -p0 < $HERE/cpython/cpython-nvptx64.patch) && python3 -I $HERE/cpython/table_static_strings.py $P
+  fi
+  mkdir -p $NPY/build/cpython && cd $NPY/build/cpython
+  [ -f Makefile ] || CONFIG_SITE=$HERE/cpython/config.site-nvptx PKG_CONFIG=false MODULE_BUILDTYPE=static CC=$NPY/bin/ncc.py \
+    AR=$L/llvm-ar RANLIB=$L/llvm-ranlib CFLAGS="-O2 -g0" $P/configure --host=riscv64-unknown-linux-musl \
+    --build=x86_64-pc-linux-gnu --with-build-python=$PYRV/build/host-inst/bin/python3.12 --prefix=/usr --disable-shared \
+    --disable-ipv6 --without-ensurepip --disable-test-modules --without-computed-gotos
+  make -j48 libpython3.12.a
+  $NPY/bin/ncc.py -O2 -I. -I$P/Include -c -o npy_glue.bc $HERE/npy_glue.c
+  $L/llvm-link -o $NPY/out/cpy.bc $(find . -name '*.o' -not -path './Programs/*' | sort)
+  $L/llvm-link -o $NPY/out/py.bc npy_glue.bc $NPY/out/cpy.bc ;;
+usr)
+  [ -d $NPY/fsroot/usr ] || { mkdir -p $NPY/fsroot && cp -al $PYRV/fsroot/usr $NPY/fsroot/; }
+  (cd $NPY/build/cpython && make pybuilddir.txt >/dev/null 2>&1 || true)
+  cp $NPY/build/cpython/build/lib.linux-riscv64-3.12/_sysconfigdata__linux_.py $NPY/fsroot/usr/lib/python3.12/
+  rm -f $NPY/fsroot/usr/lib/python3.12/_gcpu_zygote_n.py
+  python3 -I $HERE/mk_zygote.py $HERE/../guests/python/_gcpu_zygote.py $NPY/fsroot/usr/lib/python3.12/_gcpu_zygote_n.py ;;
+rt)
+  $L/clang -x c++ --target=nvptx64-nvidia-cuda -march=sm_80 -nogpulib -ffreestanding -fno-exceptions -fno-rtti -std=c++17 \
+    -O2 -emit-llvm -c -o $NPY/obj/gcpu_rt.bc $HERE/gcpu_rt.cpp ;;
+cubin)
+  PROG=${2:-$NPY/out/py.bc} OUT=${3:-$NPY/out/python}
+  if [ -z "$SKIP_OPT" ]; then   # SKIP_OPT=1: reuse $OUT.opt.bc
+  $L/llvm-link -o $OUT.prog.bc $PROG $NPY/obj/gcpu_rt.bc
+  $L/llvm-link -o $OUT.linked.bc $OUT.prog.bc --only-needed $NPY/sysroot/bc/libc.bc
+  $L/opt -internalize-public-api-list=gcpu_entry -internalize-public-api-list=gcpu_serve -internalize-public-api-list=gcpu_dispatch -internalize-public-api-list=gcpu_ctl \
+    -internalize-public-api-list=gcpu_anchor_data -internalize-public-api-list=gcpu_anchor_bss \
+    -passes="internalize,globaldce,${OPTPIPE:-default<O2>}" -o $OUT.opt.bc $OUT.linked.bc
+  fi
+  $L/llvm-dis -o $OUT.opt.ll $OUT.opt.bc
+  # parallel code generation: split into $NSPLIT modules (llvm-split), llc + ptxas -c each, nvlink (a monolithic
+  # ptxas of the 276 MB PTX takes far longer). --rename-dots: split externalizes privates such as .str.5
+  SD=$OUT.split; NSPLIT=${NSPLIT:-48}
+  mkdir -p $SD && find $SD -maxdepth 1 -name 'part*' -delete
+  python3 -I $HERE/break_cycles.py $OUT.opt.ll $SD/nc.ll --rename-dots --tramp
+  rm -f $OUT.opt.ll
+  $L/llvm-as -o $SD/nc.bc $SD/nc.ll && rm -f $SD/nc.ll
+  $L/llvm-split -j $NSPLIT -o $SD/part $SD/nc.bc
+  ulimit -s unlimited
+  # shared machine: every ptxas / nvlink is capped (MEMCAP_KB, default 64 GiB of virtual memory)
+  MEMCAP_KB=${MEMCAP_KB:-67108864}
+  ls $SD | grep -E '^part[0-9]+$' | xargs -P ${NJOBS:-16} -I{} sh -c \
+    "ulimit -v $MEMCAP_KB; $L/llc -O2 -mtriple=nvptx64-nvidia-cuda -mcpu=sm_80 -mattr=+ptx78 -o $SD/{}.ptx $SD/{} && \
+     $CUDA/bin/ptxas -c -arch=sm_80 ${PTXAS_OPT:--O3} --disable-optimizer-constants -o $SD/{}.o $SD/{}.ptx || echo FAILED {}" | grep FAILED && exit 1
+  (ulimit -v $MEMCAP_KB; timeout ${NVLINK_TIMEOUT:-7200} $CUDA/bin/nvlink -arch=sm_80 --suppress-stack-size-warning -o $OUT.cubin.tmp $SD/part*.o) && mv -f $OUT.cubin.tmp $OUT.cubin
+  ls -la $OUT.cubin ;;
+harness)
+  $CUDA/bin/nvcc -O2 -std=c++17 -I$HERE/../src -o $NPY/bin/npy_run $HERE/npy_run.cpp $HERE/../src/fs.cpp -lcuda ;;
+*) echo "usage: $0 toolchain|musl|cpython|usr|rt|cubin|harness" >&2; exit 2 ;;
+esac

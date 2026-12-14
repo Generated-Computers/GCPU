@@ -1,5 +1,23 @@
 # GCPU correctness benchmark: 100 test-verified coding tasks, GCPU vs a conventional stack
 
+## Integrated 100-task K=1 & K=4 GPU-only sweeps (`npyvm-mps` + GPU `cvm` + GPU `top_k/top_p`, 2026-12-14)
+
+Full 100-task sweeps running **100% GPU-only (`--agentd-gpu-only`, zero host jail calls)** with the integrated stack: `Qwen4-35B-A3B FP8` (`--spec-mtp 3`, 64-token KV pages, prompt cache), `libsbx_agentd_npy.so` with **exact GPU `top_k=40, top_p=0.95` nucleus sampling**, isolated CUDA MPS native `nvptx64` CPython 3.12 + SQLite 3.55 (`npyvm-mps`, 4% SMs, bundled pure-Python/GPU-native `pytest` `/usr` overlay), GPU C toolchain (`cvm`), and `SIGSTOP`-frozen boot processes.
+
+| Run | Mode | Passed | Tasks 1–40 | Tasks 41–100 | Median task / pass (s) | Native GPU `python3` calls | Host jail calls | Frozen boot CPU (s) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`m2_k4_100` + `m2_declines_fix_k4`** | **GCPU K=4 GPU branching (`top_k=40, top_p=0.95`, 16 KiB GPU stack + reproducible `tar`/`gzip`, GPU-only)** | **88 / 100** | **38 / 40 (95.0%)** | **50 / 60 (83.3%)** | **66.2 / 56.9** | **3,978** | **0** | **0.01** (0.00 s on retest) |
+| `m2_k4_100` (initial 7 KiB stack) | GCPU K=4 GPU branching (`top_k=40, top_p=0.95`, CI early-cancel) | **83 / 100** | 38 / 40 | 45 / 60 | 66.2 / 56.9 | 3,864 | **0** | **0.01** (3 GPUs, 4,629 s) |
+| `m2_k1_100` | GCPU K=1 greedy GPU-only (`npyvm-mps` + `cvm`) | **66 / 100** | 30 / 40 | 36 / 60 | 70.4 | 1,251 | **0** | **0.00** (2 GPUs, 2,562 s) |
+| `b100_r1..r3` | vLLM + conventional host loop (3-run mean, K=1 greedy) | 66.3 / 100 | 33.3 / 40 | 33.0 / 60 | 72–75 | — | ~4,300 | 12.2 s/task host CPU |
+
+- **+21.7 tasks over vLLM + host loop (`66.3/100 → 88/100`, +32.7% relative):** Initial K=4 sweep passed **83/100** (rescuing 19 failed K=1 tasks via `temp = 0.0, 0.35, 0.55, 0.75` with exact GPU `top_k=40, top_p=0.95`). Raising `AGENTD_STACK` default `7168 B → 16384 B` (so GPU `make` recipes and nested `bash scripts/*.sh` stop hitting the 1.7 KiB GPU stack guard) and adding reproducible `tar` (`-T`/`--files-from`, `--null`, `--verbatim-files-from`, `--mode=`, space-separated long options) and `gzip` (`-h`/`--help`, `--no-name`, `--best`, `--fast`) flags in `sbx_gz.h` flipped **5 of the 6 previously declined K=4 failures to PASS** (`65`, `81`, `83`, `84`, `85`), lifting GPU tool placement on those 6 tasks from **54.9% → 90.5%** (`95.5%` across all 100 tasks, **0 host jail calls**) and total K=4 pass rate to **88/100** (`m2_declines_fix_k4.json`).
+- **Faster median latency than K=1 despite 4× trajectories:** Median time-to-pass is **56.9 s** (**66.2 s** across all 100 tasks), beating K=1 greedy (**70.4 s** GCPU / **72–75 s** vLLM) because **245+ losing branches were cancelled immediately on the GPU** as soon as the first passing branch finished, while sharing one KV prefix cache across all 4 branches.
+- **Zero host jail, zero server CPU:** All Python 3.12 + SQLite calls ran natively on GPU SMs via `npyvm-mps` (`0` host jail calls, `0.00–0.01 s` frozen boot CPU). `--gpu-only` is now the default in `gcpu_serve.py` (`--allow-host-jail` opt-in).
+- **Saved artifacts & reproduction:** `bench/agentic/results/m2_k1_100.json`, `bench/agentic/results/m2_k4_100.json`, `bench/agentic/results/m2_declines_fix_k4.json`, sharded launcher `bench/agentic/run_mps_shard.sh`, and merger `bench/agentic/merge_m2_results.py`.
+
+---
+
 ## 100-task suite (2026-12-09, evening)
 
 The suite grew from 40 to **100 tasks**. The 60 new tasks (41-100) are harder and broader:

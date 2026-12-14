@@ -1,0 +1,50 @@
+--- musl-1.2.5/src/exit/exit.c	2024-03-01 03:07:33.000000000 +0100
++++ musl-1.2.5/src/exit/exit.c	2026-12-10 11:56:48.189968024 +0100
+@@ -16,9 +16,11 @@
+ 
+ static void libc_exit_fini(void)
+ {
++#ifndef __NVPTX__
+ 	uintptr_t a = (uintptr_t)&__fini_array_end;
+ 	for (; a>(uintptr_t)&__fini_array_start; a-=sizeof(void(*)()))
+ 		(*(void (**)())(a-sizeof(void(*)())))();
++#endif
+ 	_fini();
+ }
+ 
+--- musl-1.2.5/src/env/__libc_start_main.c	2024-03-01 03:07:33.000000000 +0100
++++ musl-1.2.5/src/env/__libc_start_main.c	2026-12-10 11:56:48.189968024 +0100
+@@ -59,9 +59,11 @@
+ static void libc_start_init(void)
+ {
+ 	_init();
++#ifndef __NVPTX__
+ 	uintptr_t a = (uintptr_t)&__init_array_start;
+ 	for (; a<(uintptr_t)&__init_array_end; a+=sizeof(void(*)()))
+ 		(*(void (**)(void))a)();
++#endif
+ }
+ 
+ weak_alias(libc_start_init, __libc_start_init);
+--- musl-1.2.5/src/unistd/getcwd.c	2024-03-01 03:07:33.000000000 +0100
++++ musl-1.2.5/src/unistd/getcwd.c	2026-12-10 11:54:48.477847464 +0100
+@@ -6,7 +6,7 @@
+ 
+ char *getcwd(char *buf, size_t size)
+ {
+-	char tmp[buf ? 1 : PATH_MAX];
++	char tmp[PATH_MAX];
+ 	if (!buf) {
+ 		buf = tmp;
+ 		size = sizeof tmp;
+--- musl-1.2.5/src/locale/dcngettext.c	2024-03-01 03:07:33.000000000 +0100
++++ musl-1.2.5/src/locale/dcngettext.c	2026-12-10 11:54:53.625851592 +0100
+@@ -182,7 +182,7 @@
+ 		const char *csp = memchr(locname, '.', loclen);
+ 		if (csp) loclen = csp-locname;
+ 
+-		char name[dirlen+1 + loclen+modlen+1 + catlen+1 + domlen+3 + 1];
++		char name[4096];
+ 		const void *map;
+ 
+ 		for (;;) {

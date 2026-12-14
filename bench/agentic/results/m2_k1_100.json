@@ -1,0 +1,1031 @@
+{
+  "summary": {
+    "tag": "m2_k1_100",
+    "stack": "gcpu-m2-k1-gpu-only-npyvm-mps",
+    "shards": [
+      "m2_k1_p1",
+      "m2_k1_p2"
+    ],
+    "n_tasks": 100,
+    "passed": 66,
+    "tasks_1_40_passed": 30,
+    "tasks_41_100_passed": 36,
+    "median_task_s": 70.35,
+    "max_shard_wall_s": 2061.8,
+    "sum_shard_wall_s": 2561.5,
+    "boot_cpu_s_while_frozen_total": 0.0,
+    "jail_worker_cpu_s_total": 0.0,
+    "placements": {
+      "GPU": 2720,
+      "JAIL": 255,
+      "NET": 1,
+      "HOSTFS": 0,
+      "DEVICE": 0,
+      "INVALID": 7
+    },
+    "gpu_placement_pct": 91.18,
+    "native_gpu_py_calls": 1251
+  },
+  "tasks": {
+    "01_stats_median": {
+      "passed": true,
+      "wall_s": 18.4,
+      "turns": 6,
+      "calls": 7,
+      "gpu_calls": 7,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "02_lru_cache_recency": {
+      "passed": true,
+      "wall_s": 24.2,
+      "turns": 8,
+      "calls": 11,
+      "gpu_calls": 11,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "03_dotenv_quoted_values": {
+      "passed": true,
+      "wall_s": 36.3,
+      "turns": 12,
+      "calls": 16,
+      "gpu_calls": 16,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "04_config_merge_isolation": {
+      "passed": true,
+      "wall_s": 67.7,
+      "turns": 15,
+      "calls": 19,
+      "gpu_calls": 19,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "05_paginator_page_count": {
+      "passed": false,
+      "wall_s": 55.3,
+      "turns": 14,
+      "calls": 19,
+      "gpu_calls": 19,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "06_money_rounding_allocation": {
+      "passed": false,
+      "wall_s": 52.1,
+      "turns": 17,
+      "calls": 22,
+      "gpu_calls": 22,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "07_retry_backoff_policy": {
+      "passed": true,
+      "wall_s": 78.8,
+      "turns": 18,
+      "calls": 22,
+      "gpu_calls": 22,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "08_build_order_false_cycle": {
+      "passed": true,
+      "wall_s": 40.4,
+      "turns": 10,
+      "calls": 13,
+      "gpu_calls": 13,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "09_calc_python_semantics": {
+      "passed": false,
+      "wall_s": 257.3,
+      "turns": 41,
+      "calls": 45,
+      "gpu_calls": 45,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "100_kebab_case_docs": {
+      "passed": false,
+      "wall_s": 93.0,
+      "turns": 41,
+      "calls": 41,
+      "gpu_calls": 41,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "10_business_days_arith": {
+      "passed": true,
+      "wall_s": 59.1,
+      "turns": 17,
+      "calls": 23,
+      "gpu_calls": 23,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "11_tidy_dry_run": {
+      "passed": true,
+      "wall_s": 66.6,
+      "turns": 41,
+      "calls": 45,
+      "gpu_calls": 45,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "12_report_markdown": {
+      "passed": true,
+      "wall_s": 28.6,
+      "turns": 13,
+      "calls": 17,
+      "gpu_calls": 17,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "13_inventory_validation": {
+      "passed": true,
+      "wall_s": 79.2,
+      "turns": 17,
+      "calls": 21,
+      "gpu_calls": 21,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "14_fetch_retry": {
+      "passed": true,
+      "wall_s": 51.2,
+      "turns": 16,
+      "calls": 22,
+      "gpu_calls": 22,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "15_lru_ttl": {
+      "passed": true,
+      "wall_s": 81.5,
+      "turns": 20,
+      "calls": 23,
+      "gpu_calls": 23,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "16_textpipe_plugins": {
+      "passed": true,
+      "wall_s": 100.1,
+      "turns": 41,
+      "calls": 45,
+      "gpu_calls": 45,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "17_todo_filter_sort": {
+      "passed": true,
+      "wall_s": 60.8,
+      "turns": 14,
+      "calls": 17,
+      "gpu_calls": 17,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "18_config_include": {
+      "passed": false,
+      "wall_s": 106.4,
+      "turns": 41,
+      "calls": 40,
+      "gpu_calls": 40,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "19_log_summary": {
+      "passed": false,
+      "wall_s": 109.7,
+      "turns": 41,
+      "calls": 40,
+      "gpu_calls": 40,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "20_ledger_regressions": {
+      "passed": true,
+      "wall_s": 48.2,
+      "turns": 16,
+      "calls": 23,
+      "gpu_calls": 23,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "21_rename_calc_total": {
+      "passed": true,
+      "wall_s": 57.4,
+      "turns": 15,
+      "calls": 40,
+      "gpu_calls": 40,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "22_move_helpers_to_util": {
+      "passed": true,
+      "wall_s": 55.7,
+      "turns": 20,
+      "calls": 36,
+      "gpu_calls": 36,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "23_extract_formatting_helpers": {
+      "passed": true,
+      "wall_s": 29.6,
+      "turns": 12,
+      "calls": 16,
+      "gpu_calls": 16,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "24_c_ringbuf_prefix": {
+      "passed": true,
+      "wall_s": 79.6,
+      "turns": 27,
+      "calls": 31,
+      "gpu_calls": 25,
+      "jail_calls": 0,
+      "denied_calls": 6,
+      "errors": 0
+    },
+    "25_retry_kwonly_backoff": {
+      "passed": false,
+      "wall_s": 39.1,
+      "turns": 13,
+      "calls": 21,
+      "gpu_calls": 21,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "26_split_inventory_core": {
+      "passed": true,
+      "wall_s": 54.1,
+      "turns": 11,
+      "calls": 18,
+      "gpu_calls": 18,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "27_service_config_update": {
+      "passed": true,
+      "wall_s": 39.3,
+      "turns": 4,
+      "calls": 5,
+      "gpu_calls": 5,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "28_makefile_fixes": {
+      "passed": false,
+      "wall_s": 36.9,
+      "turns": 41,
+      "calls": 41,
+      "gpu_calls": 5,
+      "jail_calls": 0,
+      "denied_calls": 36,
+      "errors": 0
+    },
+    "29_readme_cli_options": {
+      "passed": true,
+      "wall_s": 25.7,
+      "turns": 8,
+      "calls": 9,
+      "gpu_calls": 9,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "30_release_version_bump": {
+      "passed": true,
+      "wall_s": 23.2,
+      "turns": 9,
+      "calls": 16,
+      "gpu_calls": 16,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "31_category_totals": {
+      "passed": true,
+      "wall_s": 53.6,
+      "turns": 16,
+      "calls": 18,
+      "gpu_calls": 16,
+      "jail_calls": 0,
+      "denied_calls": 2,
+      "errors": 0
+    },
+    "32_fix_error_report": {
+      "passed": true,
+      "wall_s": 51.0,
+      "turns": 41,
+      "calls": 41,
+      "gpu_calls": 32,
+      "jail_calls": 0,
+      "denied_calls": 9,
+      "errors": 0
+    },
+    "33_clean_users_json": {
+      "passed": false,
+      "wall_s": 72.7,
+      "turns": 41,
+      "calls": 42,
+      "gpu_calls": 24,
+      "jail_calls": 0,
+      "denied_calls": 18,
+      "errors": 0
+    },
+    "34_csv_to_jsonl": {
+      "passed": true,
+      "wall_s": 167.4,
+      "turns": 41,
+      "calls": 40,
+      "gpu_calls": 40,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "35_errors_per_hour": {
+      "passed": false,
+      "wall_s": 74.0,
+      "turns": 41,
+      "calls": 42,
+      "gpu_calls": 42,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "36_merge_customer_orders": {
+      "passed": true,
+      "wall_s": 17.6,
+      "turns": 5,
+      "calls": 4,
+      "gpu_calls": 4,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "37_queue_sim_sweep": {
+      "passed": true,
+      "wall_s": 52.4,
+      "turns": 6,
+      "calls": 6,
+      "gpu_calls": 6,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "38_find_invalid_records": {
+      "passed": true,
+      "wall_s": 14.4,
+      "turns": 6,
+      "calls": 6,
+      "gpu_calls": 6,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "39_normalize_windows_paths": {
+      "passed": false,
+      "wall_s": 35.5,
+      "turns": 9,
+      "calls": 9,
+      "gpu_calls": 8,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "40_rename_txt_logs": {
+      "passed": true,
+      "wall_s": 12.8,
+      "turns": 9,
+      "calls": 8,
+      "gpu_calls": 8,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "41_tz_fixed_offsets": {
+      "passed": true,
+      "wall_s": 94.6,
+      "turns": 29,
+      "calls": 42,
+      "gpu_calls": 42,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "42_decimal_invoice_context": {
+      "passed": true,
+      "wall_s": 138.0,
+      "turns": 25,
+      "calls": 35,
+      "gpu_calls": 35,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "43_casefold_usernames": {
+      "passed": true,
+      "wall_s": 74.2,
+      "turns": 18,
+      "calls": 25,
+      "gpu_calls": 25,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "44_conf_lexer_strings": {
+      "passed": false,
+      "wall_s": 112.4,
+      "turns": 27,
+      "calls": 37,
+      "gpu_calls": 37,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "45_page_range_merge": {
+      "passed": true,
+      "wall_s": 38.2,
+      "turns": 14,
+      "calls": 18,
+      "gpu_calls": 18,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "46_settings_cache_invalidation": {
+      "passed": true,
+      "wall_s": 149.8,
+      "turns": 35,
+      "calls": 45,
+      "gpu_calls": 45,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "47_envmap_flatten_roundtrip": {
+      "passed": false,
+      "wall_s": 159.1,
+      "turns": 41,
+      "calls": 51,
+      "gpu_calls": 51,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "48_bookmarks_export_cmd": {
+      "passed": false,
+      "wall_s": 107.0,
+      "turns": 31,
+      "calls": 42,
+      "gpu_calls": 41,
+      "jail_calls": 0,
+      "denied_calls": 1,
+      "errors": 0
+    },
+    "49_record_query_language": {
+      "passed": false,
+      "wall_s": 143.5,
+      "turns": 41,
+      "calls": 48,
+      "gpu_calls": 48,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "50_deploy_config_validation": {
+      "passed": true,
+      "wall_s": 132.9,
+      "turns": 39,
+      "calls": 46,
+      "gpu_calls": 46,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "51_pkg_dependency_resolver": {
+      "passed": false,
+      "wall_s": 2061.6,
+      "turns": 41,
+      "calls": 52,
+      "gpu_calls": 52,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "52_textdiff_patch_apply": {
+      "passed": false,
+      "wall_s": 137.9,
+      "turns": 41,
+      "calls": 52,
+      "gpu_calls": 52,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "53_cron_expression_next": {
+      "passed": false,
+      "wall_s": 238.4,
+      "turns": 24,
+      "calls": 33,
+      "gpu_calls": 28,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 1
+    },
+    "54_contacts_csv_import": {
+      "passed": false,
+      "wall_s": 139.0,
+      "turns": 41,
+      "calls": 47,
+      "gpu_calls": 47,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "55_roomcheck_perf": {
+      "passed": false,
+      "wall_s": 447.5,
+      "turns": 41,
+      "calls": 50,
+      "gpu_calls": 49,
+      "jail_calls": 0,
+      "denied_calls": 1,
+      "errors": 0
+    },
+    "56_shipcalc_regressions": {
+      "passed": true,
+      "wall_s": 160.6,
+      "turns": 19,
+      "calls": 24,
+      "gpu_calls": 24,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "57_loyalty_top_customer": {
+      "passed": true,
+      "wall_s": 24.4,
+      "turns": 8,
+      "calls": 16,
+      "gpu_calls": 16,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "58_sensor_import_bad_rows": {
+      "passed": false,
+      "wall_s": 96.0,
+      "turns": 26,
+      "calls": 33,
+      "gpu_calls": 33,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "59_write_tests_slugify": {
+      "passed": true,
+      "wall_s": 38.5,
+      "turns": 9,
+      "calls": 10,
+      "gpu_calls": 10,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "60_write_tests_token_bucket": {
+      "passed": true,
+      "wall_s": 65.8,
+      "turns": 16,
+      "calls": 17,
+      "gpu_calls": 17,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "61_c_fieldcut_empty_fields": {
+      "passed": true,
+      "wall_s": 194.5,
+      "turns": 39,
+      "calls": 45,
+      "gpu_calls": 39,
+      "jail_calls": 0,
+      "denied_calls": 6,
+      "errors": 0
+    },
+    "62_c_hashtable_tombstones": {
+      "passed": true,
+      "wall_s": 612.3,
+      "turns": 41,
+      "calls": 44,
+      "gpu_calls": 37,
+      "jail_calls": 0,
+      "denied_calls": 7,
+      "errors": 0
+    },
+    "63_c_wrapln_width_option": {
+      "passed": false,
+      "wall_s": 64.7,
+      "turns": 41,
+      "calls": 44,
+      "gpu_calls": 35,
+      "jail_calls": 0,
+      "denied_calls": 9,
+      "errors": 0
+    },
+    "64_c_makefile_libdeps": {
+      "passed": false,
+      "wall_s": 44.1,
+      "turns": 41,
+      "calls": 40,
+      "gpu_calls": 4,
+      "jail_calls": 0,
+      "denied_calls": 36,
+      "errors": 0
+    },
+    "65_c_ctypes_stats_binding": {
+      "passed": true,
+      "wall_s": 171.4,
+      "turns": 41,
+      "calls": 45,
+      "gpu_calls": 43,
+      "jail_calls": 0,
+      "denied_calls": 2,
+      "errors": 0
+    },
+    "66_c_strbuf_realloc": {
+      "passed": false,
+      "wall_s": 222.7,
+      "turns": 41,
+      "calls": 44,
+      "gpu_calls": 41,
+      "jail_calls": 0,
+      "denied_calls": 3,
+      "errors": 0
+    },
+    "67_textkit_module_to_package": {
+      "passed": false,
+      "wall_s": 93.3,
+      "turns": 41,
+      "calls": 48,
+      "gpu_calls": 48,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "68_rename_fetch_all_deprecation": {
+      "passed": true,
+      "wall_s": 151.5,
+      "turns": 41,
+      "calls": 52,
+      "gpu_calls": 52,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "69_notes_global_to_di": {
+      "passed": true,
+      "wall_s": 154.6,
+      "turns": 21,
+      "calls": 34,
+      "gpu_calls": 33,
+      "jail_calls": 0,
+      "denied_calls": 1,
+      "errors": 0
+    },
+    "70_duration_returns_timedelta": {
+      "passed": true,
+      "wall_s": 193.0,
+      "turns": 26,
+      "calls": 36,
+      "gpu_calls": 36,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "71_exporters_callbacks_to_classes": {
+      "passed": true,
+      "wall_s": 126.8,
+      "turns": 26,
+      "calls": 34,
+      "gpu_calls": 33,
+      "jail_calls": 0,
+      "denied_calls": 1,
+      "errors": 0
+    },
+    "72_sqlite_migrations_fix": {
+      "passed": false,
+      "wall_s": 121.8,
+      "turns": 41,
+      "calls": 44,
+      "gpu_calls": 44,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "73_sales_report_query": {
+      "passed": true,
+      "wall_s": 66.5,
+      "turns": 22,
+      "calls": 23,
+      "gpu_calls": 23,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "74_user_email_index": {
+      "passed": true,
+      "wall_s": 33.5,
+      "turns": 14,
+      "calls": 14,
+      "gpu_calls": 14,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "75_products_csv_upsert": {
+      "passed": true,
+      "wall_s": 90.6,
+      "turns": 14,
+      "calls": 19,
+      "gpu_calls": 19,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "76_cli_reference_generator": {
+      "passed": true,
+      "wall_s": 41.5,
+      "turns": 16,
+      "calls": 24,
+      "gpu_calls": 24,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "77_json_config_extends": {
+      "passed": false,
+      "wall_s": 132.9,
+      "turns": 41,
+      "calls": 47,
+      "gpu_calls": 47,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "78_version_bump_mixed": {
+      "passed": true,
+      "wall_s": 30.5,
+      "turns": 11,
+      "calls": 28,
+      "gpu_calls": 28,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "79_review_ratelimit": {
+      "passed": true,
+      "wall_s": 42.3,
+      "turns": 13,
+      "calls": 17,
+      "gpu_calls": 17,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "80_review_orders": {
+      "passed": true,
+      "wall_s": 179.5,
+      "turns": 41,
+      "calls": 53,
+      "gpu_calls": 53,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "81_rollup_access_logs": {
+      "passed": false,
+      "wall_s": 73.9,
+      "turns": 41,
+      "calls": 42,
+      "gpu_calls": 12,
+      "jail_calls": 0,
+      "denied_calls": 30,
+      "errors": 0
+    },
+    "82_reorder_report": {
+      "passed": true,
+      "wall_s": 23.0,
+      "turns": 10,
+      "calls": 12,
+      "gpu_calls": 12,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "83_review_stats_jq": {
+      "passed": false,
+      "wall_s": 68.0,
+      "turns": 41,
+      "calls": 42,
+      "gpu_calls": 27,
+      "jail_calls": 0,
+      "denied_calls": 15,
+      "errors": 0
+    },
+    "84_fix_collect_csv_script": {
+      "passed": false,
+      "wall_s": 48.0,
+      "turns": 41,
+      "calls": 44,
+      "gpu_calls": 10,
+      "jail_calls": 0,
+      "denied_calls": 34,
+      "errors": 0
+    },
+    "85_reproducible_release": {
+      "passed": false,
+      "wall_s": 91.0,
+      "turns": 41,
+      "calls": 44,
+      "gpu_calls": 11,
+      "jail_calls": 0,
+      "denied_calls": 33,
+      "errors": 0
+    },
+    "86_reconcile_user_lists": {
+      "passed": true,
+      "wall_s": 46.5,
+      "turns": 13,
+      "calls": 14,
+      "gpu_calls": 14,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "87_line_endings_text_only": {
+      "passed": true,
+      "wall_s": 37.4,
+      "turns": 13,
+      "calls": 13,
+      "gpu_calls": 11,
+      "jail_calls": 0,
+      "denied_calls": 2,
+      "errors": 0
+    },
+    "88_organize_downloads": {
+      "passed": true,
+      "wall_s": 29.8,
+      "turns": 9,
+      "calls": 8,
+      "gpu_calls": 8,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "89_fix_build_ini_paths": {
+      "passed": true,
+      "wall_s": 25.2,
+      "turns": 9,
+      "calls": 11,
+      "gpu_calls": 8,
+      "jail_calls": 0,
+      "denied_calls": 3,
+      "errors": 0
+    },
+    "90_bisect_shipping_versions": {
+      "passed": true,
+      "wall_s": 25.9,
+      "turns": 8,
+      "calls": 10,
+      "gpu_calls": 10,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "91_validator_false_rejects": {
+      "passed": true,
+      "wall_s": 77.1,
+      "turns": 14,
+      "calls": 15,
+      "gpu_calls": 14,
+      "jail_calls": 0,
+      "denied_calls": 1,
+      "errors": 0
+    },
+    "92_p95_latency_per_endpoint": {
+      "passed": false,
+      "wall_s": 18.6,
+      "turns": 7,
+      "calls": 11,
+      "gpu_calls": 11,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 1
+    },
+    "93_minimal_crash_lines": {
+      "passed": false,
+      "wall_s": 161.2,
+      "turns": 25,
+      "calls": 26,
+      "gpu_calls": 25,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 1
+    },
+    "94_tasktrack_export_feature": {
+      "passed": true,
+      "wall_s": 89.5,
+      "turns": 25,
+      "calls": 38,
+      "gpu_calls": 38,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "95_mailer_ini_to_json": {
+      "passed": true,
+      "wall_s": 145.5,
+      "turns": 34,
+      "calls": 54,
+      "gpu_calls": 54,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "96_lintkit_rule_plugin": {
+      "passed": true,
+      "wall_s": 128.0,
+      "turns": 34,
+      "calls": 43,
+      "gpu_calls": 43,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "97_invoicer_triage_issues": {
+      "passed": false,
+      "wall_s": 120.2,
+      "turns": 41,
+      "calls": 59,
+      "gpu_calls": 59,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "98_bugbox_priority_field": {
+      "passed": true,
+      "wall_s": 160.3,
+      "turns": 30,
+      "calls": 50,
+      "gpu_calls": 50,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    },
+    "99_dedupe_scans": {
+      "passed": true,
+      "wall_s": 27.4,
+      "turns": 8,
+      "calls": 9,
+      "gpu_calls": 9,
+      "jail_calls": 0,
+      "denied_calls": 0,
+      "errors": 0
+    }
+  }
+}

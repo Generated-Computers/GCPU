@@ -124,7 +124,8 @@ typedef struct {
     uint32_t deadline_us;    /* first token wanted within this many us of the record's arrival (0 = none) */
     uint32_t ckpt;           /* SUBMIT, hybrid prompt cache: checkpoint the recurrent state after this many prompt
                                 tokens (rounded down to a KV block), e.g. the shared system + tools prefix; 0 = none */
-    uint32_t rsv1;
+    uint32_t top_kp;         /* packed sampling filter (0 = full vocab): low 16 bits = top_k (0 = off, 1..64);
+                                high 16 bits = top_p_q16 (0 or 65535 = off/1.0, else top_p = q16 / 65535.0f) */
     uint32_t check;          /* gcpu_check over words [0, 24) and the tokens */
     uint32_t pad[7];
 } GcpuReq;
@@ -140,6 +141,8 @@ typedef struct {
 } GcpuTok;
 
 #define GCPU_REQ_CHECK_WORDS 24
+#define GCPU_TOP_K_MAX 64u
+#define GCPU_PACK_TOPKP(k, p_q16) (((uint32_t)(k) & 0xFFFFu) | (((uint32_t)(p_q16) & 0xFFFFu) << 16))
 
 /* Boot-time description of the engine and of the library's model ABI (device pointers). */
 typedef struct {

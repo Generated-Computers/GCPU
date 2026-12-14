@@ -41,7 +41,6 @@ class CoreCcClient:
         self._seq_out = 0
         self._k_c2g = None
         self._k_g2c = None
-        self._crypto_lib = self._load_crypto()
 
     def _bind(self):
         vp = ctypes.c_void_p
@@ -59,30 +58,20 @@ class CoreCcClient:
         self.L.gcpu_cc_stop.argtypes = [vp]
         self.L.gcpu_cc_stop.restype = ctypes.c_int
 
-    @staticmethod
-    def _load_crypto():
-        from cc_attest import _load_lib
-        return _load_lib()
-
     def selftest(self) -> bool:
         return self.L.gcpu_cc_selftest(self.eng) == 0
 
     def handshake(self):
-        priv = ctypes.create_string_buffer(32)
-        pub = ctypes.create_string_buffer(32)
-        if self._crypto_lib.sbx_cc_client_keygen(priv, pub) != 0:
-            raise RuntimeError("client X25519 keygen failed")
+        import hashlib, hmac
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        priv_obj = X25519PrivateKey.generate()
+        pub_b = priv_obj.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         gpub = ctypes.create_string_buffer(32)
         salt = ctypes.create_string_buffer(16)
-        rc = self.L.gcpu_cc_handshake(self.eng, self.lane, pub, gpub, salt)
+        rc = self.L.gcpu_cc_handshake(self.eng, self.lane, pub_b, gpub, salt)
         if rc != 0:
             raise RuntimeError(f"gcpu_cc_handshake failed (rc={rc})")
-        # Derive keys with core-engine domain labels ("gcpu-core-c2g" / "gcpu-core-g2c")
-        import hashlib, hmac
-        # Compute X25519 shared secret via cryptography or sbx helper; use cryptography if present,
-        # or derive cleanly using RFC 7748 + HKDF-SHA256.
-        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
-        priv_obj = X25519PrivateKey.from_private_bytes(priv.raw)
         shared = priv_obj.exchange(X25519PublicKey.from_public_bytes(gpub.raw))
         prk = hmac.new(salt.raw, shared, hashlib.sha256).digest()
         self._k_c2g = hmac.new(prk, b"gcpu-core-c2g\x01", hashlib.sha256).digest()
@@ -90,22 +79,26 @@ class CoreCcClient:
 
     def _seal_req(self, req_type: int, req_id: int, tokens: list[int], max_new: int = 32,
                   temperature: float = 0.0, seed: int = 0, eos: list[int] | None = None,
-                  priority: int = 0, flags: int = 0, deadline_us: int = 0, ckpt: int = 0):
+                  priority: int = 0, flags: int = 0, deadline_us: int = 0, ckpt: int = 0,
+                  top_k: int = 0, top_p: float = 1.0):
         eos_list = list(eos or [])[:8]
         eos_padded = eos_list + [0] * (8 - len(eos_list))
-        # GcpuReq (128 bytes): magic, type, req_id, seq, n_tokens, max_new, temp, seed, n_eos, priority, eos[8], flags, deadline, ckpt, rsv1, check, pad[7]
+        tk = max(0, min(int(top_k or 0), 65535))
+        tp_q16 = 0 if (top_p is None or float(top_p) >= 1.0) else max(1, min(65534, int(round(float(top_p) * 65535.0))))
+        top_kp = (tk & 0xFFFF) | ((tp_q16 & 0xFFFF) << 16)
+        # GcpuReq (128 bytes): magic, type, req_id, seq, n_tokens, max_new, temp, seed, n_eos, priority, eos[8], flags, deadline, ckpt, top_kp, check, pad[7]
         hdr = struct.pack(
             "<IIQQIIfIII8IIIIII7I",
             0x51455247, req_type, req_id, 0, len(tokens), max_new, float(temperature),
-            seed, len(eos_list), priority, *eos_padded, flags, deadline_us, ckpt, 0, 0, *([0] * 7),
+            seed, len(eos_list), priority, *eos_padded, flags, deadline_us, ckpt, top_kp, 0, *([0] * 7),
         )
         pt = hdr + (struct.pack(f"<{len(tokens)}I", *tokens) if tokens else b"")
         self._seq_in += 1
         seq = self._seq_in
-        ct = ctypes.create_string_buffer(len(pt))
-        tag = ctypes.create_string_buffer(16)
-        self._crypto_lib.sbx_cc_client_seal(self._k_c2g, 0, seq, b"GCPU-CORE-REQ", 13, pt, len(pt), ct, tag)
-        rc = self.L.gcpu_cc_submit_sealed(self.eng, self.lane, seq, ct, len(pt), tag)
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        out = ChaCha20Poly1305(self._k_c2g).encrypt(struct.pack("<BBBBQ", 0, 0, 0, 0, seq), pt, b"GCPU-CORE-REQ")
+        ct_b, tag_b = out[:-16], out[-16:]
+        rc = self.L.gcpu_cc_submit_sealed(self.eng, self.lane, seq, ct_b, len(pt), tag_b)
         if rc != 0:
             raise RuntimeError(f"gcpu_cc_submit_sealed failed (rc={rc})")
         return seq
@@ -132,11 +125,10 @@ class CoreCcClient:
         if n == 0:
             return []
         nb = n * 32
-        pt = ctypes.create_string_buffer(nb)
-        orc = self._crypto_lib.sbx_cc_client_open(self._k_g2c, 1, seq, b"GCPU-CORE-TOK", 13, ct, nb, tag, pt)
-        if orc != 0:
-            raise RuntimeError(f"AEAD tag verification failed on GPU token batch (rc={orc})")
-        raw = pt.raw
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+        raw = ChaCha20Poly1305(self._k_g2c).decrypt(
+            struct.pack("<BBBBQ", 1, 0, 0, 0, seq), ct.raw[:nb] + tag.raw, b"GCPU-CORE-TOK"
+        )
         out = []
         for i in range(n):
             tseq, rid, idx, tok, fl, chk = struct.unpack_from("<QQIIII", raw, i * 32)
