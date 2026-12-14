@@ -8,6 +8,8 @@ echo "== shell: GPU shell (host build) vs bash, unit cases"
 $PY sandbox/tests/sh_diff.py
 echo "== PowerShell subset, unit cases"
 $PY sandbox/tests/ps_test.py
+echo "== Agent API K-way GPU branching + verify_cmd"
+$PY sandbox/tests/test_branch_api_unit.py
 if [ -f core/gcpu_core/libgcpu_core.so ]; then
   echo "== engine ABI layout (C vs Python mirror)"
   $PY core/tests/test_abi.py

@@ -1,0 +1,98 @@
+{
+  "gpu": "2",
+  "task": "06_money_rounding_allocation",
+  "boot_s": 106.1,
+  "wall_s": 36.25,
+  "branching": {
+    "k": 4,
+    "temps": [
+      0.0,
+      0.35,
+      0.55,
+      0.75
+    ],
+    "verify_cmd": "python3 -m unittest discover -s tests -v",
+    "verify_passed": true,
+    "verify_exit": 0,
+    "winner_branch": 3,
+    "pass_wall_s": 35.802,
+    "cancelled_branches": 3,
+    "branches": [
+      {
+        "branch": 0,
+        "tid": "217866779492353",
+        "temp": 0.0,
+        "seed": 0,
+        "status": "cancelled",
+        "turns": 17,
+        "calls": 21,
+        "placements": {
+          "GPU": 21
+        },
+        "wall_s": 35.856,
+        "cancelled": true,
+        "verify_passed": null,
+        "verify_exit": null,
+        "error": "Error: the task was cancelled by the client."
+      },
+      {
+        "branch": 1,
+        "tid": "217866779492354",
+        "temp": 0.35,
+        "seed": 102,
+        "status": "cancelled",
+        "turns": 16,
+        "calls": 21,
+        "placements": {
+          "GPU": 21
+        },
+        "wall_s": 35.856,
+        "cancelled": true,
+        "verify_passed": null,
+        "verify_exit": null,
+        "error": "Error: the task was cancelled by the client."
+      },
+      {
+        "branch": 2,
+        "tid": "217866779492355",
+        "temp": 0.55,
+        "seed": 103,
+        "status": "running",
+        "turns": 17,
+        "calls": 20,
+        "placements": {
+          "GPU": 20
+        },
+        "wall_s": null,
+        "cancelled": true,
+        "verify_passed": null,
+        "verify_exit": null,
+        "error": null
+      },
+      {
+        "branch": 3,
+        "tid": "217866779492356",
+        "temp": 0.75,
+        "seed": 104,
+        "status": "finished",
+        "turns": 15,
+        "calls": 18,
+        "placements": {
+          "GPU": 18
+        },
+        "wall_s": 35.55,
+        "cancelled": false,
+        "verify_passed": true,
+        "verify_exit": 0,
+        "error": null
+      }
+    ],
+    "verify_out": "test_summary (test_invoice.TestInvoice) ... ok\ntest_totals (test_invoice.TestInvoice) ... ok\ntest_allocate_bad_ratios (test_money.TestMoney) ... ok\ntest_arithmetic (test_money.TestMoney) ... ok\ntest_construct (test_money.TestMoney) ... ok\ntest_round_simple (test_money.TestMoney) ... ok\ntest_split_even (test_money.TestMoney) ... ok\n\n----------------------------------------------------------------------\nRan 7 tests in 0.001s\n\nOK\n"
+  },
+  "diff_bytes": 2627,
+  "hidden_grader_passed": true,
+  "boot_state": "T",
+  "boot_cpu_s": null,
+  "jail_calls": 0,
+  "native_gpu_py_calls": 20
+}

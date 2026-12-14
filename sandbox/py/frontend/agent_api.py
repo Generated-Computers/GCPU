@@ -147,6 +147,14 @@ def _ensure_parent(root, rel):
             os.mkdir(cur)
 
 
+def _is_transient_artifact(rel):
+    """Skip generated Python bytecode (__pycache__/*.pyc) from exported diffs so `git apply` always succeeds."""
+    parts = rel.split("/")
+    if "__pycache__" in parts:
+        return True
+    return rel.endswith((".pyc", ".pyo"))
+
+
 def apply_export(root, files, modes, deleted):
     """Write the exported workspace onto the clean clone. Returns warnings."""
     warn = []
@@ -154,6 +162,8 @@ def apply_export(root, files, modes, deleted):
         rel = safe_rel(p)
         if rel is None:
             warn.append("refused deleted path %r" % p)
+            continue
+        if _is_transient_artifact(rel):
             continue
         full = os.path.join(root, rel)
         try:
@@ -171,6 +181,8 @@ def apply_export(root, files, modes, deleted):
         rel = safe_rel(p)
         if rel is None:
             warn.append("refused exported path %r" % p)
+            continue
+        if _is_transient_artifact(rel):
             continue
         full = os.path.join(root, rel)
         try:
@@ -199,12 +211,105 @@ def apply_export(root, files, modes, deleted):
     return warn
 
 
+DEFAULT_BRANCH_TEMPS = [0.0, 0.35, 0.55, 0.75, 0.25, 0.45, 0.65, 0.85]
+
+
+_JAIL_OK = None
+
+
+def _exec_verify(cmd, ws_files, timeout_s=30.0):
+    """Run verify_cmd against an exported candidate workspace in an isolated sandbox (zero network)."""
+    global _JAIL_OK
+    if _JAIL_OK is None:
+        try:
+            import jail
+            probe = jail.Jail(limits=dict(wall_s=5, cpu_s=5, disk="64m")).run("echo __gcpu_ok__", files={}, shell="/bin/bash")
+            _JAIL_OK = (probe.get("exit") == 0 and "__gcpu_ok__" in (probe.get("out") or ""))
+        except Exception:
+            _JAIL_OK = False
+    if _JAIL_OK:
+        import jail
+        j = jail.Jail(limits=dict(wall_s=timeout_s, cpu_s=timeout_s, disk="512m"))
+        r = j.run("exec 2>&1; cd /workspace && " + cmd, files=ws_files, shell="/bin/bash")
+        return (r["exit"] == 0 and not r["killed"]), int(r["exit"]), (r.get("out") or "")[-2000:]
+    # Fallback when bubblewrap user namespaces are unavailable: isolated temporary directory
+    with tempfile.TemporaryDirectory(prefix="gcpu-verify-") as td:
+        for rel, data in ws_files.items():
+            s = safe_rel(rel)
+            if not s:
+                continue
+            full = os.path.join(td, s)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as f:
+                f.write(data)
+        try:
+            r = subprocess.run(["/bin/bash", "-lc", cmd], cwd=td, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=timeout_s)
+            return r.returncode == 0, int(r.returncode), r.stdout.decode("utf-8", "replace")[-2000:]
+        except subprocess.TimeoutExpired:
+            return False, 124, "verify_cmd timed out"
+
+
+class BranchState:
+    def __init__(self, idx, tid, temp, seed):
+        self.idx = idx
+        self.tid = tid
+        self.temp = float(temp)
+        self.seed = int(seed)
+        self.status = "queued"
+        self.turns = 0
+        self.calls = []
+        self.placements = {}
+        self.final = None
+        self.error = None
+        self.stats = None
+        self.export = agentd_host.WorkspaceExport()
+        self.verify_passed = None
+        self.verify_exit = None
+        self.verify_out = None
+        self.verify_pending = False
+        self.cancelled = False
+        self.wall_s = None
+        self.t_done = None
+
+    def terminal(self):
+        return self.status in ("finished", "failed", "cancelled")
+
+    def summary(self):
+        return dict(
+            branch=self.idx,
+            tid=str(self.tid),
+            temp=self.temp,
+            seed=self.seed,
+            status=self.status,
+            turns=self.turns,
+            calls=len(self.calls),
+            placements=dict(self.placements),
+            wall_s=self.wall_s,
+            cancelled=self.cancelled,
+            verify_passed=self.verify_passed,
+            verify_exit=self.verify_exit,
+            error=self.error,
+        )
+
+
 class Task:
     def __init__(self, tid, req):
         self.id = tid
         self.req = req
         self.owner = req.get("_tenant", "local")
         self.base_files = None           # inline files dict (zero host git required)
+        self._imported_files = None      # base workspace dict for verify_cmd reconstruction
+        self.k = int(req.get("branches") or 1)
+        self.temps = list(req.get("temps") or DEFAULT_BRANCH_TEMPS[:self.k])
+        self.verify_cmd = req.get("verify_cmd")
+        self.verify_timeout_s = float(req.get("verify_timeout_s") or 30.0)
+        self.branches = []               # list[BranchState] when k > 1
+        self.winner_branch = None
+        self.verify_passed = None
+        self.verify_exit = None
+        self.verify_out = None
+        self.pass_wall_s = None
         self.status = "importing"
         self.t_created = time.time()
         self.t_submit = self.t_started = self.t_first_turn = self.t_final = self.t_done = None
@@ -261,6 +366,20 @@ class Task:
             d["agentd_stats"] = self.stats
         if self.cancel_requested:
             d["cancel_requested"] = self.cancel_requested
+        if self.k > 1 or self.verify_cmd:
+            d["branching"] = dict(
+                k=self.k,
+                temps=self.temps,
+                verify_cmd=self.verify_cmd,
+                verify_passed=self.verify_passed,
+                verify_exit=self.verify_exit,
+                winner_branch=self.winner_branch,
+                pass_wall_s=self.pass_wall_s,
+                cancelled_branches=sum(1 for b in self.branches if b.cancelled),
+                branches=[b.summary() for b in self.branches] if full else None,
+            )
+            if full and self.verify_out is not None:
+                d["branching"]["verify_out"] = self.verify_out
         if full:
             d["calls_detail"] = self.calls
             d["skipped_files"] = [dict(path=p, reason=r) for p, r in self.skipped[:200]]
@@ -280,6 +399,7 @@ class AgentService:
         self.default_max_new, self.default_profile = max_new, profile
         self.max_file, self.max_binary = max_file, max_binary
         self.tasks = {}
+        self._branch_map = {}                             # child branch tid -> (parent Task, branch_idx)
         self._submit_lock = threading.Lock()
         self._ids = iter(range(1, 1 << 24))
         self._base = secrets.randbits(24) << 24          # agentd task ids < 2^48 (subagent ids embed 55 bits)
@@ -314,14 +434,38 @@ class AgentService:
         skills = req.get("skills") or {}
         if not isinstance(skills, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in skills.items()):
             raise TaskError("skills must be an object {name: SKILL.md text}")
-        tid = self._base | next(self._ids)
+        branches = int(req.get("branches") or req.get("k") or 1)
+        if not 1 <= branches <= 8:
+            raise TaskError("branches must be in [1, 8]")
+        raw_temps = req.get("temps")
+        if raw_temps is not None:
+            if not isinstance(raw_temps, list) or len(raw_temps) < branches:
+                raise TaskError("temps must be a list of at least `branches` floats")
+            temps = [float(x) for x in raw_temps[:branches]]
+        else:
+            temps = list(DEFAULT_BRANCH_TEMPS[:branches])
+        verify_cmd = req.get("verify_cmd")
+        if verify_cmd is not None and (not isinstance(verify_cmd, str) or not verify_cmd.strip()):
+            raise TaskError("verify_cmd must be a non-empty string")
+        verify_timeout_s = float(req.get("verify_timeout_s") or 30.0)
+        if not 1.0 <= verify_timeout_s <= 300.0:
+            raise TaskError("verify_timeout_s must be in [1, 300]")
+        btids = [self._base | next(self._ids) for _ in range(branches)]
+        tid = btids[0]
         t = Task(tid, dict(prompt=prompt, repo=repo, ref=req.get("ref"), profile=profile, max_new=max_new,
-                           skills=sorted(skills), _tenant=req.get("_tenant", "local")))
+                           skills=sorted(skills), branches=branches, temps=temps, verify_cmd=verify_cmd,
+                           verify_timeout_s=verify_timeout_s, _tenant=req.get("_tenant", "local")))
+        if branches > 1:
+            t.branches = [BranchState(i, btids[i], temps[i], 0 if temps[i] == 0.0 else 101 + i) for i in range(branches)]
+            for br in t.branches:
+                self._branch_map[br.tid] = (t, br.idx)
         self.tasks[tid] = t
         try:
             self._prepare_and_submit(t, prompt, repo, req.get("ref"), profile, max_new, skills, inline_files=inline_files)
         except Exception as ex:
             t.status, t.error, t.t_done = "failed", str(ex), time.time()
+            for br in t.branches:
+                self._branch_map.pop(br.tid, None)
             t.notify()
             raise
         return t
@@ -370,6 +514,7 @@ class AgentService:
         prefix_len = len(pre) if ids[:len(pre)] == pre else 0
         t.prompt_tokens = len(ids)
         t.ids = ids
+        t._imported_files = dict(files)
         need = agentd_host.TASK_HDR + 4 * len(ids) + len(agentd_host.ws_image(files)) + skill_bytes
         if need > r.task_bytes:
             raise TaskError("task too large for a slot (%d > %d bytes)" % (need, r.task_bytes))
@@ -377,9 +522,19 @@ class AgentService:
             t.ring_index = r.g64("task_tail")
             t.t_submit = time.time()
             t.status = "queued"
-            self.cl.submit(t.id, ids, files, profile=profile, max_new=max_new, prefix_len=prefix_len, skills=skills)
-            if getattr(t, "_cancel_on_submit", False) and self._agd_version >= 2:
-                self.cl.cancel(t.id)
+            if t.k > 1:
+                for br in t.branches:
+                    self.cl.submit(br.tid, ids, files, profile=profile, max_new=max_new, prefix_len=prefix_len,
+                                   skills=skills, temperature=br.temp, seed=br.seed)
+                    if getattr(t, "_cancel_on_submit", False) and self._agd_version >= 2:
+                        br.cancelled = True
+                        self.cl.cancel(br.tid)
+            else:
+                temp0 = t.temps[0] if t.temps else 0.0
+                self.cl.submit(t.id, ids, files, profile=profile, max_new=max_new, prefix_len=prefix_len,
+                               skills=skills, temperature=temp0, seed=(0 if temp0 == 0.0 else 101))
+                if getattr(t, "_cancel_on_submit", False) and self._agd_version >= 2:
+                    self.cl.cancel(t.id)
         t.notify()
 
     def _ids_of(self, msgs, gen):
@@ -426,6 +581,10 @@ class AgentService:
                     t.notify()
 
     def _dispatch(self, e):
+        bm = self._branch_map.get(e["task"])
+        if bm is not None:
+            self._dispatch_branch(bm[0], bm[1], e)
+            return
         t = self.tasks.get(e["task"])
         if t is None:
             return
@@ -466,6 +625,11 @@ class AgentService:
         elif k == "STATS":
             st = struct.unpack("<8I", e["payload"][:32])
             t.stats = dict(zip(["turns", "calls", "gpu", "jail", "net", "denied", "invalid"], st[:7]))
+            if t.verify_cmd and not t.cancel_requested and t.export.done:
+                t.events.append(self._ev(e, now, t))
+                t.notify()
+                threading.Thread(target=self._verify_single, args=(t,), daemon=True).start()
+                return
             t.t_done = now
             if t.cancel_requested:
                 t.status = "cancelled"
@@ -475,6 +639,171 @@ class AgentService:
                 t.status = "failed" if t.error else "finished"
         t.events.append(self._ev(e, now, t))
         t.notify()
+
+    def _rebuild_ws(self, t, exp):
+        ws = dict(t._imported_files or {})
+        for p in exp.deleted:
+            rel = safe_rel(p)
+            if rel:
+                ws.pop(rel, None)
+        for p, data in exp.files.items():
+            rel = safe_rel(p)
+            if rel:
+                ws[rel] = data
+        return ws
+
+    def _verify_single(self, t):
+        ws = self._rebuild_ws(t, t.export)
+        ok, ex, out = _exec_verify(t.verify_cmd, ws, t.verify_timeout_s)
+        now = time.time()
+        with t.lock:
+            t.verify_passed, t.verify_exit, t.verify_out = ok, ex, out
+            if ok:
+                t.pass_wall_s = round(now - (t.t_submit or now), 3)
+            t.t_done = now
+            t.status = "cancelled" if t.cancel_requested else ("failed" if t.error else "finished")
+            t.events.append(dict(kind="VERIFY", passed=ok, exit=ex, t=round(now - (t.t_submit or now), 3)))
+            t.notify()
+
+    def _dispatch_branch(self, t, b, e):
+        br = t.branches[b]
+        now = time.time()
+        k = e["kind"]
+        t.t_last_event = now
+        if t.status == "queued":
+            t.status, t.t_started = "running", now
+        if br.status == "queued":
+            br.status = "running"
+        if e.get("sub") is not None:
+            t.sub_events += 1
+            if k == "RESULT":
+                br.calls.append(dict(turn=e["turn"], call=e["call"], place=e["place"], verdict=e["verdict"],
+                                     exit=e["exit"], sub=True))
+                br.placements[e["place"]] = br.placements.get(e["place"], 0) + 1
+            ev = self._ev(e, now, t); ev["branch"] = b
+            t.events.append(ev)
+            t.notify()
+            return
+        if k in ("FILE", "DELETED", "WSDONE"):
+            br.export.feed(e)
+            if k == "WSDONE":
+                ev = self._ev(e, now, t); ev["branch"] = b
+                t.events.append(ev)
+                t.notify()
+            return
+        if k == "RESULT":
+            br.calls.append(dict(turn=e["turn"], call=e["call"], place=e["place"], verdict=e["verdict"], exit=e["exit"]))
+            br.placements[e["place"]] = br.placements.get(e["place"], 0) + 1
+        elif k in ("TURN", "FINAL"):
+            br.turns = max(br.turns, e["turn"])
+            t.t_first_turn = t.t_first_turn or now
+            if k == "FINAL":
+                br.final = _answer(e["payload"].decode("utf-8", "replace"))
+        elif k == "ERROR":
+            br.error = e["payload"].decode("utf-8", "replace")
+        elif k == "STATS":
+            st = struct.unpack("<8I", e["payload"][:32])
+            br.stats = dict(zip(["turns", "calls", "gpu", "jail", "net", "denied", "invalid"], st[:7]))
+            br.t_done = now
+            br.wall_s = round(now - (t.t_submit or now), 3)
+            br.status = "cancelled" if (br.cancelled or t.cancel_requested) else ("failed" if br.error else "finished")
+            ev = self._ev(e, now, t); ev["branch"] = b
+            t.events.append(ev)
+            launch_verify = False
+            with t.lock:
+                if not t.terminal():
+                    if t.verify_cmd and not br.cancelled and br.export.done and t.winner_branch is None:
+                        br.verify_pending = True
+                        launch_verify = True
+                    elif not t.verify_cmd and br.status == "finished" and t.winner_branch is None:
+                        self._select_winner_locked(t, b, verify_passed=None)
+                    else:
+                        self._maybe_finalize_branches_locked(t)
+            t.notify()
+            if launch_verify:
+                threading.Thread(target=self._verify_branch, args=(t, b), daemon=True).start()
+            return
+        ev = self._ev(e, now, t); ev["branch"] = b
+        t.events.append(ev)
+        t.notify()
+
+    def _verify_branch(self, t, b):
+        br = t.branches[b]
+        ws = self._rebuild_ws(t, br.export)
+        ok, ex, out = _exec_verify(t.verify_cmd, ws, t.verify_timeout_s)
+        now = time.time()
+        with t.lock:
+            br.verify_passed, br.verify_exit, br.verify_out = ok, ex, out
+            br.verify_pending = False
+            t.events.append(dict(kind="BRANCH_VERIFY", branch=b, passed=ok, exit=ex,
+                                 t=round(now - (t.t_submit or now), 3)))
+            if not t.terminal():
+                if ok and t.winner_branch is None:
+                    self._select_winner_locked(t, b, verify_passed=True, verify_exit=ex, verify_out=out)
+                else:
+                    self._maybe_finalize_branches_locked(t)
+            t.notify()
+
+    def _select_winner_locked(self, t, b, verify_passed=None, verify_exit=None, verify_out=None):
+        now = time.time()
+        br = t.branches[b]
+        t.winner_branch = b
+        t.verify_passed = verify_passed
+        t.verify_exit = verify_exit
+        t.verify_out = verify_out
+        t.pass_wall_s = round(now - (t.t_submit or now), 3)
+        t.export = br.export
+        t.final = br.final
+        t.turns = br.turns
+        t.calls = list(br.calls)
+        t.placements = dict(br.placements)
+        t.stats = dict(br.stats) if br.stats else None
+        t.error = br.error
+        t.t_done = now
+        t.status = "cancelled" if t.cancel_requested else "finished"
+        cancelled = []
+        for ob in t.branches:
+            if ob.idx != b and not ob.terminal() and not ob.cancelled:
+                ob.cancelled = True
+                cancelled.append(ob.idx)
+                if self._agd_version >= 2 and hasattr(self.cl, "cancel"):
+                    self.cl.cancel(ob.tid)
+        t.events.append(dict(
+            kind="BRANCH_WINNER", branch=b, verify_passed=verify_passed,
+            cancelled=cancelled, pass_wall_s=t.pass_wall_s,
+            t=round(now - (t.t_submit or now), 3),
+        ))
+
+    def _maybe_finalize_branches_locked(self, t):
+        if t.terminal():
+            return
+        if any(not br.terminal() or br.verify_pending for br in t.branches):
+            return
+        # All branches finished and none passed verify_cmd (or task was cancelled): pick best fallback
+        pick = None
+        if t.branches[0].export.done and t.branches[0].status == "finished":
+            pick = t.branches[0]
+        else:
+            for br in t.branches:
+                if br.export.done and br.status == "finished":
+                    pick = br
+                    break
+            if pick is None:
+                pick = t.branches[0]
+        now = time.time()
+        t.winner_branch = pick.idx
+        t.verify_passed = False if t.verify_cmd else None
+        t.verify_exit = pick.verify_exit
+        t.verify_out = pick.verify_out
+        t.export = pick.export
+        t.final = pick.final
+        t.turns = pick.turns
+        t.calls = list(pick.calls)
+        t.placements = dict(pick.placements)
+        t.stats = dict(pick.stats) if pick.stats else None
+        t.error = pick.error
+        t.t_done = now
+        t.status = "cancelled" if t.cancel_requested else ("failed" if (pick.error and not pick.export.done) else "finished")
 
     @staticmethod
     def _ev(e, now, t):
@@ -546,7 +875,13 @@ class AgentService:
         if self._agd_version >= 2 and hasattr(self.cl, "cancel"):
             t.cancel_requested = time.time()
             if t.status not in ("queued", "importing"):
-                self.cl.cancel(t.id)
+                if t.k > 1:
+                    for br in t.branches:
+                        if not br.terminal() and not br.cancelled:
+                            br.cancelled = True
+                            self.cl.cancel(br.tid)
+                else:
+                    self.cl.cancel(t.id)
             else:
                 t._cancel_on_submit = True          # sent right after its submit
             t.notify()
@@ -629,10 +964,14 @@ class AgentService:
                 return t.diff[binary]
             if not t.clone_dir and t.base_files is not None:
                 # Host-git-free diff via gpu_diff.py (zero host subprocesses)
-                text = gpu_diff.unified_diff(t.base_files, t.export.files, t.export.deleted)
-                adds = sorted(p for p in t.export.files if p not in t.base_files)
-                dels = sorted(t.export.deleted)
-                mods = sorted(p for p in t.export.files if p in t.base_files and t.base_files[p] != t.export.files[p])
+                exp_files = {safe_rel(k): v for k, v in t.export.files.items()
+                             if safe_rel(k) and (safe_rel(k) in t.base_files or not _is_transient_artifact(safe_rel(k)))}
+                exp_del = [safe_rel(p) for p in t.export.deleted
+                           if safe_rel(p) and (safe_rel(p) in t.base_files or not _is_transient_artifact(safe_rel(p)))]
+                text = gpu_diff.unified_diff(t.base_files, exp_files, exp_del)
+                adds = sorted(p for p in exp_files if p not in t.base_files)
+                dels = sorted(exp_del)
+                mods = sorted(p for p in exp_files if p in t.base_files and t.base_files[p] != exp_files[p])
                 changed = [dict(status="A", path=p) for p in adds] + [dict(status="M", path=p) for p in mods] + \
                           [dict(status="D", path=p) for p in dels]
                 res = dict(diff=text, files=changed, added=adds, deleted=dels, binary=[], commit=None,
@@ -666,6 +1005,8 @@ class AgentService:
         if not t.terminal():
             raise TaskError("task is %s; cancel it first or wait until it ends" % t.status, 409)
         self.tasks.pop(t.id, None)
+        for br in t.branches:
+            self._branch_map.pop(br.tid, None)
         if t.task_dir:
             shutil.rmtree(t.task_dir, ignore_errors=True)
 

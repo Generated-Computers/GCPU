@@ -52,6 +52,18 @@ remains next.
   - CUDA MPS isolated sidecar (`npyvm-mps`, 4% SMs) enforces hardware MMU memory isolation and cuts 64 KiB stack VRAM
     **54×** (`13.6 GiB → 252–504 MiB`; `test_npyvm_mps.py` **7/7 PASS in 0.74 s**).
   - `agentd_host.py` and `sandbox_api.py` automatically prefer native `nvptx64` when available.
+- **Production K-Way GPU Branching API (`POST /v1/agent/tasks`, `agent_api.py`, `gcpu_sdk.py`):**
+  - First-class `branches` (`1..8`), `temps`, and `verify_cmd` parameters on `POST /v1/agent/tasks` and
+    `GcpuClient.run_agent_task()`: submits `K` parallel GPU trajectories sharing one KV prefix cache (`branch 0`
+    greedy, `1..K-1` sampled with exact GPU `top_k=40, top_p=0.95`), verifies each exported workspace against
+    `verify_cmd`, immediately cancels losing branches on the GPU, streams `BRANCH_VERIFY` / `BRANCH_WINNER` SSE
+    events, and filters transient `__pycache__/*.pyc` artifacts so `GET /v1/agent/tasks/{id}/diff` always applies
+    cleanly with `git apply`.
+  - Verified with CPU unit tests (`sandbox/tests/test_branch_api_unit.py`, wired into `scripts/test_cpu.sh`: **2/2 PASS**)
+    and live E2E on **`Qwen4-35B-A3B FP8` through `gcpu_serve.py`** (`sandbox/tests/test_branch_api_e2e.py`,
+    [branch_api_e2e_results.json](../bench/branch_api_e2e_results.json): **4/4 PASS** on `06_money_rounding_allocation`,
+    branch 3 won in **35.8 s**, **3** losing branches cancelled early on GPU, `git apply` + hidden grader `test.sh`
+    **PASS**, `boot_state=T`, **0** host jail calls, **20** native GPU Python calls).
 - **Standalone zero-container GPU Sandbox, Confidential Enclave, SDK, MCP & Examples:**
   - `make sandbox-gpu` (`libsbx_sandbox_gpu.so`) + `gcpu_sandbox_serve.py` runs on any NVIDIA GPU with zero LLM weights,
     providing `/v1/sandbox/*`, `/v1/cc/*`, `/v1/metrics` (JSON + Prometheus), Bearer API key auth & quotas (`auth.py`),

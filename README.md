@@ -189,9 +189,19 @@ work with `--adapter auto`, which is the default.
 
 ```bash
 make -j4 && make tokenizer MODEL=~/qwen4-fp8-view
-python3 sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --port 8811 --agents 8 --gpu-only \
-  --api-keys "team:sk-team"
-python3 sandbox/py/gcpu_console.py      # or open http://127.0.0.1:8811/console
+python3 sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --port 8811 --agents 8 \
+  --api-keys "team:sk-team"               # --gpu-only is now the default
+python3 sandbox/py/gcpu_console.py        # or open http://127.0.0.1:8811/console
+```
+
+Run K-way execution-verified GPU branching over HTTP or the Python SDK (shares one KV prefix cache across all branches and cancels losing branches on the GPU the instant a passing fix is verified):
+
+```python
+from sandbox.py.gcpu_sdk import GcpuClient
+cli = GcpuClient("http://127.0.0.1:8811", api_key="sk-team")
+res = cli.run_agent_task("Fix the rounding bug", repo="/path/to/repo", branches=4,
+                         verify_cmd="python3 -m unittest discover -s tests")
+print(res["branching"]["winner_branch"], res["diff"])
 ```
 
 ---

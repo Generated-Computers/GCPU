@@ -23,6 +23,7 @@ import os
 import shlex
 import struct
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -182,6 +183,61 @@ class GcpuClient:
 
     def metrics(self) -> dict:
         return self.http.request("GET", "/v1/metrics")
+
+    # ---- Full GPU-resident Agent OS API (/v1/agent/tasks, incl. K-way parallel GPU branching) ----
+
+    def create_agent_task(self, prompt: str, *, repo: str | None = None, files: dict[str, str] | None = None,
+                          ref: str | None = None, branches: int = 1, temps: list[float] | None = None,
+                          verify_cmd: str | None = None, verify_timeout_s: float = 30.0,
+                          profile: str | None = None, max_new: int | None = None,
+                          skills: dict[str, str] | None = None) -> dict:
+        body: dict = {"prompt": prompt, "branches": int(branches)}
+        if repo is not None:
+            body["repo"] = repo
+        if files is not None:
+            body["files"] = files
+        if ref is not None:
+            body["ref"] = ref
+        if temps is not None:
+            body["temps"] = [float(x) for x in temps]
+        if verify_cmd is not None:
+            body["verify_cmd"] = verify_cmd
+            body["verify_timeout_s"] = float(verify_timeout_s)
+        if profile is not None:
+            body["profile"] = profile
+        if max_new is not None:
+            body["max_new"] = int(max_new)
+        if skills is not None:
+            body["skills"] = skills
+        return self.http.request("POST", "/v1/agent/tasks", body)
+
+    def get_agent_task(self, task_id: str) -> dict:
+        return self.http.request("GET", f"/v1/agent/tasks/{task_id}")
+
+    def get_agent_diff(self, task_id: str, fmt: str = "text") -> str | dict:
+        q = "?format=json" if fmt == "json" else ""
+        return self.http.request("GET", f"/v1/agent/tasks/{task_id}/diff{q}")
+
+    def cancel_agent_task(self, task_id: str) -> dict:
+        return self.http.request("POST", f"/v1/agent/tasks/{task_id}/cancel")
+
+    def run_agent_task(self, prompt: str, *, poll_s: float = 0.5, timeout: float = 300.0, **kw) -> dict:
+        """Submit an autonomous GPU agent task (optionally with K-way GPU branching + verify_cmd), wait until done,
+        and attach the winning branch's unified diff."""
+        task = self.create_agent_task(prompt, **kw)
+        tid = task["id"]
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            cur = self.get_agent_task(tid)
+            if cur.get("status") in ("finished", "failed", "cancelled"):
+                try:
+                    cur["diff"] = self.get_agent_diff(tid, fmt="text")
+                except GcpuApiError:
+                    cur["diff"] = ""
+                return cur
+            time.sleep(poll_s)
+        self.cancel_agent_task(tid)
+        raise TimeoutError(f"GCPU agent task {tid} timed out after {timeout:.0f}s")
 
     def create_sandbox(self, files: dict[str, str] | None = None, encrypted: bool = False) -> "GcpuSandbox":
         # When encrypted=True, create an empty session first, complete X25519 handshake, then upload files sealed!

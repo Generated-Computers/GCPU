@@ -491,7 +491,7 @@ def main(argv=None):
     ap.add_argument("--agents", type=int, default=8, help="agentd agent slots")
     ap.add_argument("--api-slots", type=int, default=4, help="engine slots for the OpenAI API (on top of --agents)")
     ap.add_argument("--max-model-len", type=int, default=32768)
-    ap.add_argument("--decode-buckets", default="1,2,4")
+    ap.add_argument("--decode-buckets", default="1,2,4,8")
     ap.add_argument("--gpu-mem", type=float, default=0.80)
     ap.add_argument("--adapter", default="auto", choices=["auto", "vllm", "vllm32"],
                     help="engine adapter: auto (vllm32 for qwen4, vllm for standard HF models like Qwen3/Llama)")
