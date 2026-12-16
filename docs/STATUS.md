@@ -1,4 +1,4 @@
-# GCPU status, 2026-12-14
+# GCPU status, 2026-12-16
 
 This page records where GCPU stands on `main` today, what has been live-verified on NVIDIA A100-SXM4-80GB, and what
 remains next.
@@ -49,17 +49,25 @@ remains next.
     Python slots in 12.57 s** (`make bench-nvptx`).
   - Pure standard C (`musl libc`, prime sieve of 200k + FNV-1a via `vm/native/ncc_gpu_exec.py`) compiles directly to a
     native `sm_80` `.cubin` running in **16.0 ms** kernel / **0.2 ms** snapshot restore, bit-exact with `gcc -O2`.
-  - CUDA MPS isolated sidecar (`npyvm-mps`, 4% SMs) enforces hardware MMU memory isolation and cuts 64 KiB stack VRAM
-    **54×** (`13.6 GiB → 252–504 MiB`; `test_npyvm_mps.py` **7/7 PASS in 0.74 s**).
+  - CUDA MPS isolated sidecar (`npyvm-mps`, 4% SMs) gives python3 its own GPU address space, and a 256 KiB stack per thread for
+    2 GiB of VRAM (in agentd's context: 54 GiB). `test_npyvm_mps.py`: **7/7 PASS**.
+  - **No ordinary program can fault the GPU (2026-12-16).** A fault ends every process on the GPU, the model server included, and
+    deep recursion used to cause one. CPython now checks the real stack pointer (`RecursionError`), and a guard in every function
+    ends the call if the stack still runs out. `agentd_crash.py`: **48/48** recursion and memory-exhaustion programs end as an error
+    of that call. What is left is hand-made bytecode that makes CPython read wild memory.
+  - **The server survives a GPU fault:** `gcpu_serve.py` notices it within 20 s, fails the open requests with HTTP 503 and restarts
+    itself (serving again after 138 s with Qwen4-35B).
+  - **Time limits are enforced by the GPU** for every tool call and `timeout` (shell, awk, jq, sed, C, python3); cancelling a task
+    stops its running tool within 10 ms. No host process polls: the python3 sidecar uses 0.00–0.05% of a CPU core under load.
   - `agentd_host.py` and `sandbox_api.py` automatically prefer native `nvptx64` when available.
 - **Production K-Way GPU Branching API (`POST /v1/agent/tasks`, `agent_api.py`, `gcpu_sdk.py`):**
   - First-class `branches` (`1..8`), `temps`, and `verify_cmd` parameters on `POST /v1/agent/tasks` and
     `GcpuClient.run_agent_task()`: submits `K` parallel GPU trajectories sharing one KV prefix cache (`branch 0`
-    greedy, `1..K-1` sampled with exact GPU `top_k=40, top_p=0.95`), verifies each exported workspace against
-    `verify_cmd`, immediately cancels losing branches on the GPU, streams `BRANCH_VERIFY` / `BRANCH_WINNER` SSE
+    greedy, `1..K-1` sampled with exact GPU `top_k=40, top_p=0.95`), runs `verify_cmd` on the GPU in each branch's own
+    workspace when the branch ends, immediately cancels losing branches on the GPU (also inside a tool call), streams `BRANCH_VERIFY` / `BRANCH_WINNER` SSE
     events, and filters transient `__pycache__/*.pyc` artifacts so `GET /v1/agent/tasks/{id}/diff` always applies
     cleanly with `git apply`.
-  - Verified with CPU unit tests (`sandbox/tests/test_branch_api_unit.py`, wired into `scripts/test_cpu.sh`: **2/2 PASS**)
+  - Verified with CPU unit tests (`sandbox/tests/test_branch_api_unit.py`, wired into `scripts/test_cpu.sh`: **3/3 PASS**)
     and live E2E on **`Qwen4-35B-A3B FP8` through `gcpu_serve.py`** (`sandbox/tests/test_branch_api_e2e.py`,
     [branch_api_e2e_results.json](../bench/branch_api_e2e_results.json): **4/4 PASS** on `06_money_rounding_allocation`,
     branch 3 won in **35.8 s**, **3** losing branches cancelled early on GPU, `git apply` + hidden grader `test.sh`
@@ -85,13 +93,17 @@ remains next.
 
 | Run | Passed | Tool calls on GPU | Notes |
 |---|---:|---:|---|
-| **Integrated K=4 GPU branching (`m2_k4_100` + `m2_declines_fix_k4`, 16 KiB stack + reproducible `tar`/`gzip`, GPU-only)** | **88 / 100** | **95.5%** (0 jail) | **38/40** + **50/60**; **56.9 s** median pass; **5/6** declined failures flipped PASS (`65, 81, 83, 84, 85`); **0.01 s** frozen boot CPU |
-| Integrated K=4 GPU branching (`m2_k4_100`, initial 7 KiB stack) | **83 / 100** | 91.8% (0 jail) | **38/40** + **45/60**; **245** early cancels; **3,864** GPU Python calls |
-| K=1 GPU-only, rerun 2026-12-16 | **71 / 100** | 96.8% (0 jail) | **35/40** + **36/60**; **69.7 s** median task; **1,344** native GPU Python calls |
+| **K=4 GPU branching, 2026-12-16: the repository's visible tests, run on the GPU, pick the branch** (`k4_visible_2026-12-16.json`) | **74 / 100** | 98.1% (0 jail) | **34/40** + **40/60**; **195** early cancels; **4,526** GPU Python calls; 14 tasks passed their visible tests but not the hidden ones |
+| **K=1 GPU-only, 2026-12-16** (`k1_2026-12-16.json`) | **70 / 100** | 98.0% (0 jail) | **38/40** + **32/60**; **1,141** native GPU Python calls |
+| K=1 GPU-only, earlier on 2026-12-16 | **71 / 100** | 96.8% (0 jail) | **35/40** + **36/60**; **69.7 s** median task; **1,344** native GPU Python calls |
 | Integrated K=1 GPU-only (`m2_k1_100`, `npyvm-mps` + `cvm`) | **66 / 100** | 91.2% (0 jail) | **0.00 s** frozen boot CPU; **1,251** native GPU Python calls; **0** host jail calls |
 | Build 3 (baseline GPU-only, `rvvm` Python) | **72 / 100** | 96.5% | Before round-3 builtins |
 | Round-3 + remaining builtins replay | — | **100.0%** | **0 / 165** non-network declines remaining |
 | vLLM + conventional host loop (3-run mean) | 66.3 / 100 | — | Reference baseline (`12.2 s/task` host CPU, `72–75 s` median) |
+
+One attempt per task is on par with vLLM. An earlier version of this page gave 88/100 for K=4: there the hidden grader itself
+picked the branch, and the tasks that failed were run again. That measures whether *any* of several attempts is right (83/100
+for one round of four), and it must not be compared with a single attempt.
 
 ---
 

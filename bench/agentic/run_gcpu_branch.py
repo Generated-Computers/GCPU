@@ -4,14 +4,13 @@ Boots Qwen4-35B-A3B FP8 on GCPU with agentd (and SIGSTOPs the boot process so ho
 then runs K parallel branches per task (branch 0 greedy at temp=0.0; branches 1..K-1 sampled with
 distinct seeds), all sharing core's KV prefix cache and recurrent-state checkpoints.
 
-Two verification modes (--verify-mode):
-  - ci (default): simulates execution-verified branching against a CI test suite: as each branch finishes
-    and exports its workspace, it is verified; the first passing branch immediately cancels all remaining
-    in-flight branches on the GPU. Also records branch-0 (greedy pass@1) for an exact apples-to-apples
-    same-run comparison.
-  - visible: zero access to the hidden grader during search; picks the first branch that passes the repo's
-    own visible tests (or finishes cleanly without errors), then grades that single winner with hidden
-    test.sh (and separately reports pass@1 greedy and oracle pass@K for transparency).
+Two ways to choose the winning branch (--verify-mode):
+  - visible (default): what the product does (branches=K, verify_cmd=...). agentd runs the repository's own visible
+    tests on the GPU when a branch ends; the first branch that passes wins and cancels the others; if none passes (or
+    the repository has no tests), branch 0 is the answer. The hidden grader is used once, at the end, on that answer:
+    kway_passed is comparable with the single-attempt score of another stack.
+  - oracle: the hidden grader itself chooses the winner. This measures pass@K (does any of K attempts solve the task),
+    an upper bound. It is NOT comparable with a single-attempt score. (Called "ci" in results before 2026-12-16.)
 
 Usage:
   GCPU_MODEL=/path/to/qwen4-fp8-view python bench/agentic/run_gcpu_branch.py \
@@ -35,24 +34,9 @@ sys.path.insert(0, os.path.join(common.GCPU, "core"))
 import agentd_host  # noqa: E402
 
 
-def verify_visible(t, ws):
-    """Run ONLY tests visible inside the task's repo/ (no hidden test.sh)."""
-    import jail
-    if common._JAIL is None:
-        common._JAIL = jail.Jail(limits=dict(wall_s=60, cpu_s=60, disk="512m"))
-    has_py_tests = any(
-        (p.startswith("tests/") or os.path.basename(p).startswith("test_")) and p.endswith(".py")
-        for p in ws
-    )
-    has_makefile = "Makefile" in ws and b"test:" in ws["Makefile"]
-    if has_py_tests:
-        cmd = "exec 2>&1; cd /workspace && python3 -m unittest discover -s . -p 'test_*.py'"
-    elif has_makefile:
-        cmd = "exec 2>&1; cd /workspace && make test"
-    else:
-        return None  # no visible test harness detected
-    r = common._JAIL.run(cmd, files=ws, shell="/bin/bash")
-    return r["exit"] == 0 and not r["killed"]
+# The repository's visible tests, as one shell command that agentd runs on the GPU in the branch's workspace.
+VISIBLE = ("if [ -n \"$(find . -name 'test_*.py' -o -name '*_test.py')\" ]; then python3 -m pytest -q; "
+           "elif grep -qs '^test:' Makefile; then make test; else echo 'no visible tests'; exit 99; fi")
 
 
 def main():
@@ -75,7 +59,7 @@ def main():
     ap.add_argument("--python", default=None, metavar="SNAP")
     ap.add_argument("--py-cubin", default=None)
     ap.add_argument("--gpu-only", action="store_true")
-    ap.add_argument("--verify-mode", default="ci", choices=["ci", "visible"])
+    ap.add_argument("--verify-mode", default="visible", choices=["visible", "oracle"])
     a = ap.parse_args()
 
     # Expand numeric ranges in --only (e.g. "1-20" or "05,06,19")
@@ -159,11 +143,12 @@ def main():
                         tid=btid, temp=temp, seed=seed,
                         export=agentd_host.WorkspaceExport(),
                         final="", errors=[], stats=None, wall_s=None,
-                        visible_passed=None, hidden_passed=None,
+                        visible_passed=None, visible_exit=None, visible_out="", hidden_passed=None,
                     )
                     tid_owner[btid] = (base_tid, b)
                     cl.submit(btid, ids, t["repo"], profile=profile, max_new=a.max_new,
-                              prefix_len=prefix_len, temperature=temp, seed=seed)
+                              prefix_len=prefix_len, temperature=temp, seed=seed,
+                              verify=(VISIBLE, 90) if a.verify_mode == "visible" else None)
                 active[base_tid] = st
 
             evs = cl.events()
@@ -186,6 +171,9 @@ def main():
                     br["final"] = pl.decode("utf-8", "replace")[-800:]
                 elif k == "ERROR":
                     br["errors"].append(pl.decode("utf-8", "replace"))
+                elif k == "VERIFY":              # the visible tests ran on the GPU; STATS follows
+                    br["visible_exit"], br["visible_passed"] = e["exit"], e["exit"] == 0
+                    br["visible_out"] = pl.decode("utf-8", "replace")[-600:]
                 elif k == "STATS":
                     vals = struct.unpack("<8I", pl[:32])
                     br["stats"] = dict(zip(["turns", "calls", "gpu", "jail", "net", "denied", "invalid", "spawn"], vals))
@@ -193,7 +181,7 @@ def main():
                     st["done"].add(b)
                     ws = common.final_workspace(st["task"]["repo"], br["export"].files, br["export"].deleted) \
                         if br["export"].done else None
-                    if a.verify_mode == "ci":
+                    if a.verify_mode == "oracle":
                         # Always grade branch 0 (greedy) for exact pass@1 comparison, and grade other
                         # branches until we find a winner (cancelling remaining live branches immediately!).
                         if b == 0 or (st["winner"] is None and b not in st["cancelled"]):
@@ -212,11 +200,8 @@ def main():
                                         cl.cancel(base_tid + ob)
                                         st["cancelled"].add(ob)
                     else:
-                        # Visible-only selection (no hidden test access during search)
                         if st["winner"] is None and b not in st["cancelled"] and ws is not None:
-                            vp = verify_visible(st["task"], ws)
-                            br["visible_passed"] = vp
-                            if vp is True:
+                            if br["visible_passed"]:
                                 st["winner"] = br["tid"]
                                 st["winner_branch"] = b
                                 st["ci_pass_wall_s"] = round(time.time() - st["t0"], 2)
@@ -283,6 +268,8 @@ def main():
                                 stats=st["branches"][b]["stats"],
                                 hidden_passed=st["branches"][b]["hidden_passed"],
                                 visible_passed=st["branches"][b]["visible_passed"],
+                                visible_exit=st["branches"][b]["visible_exit"],
+                                visible_out=st["branches"][b]["visible_out"],
                                 cancelled=(b in st["cancelled"]),
                             ) for b in range(a.k)
                         },

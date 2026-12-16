@@ -199,7 +199,7 @@ python3 sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --por
 python3 sandbox/py/gcpu_console.py        # or open http://127.0.0.1:8811/console
 ```
 
-Run K-way execution-verified GPU branching over HTTP or the Python SDK (shares one KV prefix cache across all branches and cancels losing branches on the GPU the instant a passing fix is verified):
+Run K-way execution-verified GPU branching over HTTP or the Python SDK (all branches share one KV prefix cache; `verify_cmd` runs on the GPU in each branch's own workspace, and the first branch that passes cancels the others):
 
 ```python
 from sandbox.py.gcpu_sdk import GcpuClient
@@ -223,7 +223,8 @@ All numbers were measured on an NVIDIA A100-SXM4-80GB with the GCPU boot process
 | CPU used while serving | **0.00 cores** at 2,471 tok/s | vLLM: 1.49 cores | `core/tests/cpu_flat.py` |
 | 1,000 isolated tool turns | **0.72 s** | `bwrap`: 94.0 s | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
 | 128-branch patch and verify | **0.72 s** | `bwrap`: 14.0 s | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
-| 100-task coding benchmark | **88 / 100** | vLLM + host loop: 66.3 | [bench/agentic/REPORT.md](bench/agentic/REPORT.md) |
+| 100-task coding benchmark, one attempt per task | **66–72 / 100** (4 runs) | vLLM + host loop: 64–68 (3 runs) | [bench/agentic/REPORT.md](bench/agentic/REPORT.md) |
+| The same with 4 branches, the repository's own tests pick the answer | **74 / 100** | | [bench/agentic/REPORT.md](bench/agentic/REPORT.md) |
 | Output matches vLLM (batch-invariant mode) | **64/64** token-identical | A100: Llama-3.1-8B, Qwen3-8B and OLMoE-1B-7B on 1 GPU, Qwen3-32B on 2 and on 4 (4 needs vLLM 0.32) | `core/tests/acceptance.py` |
 | Red-team attacks | **72/72** blocked, 0 escapes | | [security_report.md](sandbox/results/security_report.md) |
 
@@ -262,7 +263,7 @@ Hybrid prompt cache (Qwen4-35B-A3B, 1.3k-token prefix): **54–58 ms** warm vs. 
 | **Qwen3-32B BF16**, TP=4 B=64 (4× A100) | **3,400** | 3,112 | **+9.3%** | **0.0 s** / 21.9–32.1 s |
 
 **Note:** these are A100 results, and they don't all carry over to other GPUs. In particular, the single-stream MTP speedup
-(B=1, +34.8%) is specific to the A100: in an [independent H100 test](https://github.com/Generated-Computers/GCPU/issues/2),
+(B=1, +34.8%) is specific to the A100: in an [independent H100 test](docs/H100_RESULTS.md),
 GCPU was 14.9% slower than vLLM at B=1 and 27.1% faster at B=64.
 
 On plain decoding with Llama-3.1-8B, Qwen3-8B, OLMoE-1B-7B and Qwen3-32B, GCPU is within about 1% of vLLM while using 0.0 s
@@ -279,7 +280,8 @@ of server CPU.
   **1.73 s** vs. **17.90 s** for unencrypted host `bwrap` (**6.11 s** with 8 CPUs).
 - **Native CPython 3.12 on the GPU** (`nvptx64`, no emulator): `unittest` runs in **0.143 s**, down from 2.1 s, and
   output matches native CPython on **70/74** benchmark repos.
-- **K-way search:** 12 hard tasks × 4 branches share one KV prefix cache. **9/12** pass, and losing branches are cancelled early.
+- **K-way search:** 100 tasks × 4 branches that share one KV prefix cache; the repository's own tests, run on the GPU, pick the
+  branch. **74/100** pass a hidden test suite, and 195 losing branches were cancelled early.
 </details>
 
 ---
@@ -327,8 +329,8 @@ Full status: [docs/STATUS.md](docs/STATUS.md).
 
 - **Networking on the GPU:** TCP/IP, TLS 1.3, HTTP, `curl` and `git clone` already work over a test link. Next: Python sockets and `pip install`.
 - **Hardware confidential computing:** validation inside an H100/H200/B200 confidential VM, with signed NVIDIA attestation.
-- **Smarter search:** `top_p` / `top_k` sampling for branches, then K=4 and K=8 sweeps on the full benchmark.
-- **Defaults:** making `--gpu-only` the default and promoting native `git` and `cc` out of experimental.
+- **Smarter search:** better checks than a repository's visible tests (14 of 100 tasks pass those and still fail the hidden ones), then K=8.
+- **Defaults:** promoting native `git` and `cc` out of experimental.
 
 ## License
 

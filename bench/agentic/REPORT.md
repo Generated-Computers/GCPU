@@ -1,20 +1,29 @@
 # GCPU correctness benchmark: 100 test-verified coding tasks, GCPU vs a conventional stack
 
-## Integrated 100-task K=1 & K=4 GPU-only sweeps (`npyvm-mps` + GPU `cvm` + GPU `top_k/top_p`, 2026-12-14)
+## One attempt and four branches, GPU-only (2026-12-16)
 
-Full 100-task sweeps running **100% GPU-only (`--agentd-gpu-only`, zero host jail calls)** with the integrated stack: `Qwen4-35B-A3B FP8` (`--spec-mtp 3`, 64-token KV pages, prompt cache), `libsbx_agentd_npy.so` with **exact GPU `top_k=40, top_p=0.95` nucleus sampling**, isolated CUDA MPS native `nvptx64` CPython 3.12 + SQLite 3.55 (`npyvm-mps`, 4% SMs, bundled pure-Python/GPU-native `pytest` `/usr` overlay), GPU C toolchain (`cvm`), and `SIGSTOP`-frozen boot processes.
+All 100 tasks on `Qwen4-35B-A3B FP8` (`--spec-mtp 3`) with the GPU-only system: no host jail exists, python3 is CPython 3.12
+compiled to GPU code, and the boot process is frozen. Every answer is graded once by the task's hidden tests.
 
-| Run | Mode | Passed | Tasks 1–40 | Tasks 41–100 | Median task / pass (s) | Native GPU `python3` calls | Host jail calls | Frozen boot CPU (s) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **`m2_k4_100` + `m2_declines_fix_k4`** | **GCPU K=4 GPU branching (`top_k=40, top_p=0.95`, 16 KiB GPU stack + reproducible `tar`/`gzip`, GPU-only)** | **88 / 100** | **38 / 40 (95.0%)** | **50 / 60 (83.3%)** | **66.2 / 56.9** | **3,978** | **0** | **0.01** (0.00 s on retest) |
-| `m2_k4_100` (initial 7 KiB stack) | GCPU K=4 GPU branching (`top_k=40, top_p=0.95`, CI early-cancel) | **83 / 100** | 38 / 40 | 45 / 60 | 66.2 / 56.9 | 3,864 | **0** | **0.01** (3 GPUs, 4,629 s) |
-| `m2_k1_100` | GCPU K=1 greedy GPU-only (`npyvm-mps` + `cvm`) | **66 / 100** | 30 / 40 | 36 / 60 | 70.4 | 1,251 | **0** | **0.00** (2 GPUs, 2,562 s) |
-| `b100_r1..r3` | vLLM + conventional host loop (3-run mean, K=1 greedy) | 66.3 / 100 | 33.3 / 40 | 33.0 / 60 | 72–75 | — | ~4,300 | 12.2 s/task host CPU |
+| Run | What is graded | Passed | Tasks 1–40 | Tasks 41–100 | Tool calls on the GPU |
+|---|---|---:|---:|---:|---:|
+| `k1_2026-12-16` | one greedy attempt | **70 / 100** | 38 | 32 | 98.0% |
+| `k4_visible_2026-12-16` | the branch that the repository's own tests pick, of 4 | **74 / 100** | 34 | 40 | 98.1% |
+| earlier single attempts: `m2_k1_100`, Build 3, 2026-12-16 morning | one greedy attempt | 66, 72, 71 | | | 91–97% |
+| `b100_r1..r3`: vLLM + conventional host loop | one greedy attempt | 67, 64, 68 | 33.3 | 33.0 | — |
 
-- **+21.7 tasks over vLLM + host loop (`66.3/100 → 88/100`, +32.7% relative):** Initial K=4 sweep passed **83/100** (rescuing 19 failed K=1 tasks via `temp = 0.0, 0.35, 0.55, 0.75` with exact GPU `top_k=40, top_p=0.95`). Raising `AGENTD_STACK` default `7168 B → 16384 B` (so GPU `make` recipes and nested `bash scripts/*.sh` stop hitting the 1.7 KiB GPU stack guard) and adding reproducible `tar` (`-T`/`--files-from`, `--null`, `--verbatim-files-from`, `--mode=`, space-separated long options) and `gzip` (`-h`/`--help`, `--no-name`, `--best`, `--fast`) flags in `sbx_gz.h` flipped **5 of the 6 previously declined K=4 failures to PASS** (`65`, `81`, `83`, `84`, `85`), lifting GPU tool placement on those 6 tasks from **54.9% → 90.5%** (`95.5%` across all 100 tasks, **0 host jail calls**) and total K=4 pass rate to **88/100** (`m2_declines_fix_k4.json`).
-- **Faster median latency than K=1 despite 4× trajectories:** Median time-to-pass is **56.9 s** (**66.2 s** across all 100 tasks), beating K=1 greedy (**70.4 s** GCPU / **72–75 s** vLLM) because **245+ losing branches were cancelled immediately on the GPU** as soon as the first passing branch finished, while sharing one KV prefix cache across all 4 branches.
-- **Zero host jail, zero server CPU:** All Python 3.12 + SQLite calls ran natively on GPU SMs via `npyvm-mps` (`0` host jail calls, `0.00–0.01 s` frozen boot CPU). `--gpu-only` is now the default in `gcpu_serve.py` (`--allow-host-jail` opt-in).
-- **Saved artifacts & reproduction:** `bench/agentic/results/m2_k1_100.json`, `bench/agentic/results/m2_k4_100.json`, `bench/agentic/results/m2_declines_fix_k4.json`, sharded launcher `bench/agentic/run_mps_shard.sh`, and merger `bench/agentic/merge_m2_results.py`.
+- **One attempt is on par with vLLM.** Both stacks vary by several tasks from run to run; the difference is within that.
+- **Four branches:** branch 0 is greedy, the others are sampled (`temp` 0.35, 0.55, 0.75; `top_k=40, top_p=0.95`). When a branch
+  ends, agentd runs the repository's visible tests (`pytest`, or `make test`) on the GPU in the branch's workspace. The first
+  branch that passes is the answer, and the others are cancelled (195 of them). If none passes, or the repository has no tests
+  (24 tasks), the answer is branch 0.
+- **The limit is the check, not the search:** 14 tasks passed their visible tests and failed the hidden ones.
+- **Reproduce:** `run_gcpu.py` and `run_gcpu_branch.py --k 4 --verify-mode visible`, merged with `merge_branch.py`.
+
+**Correction.** This report used to say 88/100 for K=4 and compared that with vLLM's 66.3. In that run the hidden grader itself
+picked the branch (83/100), and then the tasks that had failed were run again (5 more). It answers a different question, whether
+any of several attempts is right, so the comparison was wrong. The raw files are still here (`m2_k4_100.json`,
+`m2_declines_fix_k4.json`); `run_gcpu_branch.py` now calls that mode `--verify-mode oracle`.
 
 ---
 
