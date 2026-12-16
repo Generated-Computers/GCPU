@@ -35,7 +35,7 @@ __device__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io);
 // the GPU shell's guard room for its recursive parts: stack limit - agd_kernel's chain - 576 B (set at prepare)
 __device__ uint32_t g_sh_room;
 #define SBX_AGENT_STACK_ROOM g_sh_room
-// One wall-clock deadline per tool call (AGENTD_CALL_DEADLINE_S, default 900 s; 0 = none): set when a call starts
+// One wall-clock deadline per tool call (AGENTD_CALL_DEADLINE_S, default 300 s; 0 = none): set when a call starts
 // (sbx_agent_step, SBX_CALL_BEGIN), checked by anything that can run long (python3 and cc waits, the shell loop) through
 // SBX_CALL_EXPIRED(). Indexed by the worker block (one call at a time per worker).
 __device__ uint64_t g_call_deadline[65];          // [block]: block 0 is the dispatcher, 1..64 workers
@@ -396,6 +396,7 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
             else if (k < 256 && VU32(g_py_abandon[k]) && VU32(c->jobs[k].state) == PJ_DONE &&
                      cas_acq(&c->jobs[k].state, PJ_DONE, PJ_SETUP) == PJ_DONE) { VU32(g_py_abandon[k]) = 0; J = &c->jobs[k]; }
         if (J) break;
+        if (agd_call_expired()) { sb_s(io->err, "python3: killed: no free python3 slot within the tool call's time limit\n"); return S->tmo_ns ? 124 : 137; }
         __nanosleep(200000);
     }
     // request: cwd NUL argc NUL argv... env...  (see vm/guests/python/_gcpu_zygote.py)
@@ -1514,7 +1515,7 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
         AgdCtrl *dctl = H.ctl;
         HCK(cudaMemcpyToSymbol(g_agd_ctl, &dctl, sizeof(dctl)));
         const char *dl = getenv("AGENTD_CALL_DEADLINE_S");
-        uint64_t lim = (dl ? (uint64_t)atoll(dl) : 900ull) * 1000000000ull;
+        uint64_t lim = (dl ? (uint64_t)atoll(dl) : 300ull) * 1000000000ull;
         HCK(cudaMemcpyToSymbol(g_call_limit_ns, &lim, sizeof(lim)));
     }
     {   // python3 on the GPU: AGENTD_PYTHON = zygote snapshot (python.snap); AGENTD_PY_SLOTS calls at once (default:

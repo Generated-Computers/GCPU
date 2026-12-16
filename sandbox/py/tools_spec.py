@@ -8,6 +8,12 @@ SYSTEM = (
     "When the task is done, reply with a short summary and no tool call."
 )
 
+# added when the GPU python3 is not installed or could not start: without it the model retries python3 until its turn limit
+NO_PYTHON = (
+    " Python is not installed in this sandbox: python3, pytest and pip cannot run, so do not try them. Check your work by "
+    "reading the code and with shell tools."
+)
+
 
 def _f(name, desc, props, req):
     return {"type": "function", "function": {"name": name, "description": desc,

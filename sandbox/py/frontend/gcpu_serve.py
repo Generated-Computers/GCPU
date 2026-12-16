@@ -26,9 +26,11 @@ import asyncio
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -53,14 +55,14 @@ def cpu_s(pid, children=False):
         f = open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()
         k = 13 if children else 11
         return (int(f[k]) + int(f[k + 1])) / os.sysconf("SC_CLK_TCK")
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, IndexError, TypeError):      # TypeError: no pid (the boot failed)
         return None
 
 
 def proc_state(pid):
     try:
         return open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[0]
-    except OSError:
+    except (OSError, TypeError):
         return None
 
 
@@ -87,7 +89,9 @@ def boot_args(a):
 
 def boot_engine(a, shm, log_dir, keep=False, timeout_s=1800):
     """Start gcpu_core.boot on --gpu; wait for READY. Returns (Popen, ready dict)."""
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(a.gpu), PYTHONPATH=CORE)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(a.gpu), GCPU_HOST_GPU=str(a.gpu), PYTHONPATH=CORE)
+    if a.agents:
+        env.update(python_env(a, keep))
     out_p, err_p = os.path.join(log_dir, "boot.out"), os.path.join(log_dir, "boot.log")
     cmd = [sys.executable, "-m", "gcpu_core.boot", "--model", a.model, "--shm", shm] + boot_args(a)
     log(event="booting", gpu=a.gpu, shm=shm, cmd=" ".join(cmd[1:]), log=err_p)
@@ -104,6 +108,69 @@ def boot_engine(a, shm, log_dir, keep=False, timeout_s=1800):
         time.sleep(1)
     p.kill()
     raise RuntimeError("boot timed out")
+
+
+def native_python():
+    """(cubin, /usr tree) of the GPU-native python3: $AGENTD_PYTHON_NATIVE + $AGENTD_NPY_USR, or sandbox/data. None if
+    it is not installed."""
+    cub = os.environ.get("AGENTD_PYTHON_NATIVE") or os.path.join(model_tok.DATA, "python_sql.cubin")
+    usr = os.environ.get("AGENTD_NPY_USR") or os.path.join(model_tok.DATA, "python_usr")
+    return (cub, usr) if os.path.isfile(cub) and os.path.isdir(usr) else None
+
+
+class Mps:
+    """A private user-mode MPS daemon for this server. python3 then runs in its own GPU address space with a stack for
+    a few SMs (about 0.5 GiB); inside agentd's context it would reserve 13.6 GiB on an A100."""
+
+    def __init__(self, gpu, keep=False):
+        self.dir = tempfile.mkdtemp(prefix="gcpu-mps-")
+        self.env = dict(CUDA_MPS_PIPE_DIRECTORY=os.path.join(self.dir, "pipe"), CUDA_MPS_LOG_DIRECTORY=os.path.join(self.dir, "log"))
+        for d in self.env.values():
+            os.mkdir(d)
+        self.p = subprocess.Popen(["nvidia-cuda-mps-control", "-f"], env=dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), **self.env),
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True, preexec_fn=None if keep else _pdeathsig(signal.SIGTERM))
+        for _ in range(50):
+            if self.p.poll() is None and self._ctl("get_server_list"):
+                return
+            time.sleep(0.2)
+        self.stop()
+        raise RuntimeError("nvidia-cuda-mps-control did not start")
+
+    def _ctl(self, cmd):
+        try:
+            return subprocess.run(["nvidia-cuda-mps-control"], input=cmd + "\n", text=True, env=dict(os.environ, **self.env),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def stop(self):
+        if self.p.poll() is None:
+            self._ctl("quit")
+            try:
+                self.p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def python_env(a, keep=False):
+    """Environment that gives the agents python3, if it is installed."""
+    found = None if a.python else native_python()      # --python: the older emulated interpreter
+    if not found:
+        return {}
+    env = dict(AGENTD_PYTHON_NATIVE=found[0], AGENTD_NPY_USR=found[1])
+    if "AGENTD_NPY_MPS" in os.environ or "CUDA_MPS_PIPE_DIRECTORY" in os.environ or "," in str(a.gpu):
+        return env                                     # the caller's own setup
+    if shutil.which("nvidia-cuda-mps-control"):
+        try:
+            a.mps = Mps(a.gpu, keep)
+            # the daemon sees only this GPU, so its clients call it 0
+            env.update(a.mps.env, AGENTD_NPY_MPS="1", CUDA_VISIBLE_DEVICES="0")
+        except (OSError, RuntimeError) as ex:
+            log(event="warn", msg="no MPS daemon (%s): python3 will need 13.6 GiB of free GPU memory" % ex)
+    return env
 
 
 def plan_agents(a):
@@ -159,6 +226,7 @@ class Runtime:
         self.t_ready = None
         self.lane = None
         self.agents = None
+        self.python = True               # can agents run python3?
         self.agents_off = None           # why there are no agents (None: there are)
         self.jail_restarts = 0
         self._down = False
@@ -171,6 +239,13 @@ class Runtime:
                 raise SystemExit("/dev/shm/%s exists (an engine with this tag?); use --attach or another --shm" % self.shm)
             self.boot, self.ready = boot_engine(a, self.shm, a.log_dir)
             self.boot_pid = self.boot.pid
+            self.python = bool((self.ready.get("agentd") or {}).get("python"))
+            if a.agents and not self.python:
+                why = "python3 is not installed (docs/QWEN4_SETUP.md)"
+                if a.python or native_python():
+                    err = [x.strip() for x in open(os.path.join(a.log_dir, "boot.log"), errors="replace") if x.startswith(("npyvm:", "pyvm:"))]
+                    why = err[0] if err else "agentd was built without it (make agentd-npy)"
+                log(event="warn", msg="agents have no python3: " + why)
             log(event="ready", pid=self.boot_pid, kv_gib=self.ready.get("kv_gib"), kv_blocks=self.ready.get("kv_blocks"),
                 gpu_mem_gib=self.ready.get("gpu_mem_gib"), agentd=self.ready.get("agentd"),
                 load_s=self.ready.get("load_s"), capture_s=self.ready.get("capture_s"))
@@ -178,6 +253,11 @@ class Runtime:
             self.boot_pid = find_boot_pid(self.shm)
             if self.boot_pid is None:
                 raise SystemExit("no gcpu_core.boot process with --shm %s" % self.shm)
+            try:
+                with open("/dev/shm/%s.info.json" % self.shm) as f:
+                    self.python = bool((json.load(f).get("agentd") or {}).get("python"))
+            except (OSError, ValueError):
+                pass
             log(event="attached", pid=self.boot_pid, shm=self.shm)
         if not a.no_freeze:
             os.kill(self.boot_pid, signal.SIGSTOP)     # engine + agentd are GPU-only from here on
@@ -300,6 +380,8 @@ class Runtime:
                 os.unlink("/tmp/agentd-%s-egress.sock" % self.agd)
             except OSError:
                 pass
+        if a.mps is not None:
+            a.mps.stop()
         log(event="stopped")
 
 
@@ -353,7 +435,8 @@ def create_app(rt, chat, agents, model_name, auth=None):
 
     @app.get("/health")
     async def health():
-        return {"ok": True, "auth_enabled": auth.enabled, "agents": agents is not None}
+        return {"ok": True, "auth_enabled": auth.enabled, "agents": agents is not None,
+                "python": bool(agents is not None and rt.python)}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):
@@ -541,7 +624,8 @@ def main(argv=None):
     ap.add_argument("--no-freeze", action="store_true", help="do not SIGSTOP the boot process")
     ap.add_argument("--no-jail-worker", action="store_true", help="another process serves agentd's jail ring")
     ap.add_argument("--python", default=os.environ.get("GCPU_PYTHON"), metavar="SNAP",
-                    help="python3 on the GPU: the zygote snapshot (vm/README.md, 'python3 in agentd'); default $GCPU_PYTHON")
+                    help="python3 in the RISC-V emulator: the zygote snapshot (vm/README.md). Default: the GPU-native python3 "
+                         "($AGENTD_PYTHON_NATIVE + $AGENTD_NPY_USR, or sandbox/data/python_sql.cubin + python_usr/) if installed")
     ap.add_argument("--py-cubin", default=os.environ.get("GCPU_PY_CUBIN"), help="its JIT-compiled kernel (optional)")
     ap.add_argument("--gpu-only", action="store_true", default=True,
                     help="GPU-only system (now the default): boot agentd with --agentd-gpu-only, start no host jail worker, "
@@ -560,6 +644,7 @@ def main(argv=None):
     ap.add_argument("--work-dir", default=None, help="where task clones live (removed at exit unless --keep-work)")
     ap.add_argument("--keep-work", action="store_true")
     a = ap.parse_args(argv)
+    a.mps = None
     if a.allow_host_jail:
         a.gpu_only = False
         if a.profile == "gpu-only":
@@ -567,7 +652,6 @@ def main(argv=None):
     elif a.gpu_only and a.profile == "offline":
         a.profile = "gpu-only"
     tag = a.attach or a.shm or ("gcpu_fe_%d" % a.port)
-    import tempfile
     a.log_dir = a.log_dir or os.path.join(tempfile.gettempdir(), "gcpu_serve-" + tag)
     a.work_dir = a.work_dir or os.path.join(a.log_dir, "work")
 
@@ -607,7 +691,8 @@ def main(argv=None):
         enc_lock = threading.Lock()
         rt.lane = EngineLane(rt.shm)
         if rt.agents_off is None:
-            rt.agents = AgentService(rt.agd, tok_enc, enc_lock, rt.lane, a.work_dir, max_new=a.agent_max_new, profile=a.profile)
+            rt.agents = AgentService(rt.agd, tok_enc, enc_lock, rt.lane, a.work_dir, max_new=a.agent_max_new, profile=a.profile,
+                                     python=rt.python)
         name = a.served_model_name or os.path.basename(a.model.rstrip("/"))
         import uvicorn
 

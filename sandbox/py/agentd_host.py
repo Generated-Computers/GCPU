@@ -59,6 +59,13 @@ def prepare(engine_shm_ptr, name, tok_path, agents=4, think=0, ino=16384, data=6
     return L, h, lane
 
 
+def programs(started):
+    """Which optional programs really started (a module that cannot start leaves its program unavailable)."""
+    L = started[0]
+    on = lambda f: bool(hasattr(L, f) and getattr(L, f)())  # noqa: E731
+    return dict(python=on("pyvm_enabled"), cc=on("cvm_enabled"))
+
+
 def fold(started, engine_lib, engine_handle):
     """Instead of launch(): add agentd's persistent kernel to the engine's resident graph (before the engine's
     launch), so one graph launch starts the whole system. Call mark_running(started) after the engine launch."""

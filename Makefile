@@ -19,7 +19,7 @@ vm:
 core:
 	cd core && NVCC=$(NVCC) ARCH=$(ARCH) ./build.sh
 
-sandbox: $(S)/libsbx_host.so $(S)/libsbx_tok_host.so $(S)/libsbx_re_host.so $(S)/libsbx_agentd.so
+sandbox: $(S)/libsbx_host.so $(S)/libsbx_tok_host.so $(S)/libsbx_re_host.so $(S)/libsbx_agentd.so agentd-npy
 
 $(S)/libsbx_host.so: $(S)/sbx_host.cpp $(HDR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -o $@ $<

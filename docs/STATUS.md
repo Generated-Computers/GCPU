@@ -87,6 +87,7 @@ remains next.
 |---|---:|---:|---|
 | **Integrated K=4 GPU branching (`m2_k4_100` + `m2_declines_fix_k4`, 16 KiB stack + reproducible `tar`/`gzip`, GPU-only)** | **88 / 100** | **95.5%** (0 jail) | **38/40** + **50/60**; **56.9 s** median pass; **5/6** declined failures flipped PASS (`65, 81, 83, 84, 85`); **0.01 s** frozen boot CPU |
 | Integrated K=4 GPU branching (`m2_k4_100`, initial 7 KiB stack) | **83 / 100** | 91.8% (0 jail) | **38/40** + **45/60**; **245** early cancels; **3,864** GPU Python calls |
+| K=1 GPU-only, rerun 2026-12-16 | **71 / 100** | 96.8% (0 jail) | **35/40** + **36/60**; **69.7 s** median task; **1,344** native GPU Python calls |
 | Integrated K=1 GPU-only (`m2_k1_100`, `npyvm-mps` + `cvm`) | **66 / 100** | 91.2% (0 jail) | **0.00 s** frozen boot CPU; **1,251** native GPU Python calls; **0** host jail calls |
 | Build 3 (baseline GPU-only, `rvvm` Python) | **72 / 100** | 96.5% | Before round-3 builtins |
 | Round-3 + remaining builtins replay | — | **100.0%** | **0 / 165** non-network declines remaining |

@@ -296,7 +296,7 @@ def main(argv=None):
                 instantiate_s=round(t_inst - t_cap, 1), gpu_mem_gib=round(torch.cuda.memory_reserved() / 2**30, 1),
                 agentd=(dict(shm=None if cc_explicit else (a.agentd_shm or (a.shm + "-agentd")),
                              agents=a.agentd, lane=agentd[2], gpu_only=bool(a.agentd_gpu_only),
-                             cc_explicit=cc_explicit, python=os.environ.get("AGENTD_PYTHON"))
+                             cc_explicit=cc_explicit, **agentd_host.programs(agentd))
                         if agentd else None),
                 cc_explicit=cc_explicit,
                 cc_http_port=a.cc_http_port if (cc_explicit and a.cc_http_port) else None)
@@ -324,7 +324,7 @@ def main(argv=None):
     if info_path:
         try:
             with open(os.open(info_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-                json.dump(dict(info, gpu=os.environ.get("CUDA_VISIBLE_DEVICES", ""), prompt_cache=a.prompt_cache,
+                json.dump(dict(info, gpu=os.environ.get("GCPU_HOST_GPU") or os.environ.get("CUDA_VISIBLE_DEVICES", ""), prompt_cache=a.prompt_cache,
                                kv_block=a.kv_block, t_ready=time.time(),
                                cpu_at_ready=sum(os.times()[:2])), f)
         except OSError:

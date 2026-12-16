@@ -44,6 +44,19 @@ python sandbox/py/gcpu_console.py         # or open http://127.0.0.1:8811/consol
 Boot takes about 2 minutes (weights, graph capture). After READY the boot process is frozen (SIGSTOP) and the GPU
 runs the model, the scheduler and the agents by itself.
 
+### python3 for the agents
+
+The GPU build of CPython is not part of this repository yet. Without it everything else works, but agents cannot run
+`python3`; the server says so at startup, `/health` shows `"python": false`, and agents are told not to try. To add it:
+
+1. Build it with `vm/native/build.sh` (a long build with its own LLVM; see the comments in the script).
+2. Put the result where the server looks: `sandbox/data/python_sql.cubin` and the `/usr` tree in `sandbox/data/python_usr/`,
+   or set `AGENTD_PYTHON_NATIVE` and `AGENTD_NPY_USR`.
+
+The server then starts a private MPS daemon (`nvidia-cuda-mps-control`, part of the NVIDIA driver) and runs python3 in its
+own GPU address space, with about 0.5 GiB of stack. A call that cannot be stopped, such as a runaway regex, is ended
+together with its python3 worker, and a new worker is ready after about 8 s; the model and the other agents keep running.
+
 Useful boot options (`python -m gcpu_core.boot --help`):
 - `--agentd N`, `--agentd-workers W`: agent slots and the worker blocks that run them in parallel.
 - `--spec-mtp 3`: MTP speculative decoding.

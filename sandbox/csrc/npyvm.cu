@@ -50,6 +50,12 @@ struct Mod { CUmodule m; CUfunction entry, serve; CUdeviceptr ctl, slot; CUstrea
 PyCtl *g_dctl = nullptr;
 std::vector<Mod> g_mods;
 CUstream g_stream = nullptr;
+std::vector<CUdeviceptr> g_allocs;   // device memory of the in-context mode, freed if it cannot start
+CUresult npy_alloc(CUdeviceptr *p, size_t n) {
+    CUresult e = cuMemAlloc(p, n);
+    if (e == CUDA_SUCCESS) g_allocs.push_back(*p);
+    return e;
+}
 const uint32_t kThreads = 64;   // executor threads per slot (one is used up by each exit()/_exit()/kill)
 // MPS sidecar state (when AGENTD_NPY_MPS=1)
 bool g_mps = false;
@@ -130,7 +136,7 @@ bool globals(const std::vector<char> &img, CUmodule m, std::vector<std::pair<CUd
 
 extern "C" int pyvm_enabled() { return g_dctl != nullptr; }
 
-extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
+static void *prepare_slots(uint32_t nslots, uint64_t budget) {
     const char *cub = getenv("AGENTD_PYTHON_NATIVE"), *usr = getenv("AGENTD_NPY_USR");
     if (!cub || !*cub || !usr || !*usr || !nslots) return nullptr;
     const double t_begin = (double)clock() / CLOCKS_PER_SEC;
@@ -224,30 +230,44 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
             g_mps_host = nullptr; return nullptr;
         }
         g_mps = true; g_mps_pid = pid;
+        unlink(bpath); g_mps_shm.clear();   // both processes have it mapped: nothing is left behind however they end
         g_dctl = (PyCtl *)(dbase + NPY_MPS_CTL_OFF);
         fprintf(stderr, "npyvm: MPS isolated sidecar ready: %s\n", line);
         return g_dctl;
     }
     PyCtl H; memset(&H, 0, sizeof H);
     H.magic = PY_MAGIC; H.nslots = nslots; H.ram_size = ram_mib << 20; H.ksize = rv::lx::KSIZE; H.budget = budget; H.ocap = 1u << 20;
+    const size_t npy_stack = getenv("AGENTD_NPY_STACK") ? (size_t)atol(getenv("AGENTD_NPY_STACK")) : 65536;
+    {   // in this context the stack is reserved for every thread the GPU can hold: say what is missing up front
+        size_t fr = 0, tot = 0; CUdevice dev; int sms = 0;
+        NCK(cuMemGetInfo(&fr, &tot)); NCK(cuCtxGetDevice(&dev));
+        NCK(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev));
+        const size_t need = (size_t)sms * 2048 * npy_stack + (size_t)nslots * (2 * ((size_t)H.ram_size + H.ksize) + (64u << 20));
+        if (need > fr) {
+            fprintf(stderr, "npyvm: not enough device memory: python3 in agentd's own context needs %.1f GiB (mostly its stack), "
+                            "%.1f GiB are free. Use AGENTD_NPY_MPS=1 (about 0.5 GiB of stack; needs an MPS daemon) or a lower --gpu-mem\n",
+                    need / 1073741824.0, fr / 1073741824.0);
+            return nullptr;
+        }
+    }
     std::vector<uint8_t> fsimg = rv::build_fs({{"/usr", usr}}, "/", false);
-    CUdeviceptr dfs; NCK(cuMemAlloc(&dfs, fsimg.size())); NCK(cuMemcpyHtoD(dfs, fsimg.data(), fsimg.size()));
+    CUdeviceptr dfs; NCK(npy_alloc(&dfs, fsimg.size())); NCK(cuMemcpyHtoD(dfs, fsimg.data(), fsimg.size()));
     H.fs = (const uint8_t *)dfs;
     // environment of INIT: LANG / HOME / PATH like the rv32 zygote (+ an empty auxv)
     const char *env[] = {"LANG=C.UTF-8", "HOME=/workspace", "PATH=/usr/bin:/bin"};
     std::string blob; std::vector<size_t> offs;
     for (const char *e : env) { offs.push_back(blob.size()); blob += e; blob.push_back(0); }
     const size_t a0 = blob.size(); blob += "/usr/bin/python3"; blob.push_back(0);
-    CUdeviceptr dstr; NCK(cuMemAlloc(&dstr, blob.size())); NCK(cuMemcpyHtoD(dstr, blob.data(), blob.size()));
+    CUdeviceptr dstr; NCK(npy_alloc(&dstr, blob.size())); NCK(cuMemcpyHtoD(dstr, blob.data(), blob.size()));
     std::vector<uint64_t> ep; for (size_t o : offs) ep.push_back(dstr + o);
     ep.push_back(0); ep.push_back(6); ep.push_back(4096); ep.push_back(0); ep.push_back(0);
-    CUdeviceptr denv; NCK(cuMemAlloc(&denv, ep.size() * 8)); NCK(cuMemcpyHtoD(denv, ep.data(), ep.size() * 8));
+    CUdeviceptr denv; NCK(npy_alloc(&denv, ep.size() * 8)); NCK(cuMemcpyHtoD(denv, ep.data(), ep.size() * 8));
     std::vector<PyJob> jobs(nslots);
     memset(jobs.data(), 0, sizeof(PyJob) * nslots);
     g_mods.resize(nslots);
-    PyJob *dj; NCK(cuMemAlloc((CUdeviceptr *)&dj, sizeof(PyJob) * nslots));
+    PyJob *dj; NCK(npy_alloc((CUdeviceptr *)&dj, sizeof(PyJob) * nslots));
     H.jobs = dj;
-    NCK(cuMemAlloc((CUdeviceptr *)&g_dctl, sizeof(PyCtl)));
+    NCK(npy_alloc((CUdeviceptr *)&g_dctl, sizeof(PyCtl)));
     // 1. every slot: load the module, allocate its process, start INIT (all slots in parallel)
     std::vector<CUstream> st(nslots);
     for (uint32_t k = 0; k < nslots; k++) {
@@ -258,11 +278,11 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
         NCK(cuFuncLoad(M.serve));   // now: CUDA's lazy loading would wait for an idle device behind the resident loop
         size_t n; NCK(cuModuleGetGlobal(&M.ctl, &n, M.m, "gcpu_ctl"));
         PyJob &J = jobs[k];
-        NCK(cuMemAlloc((CUdeviceptr *)&J.ram, H.ram_size)); NCK(cuMemsetD8((CUdeviceptr)J.ram, 0, H.ram_size));
-        NCK(cuMemAlloc((CUdeviceptr *)&J.kmem, H.ksize)); NCK(cuMemsetD8((CUdeviceptr)J.kmem, 0, H.ksize));
+        NCK(npy_alloc((CUdeviceptr *)&J.ram, H.ram_size)); NCK(cuMemsetD8((CUdeviceptr)J.ram, 0, H.ram_size));
+        NCK(npy_alloc((CUdeviceptr *)&J.kmem, H.ksize)); NCK(cuMemsetD8((CUdeviceptr)J.kmem, 0, H.ksize));
         J.reqcap = 64u << 10; J.incap = 4u << 20;
-        NCK(cuMemAlloc((CUdeviceptr *)&J.reqbuf, J.reqcap)); NCK(cuMemAlloc((CUdeviceptr *)&J.inbuf, J.incap));
-        NCK(cuMemAlloc((CUdeviceptr *)&J.obuf[0], H.ocap)); NCK(cuMemAlloc((CUdeviceptr *)&J.obuf[1], H.ocap));
+        NCK(npy_alloc((CUdeviceptr *)&J.reqbuf, J.reqcap)); NCK(npy_alloc((CUdeviceptr *)&J.inbuf, J.incap));
+        NCK(npy_alloc((CUdeviceptr *)&J.obuf[0], H.ocap)); NCK(npy_alloc((CUdeviceptr *)&J.obuf[1], H.ocap));
         J.io.out[0] = J.obuf[0]; J.io.out[1] = J.obuf[1]; J.io.ocap = H.ocap;
         NCtlH c; memset(&c, 0, sizeof c);
         c.magic = 0x5654414e55504347ull; c.ram = (CUdeviceptr)J.ram; c.kmem = (CUdeviceptr)J.kmem; c.fs = dfs;
@@ -271,7 +291,6 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
         NCK(cuMemcpyHtoD(M.ctl, &c, sizeof c));
     }
     // Native CPython needs a 64 KiB GPU stack for INIT and CALL (before agentd sets AGENTD_STACK).
-    const size_t npy_stack = getenv("AGENTD_NPY_STACK") ? (size_t)atol(getenv("AGENTD_NPY_STACK")) : 65536;
     NCK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, npy_stack));
     NCK(cuMemcpyHtoD((CUdeviceptr)dj, jobs.data(), sizeof(PyJob) * nslots));
     for (uint32_t k = 0; k < nslots; k++) {
@@ -287,7 +306,7 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
         NCtlH c; NCK(cuMemcpyDtoH(&c, M.ctl, sizeof c));
         if (c.state != 1 || c.ret != 0) {
             fprintf(stderr, "npyvm: slot %u: INIT failed (state %u, ret %d); python3 stays unavailable\n", k, c.state, c.ret);
-            cuMemFree((CUdeviceptr)g_dctl); g_dctl = nullptr; return nullptr;
+            return nullptr;
         }
         std::vector<std::pair<CUdeviceptr, size_t>> gl;
         if (!globals(img, M.m, gl)) { fprintf(stderr, "npyvm: cannot list the module's globals\n"); return nullptr; }
@@ -296,7 +315,7 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
         size_t slab_bytes = 0;
         for (auto &[p, n] : gl) slab_bytes += (n + 7) & ~size_t(7);
         CUdeviceptr slab = 0;
-        NCK(cuMemAlloc(&slab, slab_bytes ? slab_bytes : 8));
+        NCK(npy_alloc(&slab, slab_bytes ? slab_bytes : 8));
         std::vector<uint64_t> tab;
         tab.reserve(gl.size() * 3);
         size_t off = 0;
@@ -309,15 +328,15 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
         ntab = gl.size();
         NSlotH S; memset(&S, 0, sizeof S);
         S.c = (CUdeviceptr)g_dctl; S.k = k; S.ntab = (uint32_t)gl.size();
-        NCK(cuMemAlloc(&S.tab, tab.size() * 8));
+        NCK(npy_alloc(&S.tab, tab.size() * 8));
         NCK(cuMemcpyHtoDAsync(S.tab, tab.data(), tab.size() * 8, st[k]));
         npy_snapshot_globals_kernel<<<64, 256, 0, (cudaStream_t)st[k]>>>((const uint64_t *)S.tab, S.ntab);
-        NCK(cuMemAlloc(&S.snap_ram, H.ram_size)); NCK(cuMemcpyDtoDAsync(S.snap_ram, (CUdeviceptr)J.ram, H.ram_size, st[k]));
-        NCK(cuMemAlloc(&S.snap_kmem, H.ksize)); NCK(cuMemcpyDtoDAsync(S.snap_kmem, (CUdeviceptr)J.kmem, H.ksize, st[k]));
+        NCK(npy_alloc(&S.snap_ram, H.ram_size)); NCK(cuMemcpyDtoDAsync(S.snap_ram, (CUdeviceptr)J.ram, H.ram_size, st[k]));
+        NCK(npy_alloc(&S.snap_kmem, H.ksize)); NCK(cuMemcpyDtoDAsync(S.snap_kmem, (CUdeviceptr)J.kmem, H.ksize, st[k]));
         NCK(cuStreamSynchronize(st[k]));
         uint32_t mlow = 0; NCK(cuMemcpyDtoH(&mlow, (CUdeviceptr)J.kmem + rv::lx::K_MLOW, 4));
         S.lo_end = (c.brk + 4095) & ~4095u; S.hi_start = mlow & ~4095u; S.snap_brk = c.brk;
-        NCK(cuMemAlloc(&M.slot, sizeof S)); NCK(cuMemcpyHtoD(M.slot, &S, sizeof S));
+        NCK(npy_alloc(&M.slot, sizeof S)); NCK(cuMemcpyHtoD(M.slot, &S, sizeof S));
         NCK(cuStreamCreate(&M.serve_st, CU_STREAM_NON_BLOCKING));
         if (k == 0)
             fprintf(stderr, "npyvm: zygote: brk %.1f MiB, mmap region %.1f MiB, %zu globals %.1f MiB, INIT %.2f s\n",
@@ -332,6 +351,19 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
     fprintf(stderr, "npyvm: %s: %u slots (native CPython, one module each, %zu globals), RAM %u MiB per slot; gcpu_serve %d regs, %d B local; "
                     "boot %.1f s CPU\n", cub, nslots, ntab, ram_mib, regs, lmem, (double)clock() / CLOCKS_PER_SEC - t_begin);
     return g_dctl;
+}
+
+// Every way to fail must leave nothing behind: agentd goes on without python3, and a half-built slot folded into the
+// resident graph would fault there and take the whole system (chat included) down with it.
+extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget) {
+    void *r = prepare_slots(nslots, budget);
+    if (r) return r;
+    const bool asked = getenv("AGENTD_PYTHON_NATIVE") && *getenv("AGENTD_PYTHON_NATIVE");
+    for (auto &M : g_mods) if (M.m) cuModuleUnload(M.m);
+    for (CUdeviceptr p : g_allocs) cuMemFree(p);
+    g_mods.clear(); g_allocs.clear(); g_dctl = nullptr; g_mps = false;
+    if (asked) fprintf(stderr, "npyvm: python3 stays unavailable\n");
+    return nullptr;
 }
 
 extern "C" int pyvm_set_stop(const uint32_t *dev_flag) {

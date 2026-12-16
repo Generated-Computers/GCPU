@@ -390,9 +390,10 @@ class AgentService:
     """Tasks on one agentd region. One background thread reads agentd's event ring (the only reader)."""
 
     def __init__(self, agd_name, tok_enc, enc_lock, lane, work_dir, max_new=4096, profile="offline",
-                 max_file=1 << 20, max_binary=64 << 10):
+                 max_file=1 << 20, max_binary=64 << 10, python=True):
         self.cl = agentd_host.Client(agd_name)
         self.agd_name = agd_name
+        self.system = tools_spec.SYSTEM + ("" if python else tools_spec.NO_PYTHON)
         self.tok, self.enc_lock, self.lane = tok_enc, enc_lock, lane
         self.work_dir = work_dir
         os.makedirs(work_dir, exist_ok=True)
@@ -480,7 +481,7 @@ class AgentService:
         r = self.cl.r
         skill_bytes = sum(len(("/skills/%s/SKILL.md" % k).encode()) + 8 + len(v.encode()) for k, v in skills.items())
         # task slot: header, prompt ids (4 B each), workspace image; keep room for the prompt (+ the import note)
-        msgs0 = [{"role": "system", "content": tools_spec.SYSTEM}, {"role": "user", "content": prompt}]
+        msgs0 = [{"role": "system", "content": self.system}, {"role": "user", "content": prompt}]
         with self.enc_lock:
             n0 = len(self._ids_of(msgs0, True))
         budget = r.task_bytes - agentd_host.TASK_HDR - 4 * (n0 + 4096) - skill_bytes - 4096
@@ -507,7 +508,7 @@ class AgentService:
             if t.skipped:
                 shown = ", ".join("%s (%s)" % (p, why) for p, why in t.skipped[:20])
                 note += " Not imported: %s%s." % (shown, " and %d more" % (len(t.skipped) - 20) if len(t.skipped) > 20 else "")
-        msgs = [{"role": "system", "content": tools_spec.SYSTEM}, {"role": "user", "content": prompt + note}]
+        msgs = [{"role": "system", "content": self.system}, {"role": "user", "content": prompt + note}]
         with self.enc_lock:
             ids = self._ids_of(msgs, True)
             try:
