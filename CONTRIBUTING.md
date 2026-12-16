@@ -1,0 +1,28 @@
+# Contributing to GCPU
+
+Thank you for helping. Bug reports, benchmark results from other GPUs, and pull requests are all welcome.
+
+## Pull requests
+
+- For anything large, open an issue first so we can agree on the scope.
+- Keep each pull request small and about one thing.
+- Sign off every commit with `git commit -s`. This adds a `Signed-off-by` line, which certifies the
+  [Developer Certificate of Origin](https://developercertificate.org/). There is no CLA.
+- Contributions are licensed under [Apache 2.0](LICENSE), like the rest of the project.
+- The default build is CUDA 12.8 with `ARCH=sm_80`. Support for other GPUs should be opt-in through `ARCH` and should not
+  change the default build.
+
+## Tests
+
+- Run `sh scripts/test_cpu.sh` before you submit. It needs no GPU and no model, but it does need `bwrap`.
+- If you change GPU code, also say which GPU, driver and CUDA version you tested on, and which tests you ran.
+
+## Benchmark results
+
+Please include the commit, GPU, driver, CUDA and vLLM versions, the exact command, and the raw output. Results that don't
+match ours are especially useful.
+
+## Security
+
+Please don't post the details of an exploitable problem in a public issue. Open an issue that says only that you have a
+security report, and we'll arrange a private way to send it.

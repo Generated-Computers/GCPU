@@ -219,7 +219,7 @@ All numbers were measured on an NVIDIA A100-SXM4-80GB with the GCPU boot process
 | 1,000 isolated tool turns | **0.72 s** | `bwrap`: 94.0 s | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
 | 128-branch patch and verify | **0.72 s** | `bwrap`: 14.0 s | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
 | 100-task coding benchmark | **88 / 100** | vLLM + host loop: 66.3 | [bench/agentic/REPORT.md](bench/agentic/REPORT.md) |
-| Output matches vLLM | **64/64** token-identical | 4 models | `core/tests/acceptance.py` |
+| Output matches vLLM (batch-invariant mode) | **64/64** token-identical | A100: Llama-3.1-8B, Qwen3-8B and OLMoE-1B-7B on 1 GPU, Qwen3-32B on 2 | `core/tests/acceptance.py` |
 | Red-team attacks | **72/72** blocked, 0 escapes | | [security_report.md](sandbox/results/security_report.md) |
 
 <!-- TODO before publishing: reconcile these numbers with docs/STATUS.md (2026-12-10):
@@ -249,12 +249,16 @@ Hybrid prompt cache (Qwen4-35B-A3B, 1.3k-token prefix): **54–58 ms** warm vs. 
 
 | Workload (A100-SXM4-80GB) | GCPU (tok/s) | vLLM (tok/s) | Speedup | Server CPU (GCPU / vLLM) |
 |---|---:|---:|---:|---|
-| **Qwen4-35B-A3B FP8 + MTP k=3**, B=1 (1× A100) | **274.7** | 203.8 | **+34.8%** | **0.0 s** / active |
+| **Qwen4-35B-A3B FP8 + MTP k=3**, B=1 (1× A100 only, see note) | **274.7** | 203.8 | **+34.8%** | **0.0 s** / active |
 | **Qwen4-35B-A3B FP8 + n-gram k=3**, copy/edit (1× A100) | **353** | 235 (MTP) | **+50.2%** | **0.0 s** / active |
 | **Qwen4-35B-A3B FP8 + MTP k=3**, code rename (1× A100) | **241** | 218 | **+10.6%** | **0.0 s** / active |
 | **Qwen4-35B-A3B FP8 + MTP k=3**, B=64 (1× A100) | **2,709** | 2,511 | **+7.9%** | **0.0 s** / active |
 | **Qwen4-35B-A3B FP8 + MTP k=3**, TP=2 B=1 / B=32 (2× A100) | **334 / 2,662** | 316 / 2,564 | **+5.7% / +3.8%** | **0.0 s** / active |
 | **Qwen3-32B BF16**, TP=4 B=64 (4× A100) | **3,400** | 3,112 | **+9.3%** | **0.0 s** / 21.9–32.1 s |
+
+**Note:** these are A100 results, and they don't all carry over to other GPUs. In particular, the single-stream MTP speedup
+(B=1, +34.8%) is specific to the A100: in an [independent H100 test](https://github.com/Generated-Computers/GCPU/issues/2),
+GCPU was 14.9% slower than vLLM at B=1 and 27.1% faster at B=64.
 
 On plain decoding with Llama-3.1-8B, Qwen3-8B, OLMoE-1B-7B and Qwen3-32B, GCPU is within about 1% of vLLM while using 0.0 s
 of server CPU.
