@@ -24,5 +24,5 @@ match ours are especially useful.
 
 ## Security
 
-Please don't post the details of an exploitable problem in a public issue. Open an issue that says only that you have a
-security report, and we'll arrange a private way to send it.
+Please don't post the details of an exploitable problem in a public issue. Report it privately through
+[GitHub's security advisory form](https://github.com/Generated-Computers/GCPU/security/advisories/new) instead.
