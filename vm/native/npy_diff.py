@@ -2,7 +2,7 @@
 bench/agentic: each repo's visible test command, like vm/tests/py_diff.py (same command, same normalisation).
 All calls go through one npy_run process (INIT once, snapshot restored before every call).
 
-usage: python3 vm/native/npy_diff.py --cubin python.cubin [--gpu 3] [--only 01,02] [--out res.json] [--stack 65536]
+usage: python3 vm/native/npy_diff.py --cubin python.cubin [--gpu 3] [--only 01,02] [--out res.json] [--usr DIR] [--stack 262144]
 """
 import argparse
 import concurrent.futures as cf
@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "tests"))
 from py_diff import TASKS, HOSTPY, norm  # noqa: E402
 
-NPY = "/opt/gcpu-data/npy"
+NPY = os.environ.get("NPY", "/opt/gcpu-data/npy")
 ARGV = ["python3", "-m", "unittest", "discover", "-s", "tests", "-q"]
 
 
@@ -36,7 +36,8 @@ def main():
     ap.add_argument("--cubin", required=True)
     ap.add_argument("--gpu", default="3")
     ap.add_argument("--only", default="")
-    ap.add_argument("--stack", default="65536")
+    ap.add_argument("--usr", default=NPY + "/fsroot/usr")
+    ap.add_argument("--stack", default="262144")
     ap.add_argument("--ram", default="256")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
@@ -47,7 +48,7 @@ def main():
         for n in names:
             bf.write("%s\t/workspace\t%s\n" % (os.path.join(TASKS, n, "repo"), "\x1f".join(ARGV)))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=a.gpu)
-    r = subprocess.run([NPY + "/bin/npy_run", "--cubin", a.cubin, "--usr", NPY + "/fsroot/usr", "--stack", a.stack, "--ram", a.ram,
+    r = subprocess.run([NPY + "/bin/npy_run", "--cubin", a.cubin, "--usr", a.usr, "--stack", a.stack, "--ram", a.ram,
                         "--batch", bf.name], capture_output=True, env=env, timeout=7200)
     os.unlink(bf.name)
     sys.stderr.write(r.stderr.decode(errors="replace")[-3000:])

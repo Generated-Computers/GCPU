@@ -9,8 +9,8 @@ against a real coding task (`06_money_rounding_allocation`) that failed at K=1 g
 Verifies live over HTTP:
   1. gcpu_serve.py runs in default GPU-only mode (0 host jail worker, boot process SIGSTOPped)
   2. POST /v1/agent/tasks with branches=4 + verify_cmd runs 4 parallel GPU branches sharing KV prefix
-  3. Winning branch passes verify_cmd, remaining branches are cancelled early on the GPU
-  4. GET /v1/agent/tasks/{id}/diff returns a valid unified diff that passes the hidden grader test.sh
+  3. Winning branch passes verify_cmd (run on the GPU), remaining branches are cancelled early on the GPU
+  4. GET /v1/agent/tasks/{id}/diff returns a valid unified diff, and real CPython agrees with the GPU's verdict on it
   5. GET /v1/gcpu/stats confirms boot CPU = 0.00 s while frozen and 0 host jail calls
 """
 from __future__ import annotations
@@ -29,6 +29,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 for _p in (os.path.join(ROOT, "sandbox", "py"), os.path.join(ROOT, "bench", "agentic")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+
+VERIFY = "python3 -m unittest discover -s tests -v"
 
 
 def _pick_port() -> int:
@@ -78,7 +81,7 @@ def main():
     print(f"  GCPU K=4 BRANCHING HTTP/SDK E2E PROOF (GPU {a.gpu}, task={a.task}, default --gpu-only)")
     print("=" * 84, flush=True)
 
-    # Start per-GPU user-mode MPS daemon so npyvm-mps uses ~504 MiB stack VRAM
+    # Start per-GPU user-mode MPS daemon so npyvm-mps's stack takes about 2 GiB
     os.makedirs(os.path.join(mps_dir, "pipe"), exist_ok=True)
     os.makedirs(os.path.join(mps_dir, "log"), exist_ok=True)
     mps_env = dict(
@@ -146,7 +149,7 @@ def main():
             task["prompt"],
             repo=repo_dir,
             branches=4,
-            verify_cmd="python3 -m unittest discover -s tests -v",
+            verify_cmd=VERIFY,
             verify_timeout_s=30.0,
             poll_s=0.5,
             timeout=240.0,
@@ -184,9 +187,13 @@ def main():
                     if rel == ".git" or rel.startswith(".git/"):
                         continue
                     patched_ws[rel] = open(full, "rb").read()
-            g = common.grade(task, patched_ws)
-            assert g["passed"], f"hidden grader failed on patched repo: {g}"
-            print(f"[PASS 3/4] Unified git diff cleanly patched repo and PASSED hidden grader test.sh ({g['wall']} s)", flush=True)
+            import jail
+            ref = jail.Jail(limits=dict(wall_s=60, cpu_s=60)).run("cd /workspace && " + VERIFY, files=patched_ws, shell="/bin/bash")
+            assert ref["exit"] == 0, f"the GPU's check passed, but real CPython disagrees: {ref['out'][-2000:]} {ref['err'][-2000:]}"
+            assert "OK" in br["verify_out"] and "Ran " in br["verify_out"], br["verify_out"]
+            g = common.grade(task, patched_ws)      # the model's quality, not the system's: reported only
+            print(f"[PASS 3/4] The diff applies cleanly, and the GPU's verdict on it equals real CPython's "
+                  f"(hidden grader: {'passed' if g['passed'] else 'failed'})", flush=True)
         finally:
             shutil.rmtree(patch_dir, ignore_errors=True)
 
@@ -213,7 +220,7 @@ def main():
             "wall_s": round(wall_s, 2),
             "branching": br,
             "diff_bytes": len(diff_text),
-            "hidden_grader_passed": True,
+            "hidden_grader_passed": g["passed"],
             "boot_state": boot_state,
             "boot_cpu_s": boot_cpu,
             "jail_calls": jail_calls,

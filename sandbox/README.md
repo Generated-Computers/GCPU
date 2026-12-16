@@ -172,12 +172,23 @@ inside loops, scripts and `$(...)`, with redirections, `timeout N python3 ...`.
 
 **Also in the GPU shell:** `which` and `command -v` answer from the programs the GPU has; `timeout DUR CMD` runs CMD.
 
-**Per-call wall-clock deadline and worker mirror (2026-12-10).** Every tool call gets a deadline
-(`AGENTD_CALL_DEADLINE_S`, default 300 s), set in sbx_agent_step (`SBX_CALL_BEGIN`) and checked by the python3 and cc
-waits (`SBX_CALL_EXPIRED()`; cvm also ends its guest at `agd_call_deadline_ns()`). On expiry the call returns 137 (124
-inside `timeout`) with a message; the worker is freed and the pyvm/cvm slot is recycled once its guest stops.
-`timeout N python3 ...` gives python3 a budget of N s of GPU time (~6 M instructions/s) and exits 124 like GNU
-timeout. What each worker is doing (job kind, agent, pyvm/cvm slot, time since start / progress) and every cvm slot's
+**Time limits, cancellation and the worker mirror.** Every tool call has a deadline (`AGENTD_CALL_DEADLINE_S`, default
+300 s), and `timeout DUR CMD` sets an earlier one for CMD, also when CMD is a script. The shell keeps the one in force in
+`SbxSh::dl`; the shell loop, awk, jq, sed, python3 and the C toolchain check it (`sh_late`).
+- A command under an expired `timeout` ends with 124, the whole call with 137 and a message. Frames unwind as by `exit`:
+  redirections are flushed, and output and files written so far stay.
+- Cancelling a task (`Client.cancel`, or a losing branch) stops the command it is running through the same check: within
+  10 ms in `tests/agentd_verify.py`. A task that is still queued never starts.
+- python3 is ended by the GPU (`gcpu_serve`'s watcher, `npyvm_mps.cu`). A call inside a C loop that has no interruption point
+  is answered 3 s later (`AGENTD_NPY_GRACE_S`), and its worker process is replaced; that takes about 8 s. Nothing on the
+  host polls for any of this.
+
+**A task's check (`verify`).** `Client.submit(..., verify=(command, seconds))` makes agentd run the command when the task ends,
+on the GPU, in the agent's own workspace, and report it in a `VERIFY` event (exit 0: passed; 124: out of time; 126: the GPU
+cannot run it). It runs after the workspace export, so it cannot change the result, and it never uses the host jail, whatever
+the task's profile. The agent API's `verify_cmd` is this.
+
+What each worker is doing (job kind, agent, pyvm/cvm slot, time since start / progress) and every cvm slot's
 state, phase, pc and icount are mirrored in the mapped control page: `agentd_host.Region(name).workers()` and
 `.cvm_slots()`. The GPU shell's guard room for its recursive parts is derived from `AGENTD_STACK` (stack limit minus
 agd_kernel's chain minus 576 B; agd_kernel is 5,120 B cumulative as of build 3, so the C toolchain's make and deep
@@ -277,7 +288,7 @@ lazy-loading launch-order hazard of two separate launches is gone. Stopping the 
 
 **New in the agent loop.**
 - **Workspace export.** At task end, FILE (chunked), DELETED and WSDONE events come before STATS; the host side is `agentd_host.WorkspaceExport`.
-- **Cancel.** `Client.cancel(task_id)`: a generating agent stops at once; one waiting on the jail or a subagent stops when that returns. Either way the workspace is exported.
+- **Cancel.** `Client.cancel(task_id)`: a generating agent and a tool call running on the GPU stop at once, a queued task never starts; a call in the host jail stops when that returns. The workspace is exported in every case.
 - **Attended approvals.** Profile `attended`. A shell command or fetch the policy would refuse emits ASK, with the reason and the command. `Client.approve(task, call, allow)`:
   - an approved command runs in the jail;
   - an approved fetch goes through an egress proxy that admits any public host, while private, loopback and metadata addresses stay refused;

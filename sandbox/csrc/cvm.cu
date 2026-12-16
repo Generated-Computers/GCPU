@@ -206,7 +206,8 @@ __device__ __noinline__ uint32_t cv_run(Ctl *c, Job *J, uint32_t k, const r64::E
             const uint64_t now = cv_ns();
             J->live_pc = h.pc; J->live_icount = h.icount; J->live_ns = now; CVU32(J->phase) = CP_RUN;
             cv_mirror(c, k, CJ_BUSY, CP_RUN, h.pc, h.icount);
-            if ((J->deadline && now > J->deadline) || CVU32(J->state) == CJ_ABANDONED) {
+            const uint64_t dl = *(volatile uint64_t *)&J->deadline;      // (the worker moves it when the task is cancelled)
+            if ((dl && now > dl) || CVU32(J->state) == CJ_ABANDONED) {
                 end = CE_TIMEOUT;
                 c->wd.t = now; c->wd.pc = h.pc; c->wd.icount = h.icount; c->wd.slot = k; c->wd.state = CVU32(J->state);
                 c->wd.phase = CP_RUN; c->wd.where = 1; atomicAdd((unsigned long long *)&c->wd.count, 1ull);

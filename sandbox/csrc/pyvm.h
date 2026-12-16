@@ -23,4 +23,5 @@ extern "C" void *pyvm_prepare(uint32_t nslots, uint64_t budget);
 extern "C" int pyvm_fold(void *graph);       // a root node of the resident graph
 extern "C" int pyvm_launch(void *stream);    // or a launch on its own stream
 extern "C" int pyvm_enabled();
+extern "C" __attribute__((weak)) size_t pyvm_stack_bytes();   // stack per thread that its kernels need in this context (0: none)
 extern "C" int pyvm_set_stop(const uint32_t *dev_flag);

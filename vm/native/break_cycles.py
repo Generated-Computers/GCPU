@@ -17,9 +17,13 @@ nvlink resolve each indirect call site against every address-taken function of i
 ~100,000 such sites (inlined Py_DECREF -> tp_dealloc and the tp_* slots), which makes them run for hours and use
 hundreds of GB. With trampolines there are a few hundred indirect sites; the cost is one extra call level.
 
+With --stack-guard, every function that calls another one (or has a large frame) first compares the stack pointer with the
+end of the thread's stack. Running over it would be a GPU fault, which ends every process that shares the GPU; with the
+guard the thread sets gcpu_stack_over and leaves, and gcpu_serve's watcher reports the call as failed (gcpu_rt.cpp).
+
 With --keep-all, a global table takes every defined function's address (nvlink keeps only those and what kernels reach).
 
-usage: break_cycles.py IN.ll OUT.ll [--rename-dots] [--tramp] [--keep-all]
+usage: break_cycles.py IN.ll OUT.ll [--rename-dots] [--tramp] [--stack-guard] [--keep-all]
 """
 import re
 import sys
@@ -219,6 +223,45 @@ def trampolines(lines):
     sys.stderr.write("trampolines: %d indirect call sites -> %d signatures\n" % (n_sites, len(sigs)))
 
 
+GUARD = ('  call void asm sideeffect "{ .reg .u32 gsp, gse; .reg .pred gpp; stacksave.u32 gsp; ld.const.u32 gse, [$1]; '
+         'setp.lt.u32 gpp, gsp, gse; @gpp st.global.u32 [$0], 1; @gpp exit; }", "l,l,~{memory}"'
+         '(ptr @gcpu_stack_over, ptr addrspace(4) @gcpu_stack_end)')
+ARRAY_RE = re.compile(r"\[(\d+) x ")
+
+
+def stack_guard(lines):
+    """Insert GUARD after the allocas of every function that needs one."""
+    out, n, guarded, seen = [], 0, 0, 0
+    while n < len(lines):
+        l = lines[n]
+        out.append(l)
+        n += 1
+        if not (l.startswith("define ") and l.endswith("{")):
+            continue
+        end = lines.index("}", n)
+        body = lines[n:end]
+        seen += 1
+        calls = any((" call " in b or " invoke " in b) and " asm " not in b and "@llvm." not in b for b in body)
+        big = any(" = alloca " in b and max([int(x) for x in ARRAY_RE.findall(b)] or [0]) > 128 for b in body)
+        if "nvptx_kernel" in l or "@__gcpu_tr_" in l or not (calls or big):
+            out += body
+            n = end
+            continue
+        # the entry block ends at its terminator; its allocas come first
+        at, k = 0, 0
+        if body and re.match(r'^("[^"]*"|[-\w.$]+):', body[0]):
+            at = k = 1
+        while k < len(body) and not re.match(r"^  (br|ret|switch|unreachable|indirectbr|invoke) ?", body[k]):
+            if " = alloca " in body[k]:
+                at = k + 1
+            k += 1
+        out += body[:at] + [GUARD] + body[at:]
+        n = end
+        guarded += 1
+    lines[:] = out
+    sys.stderr.write("stack guard: %d of %d functions\n" % (guarded, seen))
+
+
 DEF_RE = re.compile(r'^define [^@]*@([-\w.$]+)\(')
 
 
@@ -230,10 +273,12 @@ def keep_all(lines):
     sys.stderr.write("keep-all: %d functions\n" % len(names))
 
 
-def main(src, dst, dots=False, tramp=False, keep=False):
+def main(src, dst, dots=False, tramp=False, keep=False, guard=False):
     lines = open(src).read().split("\n")
     if tramp:
         trampolines(lines)
+    if guard:
+        stack_guard(lines)
     if keep:
         keep_all(lines)
     if dots:
@@ -277,4 +322,5 @@ def main(src, dst, dots=False, tramp=False, keep=False):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2], "--rename-dots" in sys.argv[3:], "--tramp" in sys.argv[3:], "--keep-all" in sys.argv[3:])
+    main(sys.argv[1], sys.argv[2], "--rename-dots" in sys.argv[3:], "--tramp" in sys.argv[3:], "--keep-all" in sys.argv[3:],
+         "--stack-guard" in sys.argv[3:])

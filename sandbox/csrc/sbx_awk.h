@@ -2202,7 +2202,8 @@ SBX_HD static SBX_NOINLINE int aw_run(AwVm *V, int pc, AwCell *val) {
     auto pop = [&]() -> AwCell { return V->st[--V->sp]; };
     for (;;) {
         if (V->why) return AR_ERR;
-        if (++V->steps > 50000000ull) { AW_FAIL(V, "awk: step budget"); return AR_ERR; }
+        if (++V->steps > 50000000ull && !(V->S->gpu_only && V->S->dl)) { AW_FAIL(V, "awk: step budget"); return AR_ERR; }
+        if ((V->steps & 1023) == 0 && sh_late(V->S)) { V->S->late = true; AW_FAIL(V, "time limit"); return AR_ERR; }
         const AwIns I = P->code[pc++];
         switch (I.op) {
         case O_NOP: break;

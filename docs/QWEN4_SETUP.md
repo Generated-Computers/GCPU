@@ -46,16 +46,20 @@ runs the model, the scheduler and the agents by itself.
 
 ### python3 for the agents
 
-The GPU build of CPython is not part of this repository yet. Without it everything else works, but agents cannot run
-`python3`; the server says so at startup, `/health` shows `"python": false`, and agents are told not to try. To add it:
+CPython 3.12 with SQLite and pytest, compiled to GPU code. On a GPU of compute capability 8.x (A100, A30, A40, ...):
 
-1. Build it with `vm/native/build.sh` (a long build with its own LLVM; see the comments in the script).
-2. Put the result where the server looks: `sandbox/data/python_sql.cubin` and the `/usr` tree in `sandbox/data/python_usr/`,
-   or set `AGENTD_PYTHON_NATIVE` and `AGENTD_NPY_USR`.
+```bash
+make python        # a 44 MB download into sandbox/data, checked against vm/native/python.sha256
+```
 
-The server then starts a private MPS daemon (`nvidia-cuda-mps-control`, part of the NVIDIA driver) and runs python3 in its
-own GPU address space, with about 0.5 GiB of stack. A call that cannot be stopped, such as a runaway regex, is ended
-together with its python3 worker, and a new worker is ready after about 8 s; the model and the other agents keep running.
+Then restart the server; `/health` shows `"python": true`. Other GPUs need their own build: run `vm/native/build.sh` (a long
+build with its own LLVM; see the comments in the script), pack it with `vm/native/package.py`, and install the archive with
+`make python FILE=...`. Without python3 everything else works: the server says so at startup, and agents are told not to try.
+
+python3 runs on the GPU only. The server starts a private MPS daemon (`nvidia-cuda-mps-control`, part of the NVIDIA driver)
+and gives python3 its own GPU address space, with about 2 GiB of stack. A call that runs past its time limit is stopped by
+the GPU. If nothing can interrupt it, such as a runaway regex, its python3 worker is replaced, which takes about 8 s; the model
+and the other agents keep running.
 
 Useful boot options (`python -m gcpu_core.boot --help`):
 - `--agentd N`, `--agentd-workers W`: agent slots and the worker blocks that run them in parallel.

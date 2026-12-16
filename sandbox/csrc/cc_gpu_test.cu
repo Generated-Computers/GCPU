@@ -79,7 +79,7 @@ __global__ void k_run(Dev *D, const uint8_t *cmds, const uint32_t *off, const ui
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: cc_gpu_test DIR OUTDIR cmd...\n"); return 2; }
-    size_t stack = getenv("CC_TEST_STACK") ? (size_t)atol(getenv("CC_TEST_STACK")) : 7168;
+    size_t stack = getenv("CC_TEST_STACK") ? (size_t)atol(getenv("CC_TEST_STACK")) : 16384;      // agentd's default
     CK(cudaDeviceSetLimit(cudaLimitStackSize, stack));
     void *ctl = cvm_prepare(getenv("CC_TEST_SLOTS") ? atoi(getenv("CC_TEST_SLOTS")) : 2, 2000000000ull);
     if (!ctl) fprintf(stderr, "cc_gpu_test: no C toolchain (AGENTD_CC_FS); cc will decline\n");

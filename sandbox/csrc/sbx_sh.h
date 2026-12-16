@@ -14,6 +14,9 @@
 // The executor (sbx_sh_exec.h) is a loop over an explicit frame stack in the arena, so shell nesting (loops,
 // functions, substitutions, scripts) costs no GPU stack.
 #pragma once
+#ifndef __CUDA_ARCH__
+#include <time.h>
+#endif
 #include "sbx_tools.h"
 #include "sbx_num.h"
 
@@ -84,9 +87,26 @@ struct SbxSh {
     int pst[16]; int npst; uint32_t pst_seq, simple_seq; int simple_st;
     const uint8_t *trap_exit; uint32_t ntrap_exit;   // trap ACTION EXIT of the running shell process (sbx_tools2b.h)
     SbxBuf *xerr;               // set -x: the stderr of the [[ ]] being traced
-    uint64_t tmo_ns;            // `timeout DUR CMD` running: CMD's time budget in ns (0: none; python3 maps it to its budget)
+    uint64_t tmo_ns;            // `timeout DUR CMD` running: CMD's time budget in ns (0: none)
+    uint64_t dl;                // when the running command must end (sbx_now_ns; 0: never): the tool call's deadline or
+                                // an enclosing `timeout`, whichever comes first (sh_late)
+    const uint32_t *stop;       // set to 1 by the runtime: end the running command now (the task was cancelled); 0: none
+    int kill_to, kill_st;       // sh_loop: time is up, the frames from kill_to on are being ended with kill_st (-1: no)
+    bool late, said;            // a program stopped itself because of sh_late; the user was told that the call was killed
     const void *net;            // GPU network grant: the agent's SbxPolicy (sbx_net.h); 0: no GPU network for this shell
 };
+
+// Wall clock in ns: the GPU's global timer on the device, CLOCK_MONOTONIC on the host build.
+SBX_HD static SBX_NOINLINE uint64_t sbx_now_ns() {
+#ifdef __CUDA_ARCH__
+    uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t;
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
+}
+SBX_HD static inline bool sh_stopped(const SbxSh *S) { return S->stop && *(const volatile uint32_t *)S->stop; }
+SBX_HD static SBX_NOINLINE bool sh_late(const SbxSh *S) { return sh_stopped(S) || (S->dl && sbx_now_ns() > S->dl); }
+#define SH_KILLED_MSG "killed: the tool call exceeded its wall-clock limit on this GPU system\n"
 
 SBX_HD static inline void sh_utoa(int64_t v, uint8_t *t, uint32_t *n) {
     uint8_t r[24]; int k = 0; bool neg = v < 0; uint64_t u = neg ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;

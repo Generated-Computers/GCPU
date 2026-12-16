@@ -59,7 +59,7 @@ class EngineLane:
         return len(self._subs)
 
     def _run(self):
-        idle = 0
+        idle, gap, last = 0, 0.0, 0.0                # gap: usual time between two batches of tokens
         while not self._stop:
             try:
                 recs = self.c.poll()
@@ -71,7 +71,10 @@ class EngineLane:
                     cb(None)
                 return
             if recs:
-                idle = 0
+                now = time.monotonic()
+                if last and now - last < 0.1:
+                    gap += 0.2 * (now - last - gap)
+                idle, last = 0, now
                 by = {}
                 for rid, idx, tok, fl in recs:
                     by.setdefault(rid, []).append((idx, tok, fl))
@@ -82,13 +85,24 @@ class EngineLane:
                             del self._subs[rid]
                     if cb is not None:
                         cb(lst)
+                time.sleep(min(0.6 * gap, 0.01))     # nothing arrives before that: do not spin
                 continue
             if not self._subs:                       # nothing outstanding: sleep until a submit
                 self._wake.wait(0.2)
                 self._wake.clear()
                 continue
             idle += 1
-            time.sleep(min(0.0002 * (1 + idle // 50), 0.002))
+            time.sleep(0.0005 if idle < 100 else 0.002)
+
+    def fail(self, why):
+        """The engine is gone: end every open request with an error, and refuse new ones."""
+        self.error = why
+        self._stop = True
+        self._wake.set()
+        with self._lock:
+            subs, self._subs = self._subs, {}
+        for cb in subs.values():
+            cb(None)
 
     def close(self, stop_engine=False):
         self._stop = True
@@ -447,6 +461,8 @@ class ChatService:
         sent = 0                               # content chars already released (stop-string hold-back)
         n_tok, finish, t_first = 0, None, None
         async with self.slots:
+            if self.lane.error:
+                raise BadRequest("the engine stopped: %s" % self.lane.error, 503, "server_error")
             self.lane.submit(rid, p["ids"], p["max_new"], lambda recs: loop.call_soon_threadsafe(q.put_nowait, recs),
                              self.ct.eos,
                              temperature=p["temperature"], seed=p["seed"], ckpt=p.get("ckpt", 0),
@@ -456,7 +472,7 @@ class ChatService:
                 while finish is None:
                     recs = await q.get()
                     if recs is None:
-                        raise RuntimeError("engine lane failed: %s" % self.lane.error)
+                        raise BadRequest("the engine stopped: %s" % self.lane.error, 503, "server_error")
                     for idx, tok, fl in recs:
                         if fl & abi.TOK_REJECTED:
                             raise BadRequest("the engine rejected the request (reason %d: %s)" % (

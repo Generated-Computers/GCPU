@@ -1,19 +1,6 @@
 // sbx_tools2b.h - shell parts that need the executor (sbx_sh_run.h): `time`, and the command wrappers
 // timeout / env / nohup / nice / command. Included by sbx_sh_exec.h after sbx_sh_run.h.
 #pragma once
-#ifndef __CUDA_ARCH__
-#include <time.h>
-#endif
-
-// Wall clock in ns: the GPU's global timer on the device, CLOCK_MONOTONIC on the host build.
-SBX_HD static SBX_NOINLINE uint64_t sbx_now_ns() {
-#ifdef __CUDA_ARCH__
-    uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t;
-#else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-#endif
-}
-
 // bash's `time` report on the shell's stderr: TIMEFORMAT's default "\nreal\t%3lR\nuser\t%3lU\nsys\t%3lS", or the
 // POSIX form for `time -p`. The pipeline ran on one GPU thread: user time = real time, sys = 0.
 SBX_HD static SBX_NOINLINE void sh_time_report(SbxSh *S, ShFrame *F, int mode) {
@@ -103,11 +90,15 @@ SBX_HD static SBX_NOINLINE int sh_wrapper(SbxSh *S, ShFrame *F, ShSim *X) {
             for (int k = i + 2; k < argc; k++) { if (!sh_duration(av[k], &sl)) ok = false; else tot += sl; }
             if (ok && tot >= ns) return 124;
         }
-        const uint64_t old = S->tmo_ns;
+        const uint64_t old = S->tmo_ns, dl0 = S->dl, end = ns ? sbx_now_ns() + ns : 0;
+        const int nf = S->nfr;
         if (ns && (!old || ns < old)) S->tmo_ns = ns;
+        if (end && (!dl0 || end < dl0)) S->dl = end;
         int r = run(i + 1);
         S->tmo_ns = old;
-        return r;
+        if (r == SH_PUSHED && end && S->nfr > nf) { S->fr[nf].tmo_end = end; S->fr[nf].dl0 = dl0; return r; }   // a script: sh_loop ends it
+        S->dl = dl0;
+        return r != SBX_UNSUPPORTED && end && sbx_now_ns() > end ? 124 : r;
     }
     if (is("exec")) {                 // exec CMD: CMD replaces the shell (its status ends it)
         if (av[1].n && av[1].p[0] == '-') return SBX_T2_NONE;
@@ -684,7 +675,7 @@ SBX_HD static SBX_NOINLINE int bi_subsh_c(SbxSh *P, int argc, SbxArg *av, SbxIO 
     SbxSh *S = (SbxSh *)sbx_alloc(A, sizeof(SbxSh));
     if (!S) { P->why = "out of memory"; return SBX_UNSUPPORTED; }
     for (uint32_t b = 0; b < sizeof(SbxSh); b++) ((uint8_t *)S)[b] = 0;
-    S->C = C; S->gpu_only = P->gpu_only; S->stack_room = P->stack_room; S->sp0 = P->sp0; S->net = P->net;
+    S->C = C; S->gpu_only = P->gpu_only; S->stack_room = P->stack_room; S->sp0 = P->sp0; S->net = P->net; S->dl = P->dl; S->stop = P->stop;
     for (uint32_t k = 0; k < P->ncwd; k++) S->cwd[k] = P->cwd[k];
     S->ncwd = P->ncwd;
     S->heap = (uint8_t *)sbx_alloc(A, SH_HEAP); S->heap_n = 0; S->heap_cap = SH_HEAP;

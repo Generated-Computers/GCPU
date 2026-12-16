@@ -1529,7 +1529,8 @@ SBX_HD static SBX_NOINLINE bool jq_rt_lazy(const JqProg *P, const JqNode &x) {
 SBX_HD static SBX_NOINLINE bool jq_eval(JqCtx *J, const JqProg *P, int nd, Jv *in, const JqEnv *env, JqList *out) {
     if (J->why) return false;
     if (++J->depth > JQ_MAXDEPTH || sbx_stack_low(J->S->sp0, J->S->stack_room)) { JQ_FAIL(J, "jq: evaluation too deep"); J->depth--; return false; }
-    if (++J->steps > 20000000ull) { JQ_FAIL(J, "jq: step budget"); J->depth--; return false; }
+    if (++J->steps > 20000000ull && !(J->S->gpu_only && J->S->dl)) { JQ_FAIL(J, "jq: step budget"); J->depth--; return false; }
+    if ((J->steps & 255) == 0 && sh_late(J->S)) { J->S->late = true; JQ_FAIL(J, "time limit"); J->depth--; return false; }
     const JqNode &x = P->nd[nd];
     bool ok;
     switch (x.k) {

@@ -1,6 +1,7 @@
 # GCPU build. Needs the CUDA toolkit (nvcc 12.8 tested), g++ and libibverbs-dev (RDMA lanes).
 #   make                      engine, RDMA server/client, agentd (+ python3 / cc kernels), host test libraries, rvvm
 #   make tokenizer MODEL=DIR  GPU tokenizer tables from DIR/tokenizer-compat/tokenizer.json
+#   make python               the GPU-native python3 for the agents, prebuilt (compute capability 8.x; 44 MB download)
 #   make gpu-tests            GPU shell / tokenizer differential tests
 #   make test                 CPU tests (scripts/test_cpu.sh)
 #   make stack-check          GPU stack budget of the shell (ptxas; ~20 min, or LOG=ptxas.log to reuse a build log)
@@ -9,7 +10,7 @@ ARCH ?= sm_80
 CXX ?= g++
 SUP = -diag-suppress 1650,20011,20014,177,550
 S = sandbox/csrc
-HDR = $(wildcard $(S)/*.h $(S)/*.cuh vm/src/*.h) core/csrc/abi.h
+HDR = $(wildcard $(S)/*.h $(S)/*.cuh vm/src/*.h) vm/native/npyvm_abi.h core/csrc/abi.h
 
 all: core sandbox vm
 
@@ -93,6 +94,16 @@ tokenizer:
 	mkdir -p sandbox/data
 	python sandbox/py/tok_build.py $(MODEL)/tokenizer-compat/tokenizer.json sandbox/data/qwen4.sbxt
 
+# vm/native/package.py makes the archive. FILE=PATH installs a local copy instead of downloading it.
+PY_PKG = gcpu-python-3.12-sm80.tar.gz
+PY_URL ?= https://github.com/Generated-Computers/GCPU/releases/download/python-3.12-sm80/$(PY_PKG)
+python:
+	@mkdir -p sandbox/data && cd sandbox/data && set -e; \
+	if [ -n "$(FILE)" ]; then cp "$(FILE)" $(PY_PKG); else curl -fL --retry 3 -o $(PY_PKG) $(PY_URL); fi; \
+	sha256sum -c ../../vm/native/python.sha256; \
+	rm -rf python_usr python_sql.cubin python_licenses; tar xzf $(PY_PKG) python_sql.cubin python_usr licenses; \
+	mv licenses python_licenses; rm $(PY_PKG); echo "python3 is installed in sandbox/data: restart gcpu_serve"
+
 test: sandbox
 	./scripts/test_cpu.sh
 
@@ -122,4 +133,4 @@ stack-check:
 clean:
 	rm -rf $(S)/obj; $(MAKE) -C vm clean; rm -f $(S)/*.so $(S)/sh_gpu_test $(S)/tok_gpu_test core/gcpu_core/*.so core/gcpu_core/gcpu-rdma
 
-.PHONY: all core sandbox sandbox-gpu agentd-npy agentd-rdma vm stack-check gpu-tests tokenizer test demo bench-sandbox bench-scale bench-nvptx test-core-cc test-top-kp clean
+.PHONY: all python core sandbox sandbox-gpu agentd-npy agentd-rdma vm stack-check gpu-tests tokenizer test demo bench-sandbox bench-scale bench-nvptx test-core-cc test-top-kp clean

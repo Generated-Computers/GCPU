@@ -1,5 +1,5 @@
---- Python-3.12.16/Include/pyport.h	2026-10-25 19:24:37.000000000 +0100
-+++ Python-3.12.16/Include/pyport.h	2026-12-10 12:03:17.018619802 +0100
+--- Python-3.12.16/Include/pyport.h
++++ Python-3.12.16/Include/pyport.h
 @@ -663,7 +663,9 @@
  #      error "HAVE_THREAD_LOCAL is already defined"
  #    endif
@@ -11,14 +11,37 @@
  #      define _Py_thread_local thread_local
  #    elif __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
  #      define _Py_thread_local _Thread_local
---- Python-3.12.16/Include/cpython/pystate.h	2026-10-25 19:24:37.000000000 +0100
-+++ Python-3.12.16/Include/cpython/pystate.h	2026-12-10 21:48:53.814501367 +0100
+@@ -779,4 +781,22 @@
+ #   define ALIGNOF_MAX_ALIGN_T _Alignof(long double)
+ #endif
+ 
++/* GCPU: a GPU thread's C stack has a fixed size, and running over its end is a GPU fault, which ends every process that
++   shares the GPU. So recursion is limited by the stack pointer, not by a count: true when the stack is nearly used up
++   (gcpu_rt.cpp: gcpu_stack_soft). break_cycles.py --stack-guard is the safety net below that. */
++#ifdef __NVPTX__
++extern const __attribute__((address_space(4))) unsigned int gcpu_stack_soft;
++static inline int _gcpu_stack_left_below(unsigned int more) {     /* less than `more` bytes above the limit */
++    unsigned int sp, lim;
++    __asm__ volatile("stacksave.u32 %0;\n\tld.const.u32 %1, [%2];" : "=r"(sp), "=r"(lim) : "l"(&gcpu_stack_soft));
++    return sp < lim + more;
++}
++#  define _gcpu_stack_low() _gcpu_stack_left_below(0)
++/* for the parser and compiler: they raise an exception right there, and creating one must not hit the limit itself */
++#  define _gcpu_stack_low_compiler() _gcpu_stack_left_below(12u << 10)
++#else
++#  define _gcpu_stack_low() 0
++#  define _gcpu_stack_low_compiler() 0
++#endif
++
+ #endif /* Py_PYPORT_H */
+--- Python-3.12.16/Include/cpython/pystate.h
++++ Python-3.12.16/Include/cpython/pystate.h
 @@ -248,6 +248,9 @@
      _PyCFrame root_cframe;
  };
  
 +#ifndef GCPU_C_RECURSION_LIMIT
-+#  define GCPU_C_RECURSION_LIMIT 200
++#  define GCPU_C_RECURSION_LIMIT 4000
 +#endif
  /* WASI has limited call stack. Python's recursion limit depends on code
     layout, optimization, and WASI runtime. Wasmtime can handle about 700
@@ -28,9 +51,334 @@
  #  endif
  #else
 -#  if defined(__wasi__)
-+#  if defined(__NVPTX__)  /* GCPU: the C stack is the GPU thread's local memory (cudaLimitStackSize) */
++#  if defined(__NVPTX__)  /* GCPU: _gcpu_stack_low() (pyport.h) is the limit */
 +#    define C_RECURSION_LIMIT GCPU_C_RECURSION_LIMIT
 +#  elif defined(__wasi__)
  #    define C_RECURSION_LIMIT 500
  #  elif defined(__s390x__)
  #    define C_RECURSION_LIMIT 800
+--- Python-3.12.16/Include/internal/pycore_ceval.h
++++ Python-3.12.16/Include/internal/pycore_ceval.h
+@@ -119,7 +119,7 @@
+ }
+ #else
+ static inline int _Py_MakeRecCheck(PyThreadState *tstate) {
+-    return tstate->c_recursion_remaining-- <= 0;
++    return tstate->c_recursion_remaining-- <= 0 || _gcpu_stack_low();
+ }
+ #endif
+ 
+--- Python-3.12.16/Python/ceval.c
++++ Python-3.12.16/Python/ceval.c
+@@ -271,7 +271,7 @@
+         }
+     }
+     else {
+-        if (tstate->c_recursion_remaining <= 0) {
++        if (tstate->c_recursion_remaining <= 0 || _gcpu_stack_low()) {
+             tstate->recursion_headroom++;
+             _PyErr_Format(tstate, PyExc_RecursionError,
+                         "maximum recursion depth exceeded%s",
+--- Python-3.12.16/Python/ast.c
++++ Python-3.12.16/Python/ast.c
+@@ -166,7 +166,7 @@
+         return 1;
+ 
+     if (PyTuple_CheckExact(value) || PyFrozenSet_CheckExact(value)) {
+-        if (++state->recursion_depth > state->recursion_limit) {
++        if (++state->recursion_depth > state->recursion_limit || _gcpu_stack_low_compiler()) {
+             PyErr_SetString(PyExc_RecursionError,
+                             "maximum recursion depth exceeded during compilation");
+             return 0;
+@@ -213,7 +213,7 @@
+     assert(!PyErr_Occurred());
+     VALIDATE_POSITIONS(exp);
+     int ret = -1;
+-    if (++state->recursion_depth > state->recursion_limit) {
++    if (++state->recursion_depth > state->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+                         "maximum recursion depth exceeded during compilation");
+         return 0;
+@@ -544,7 +544,7 @@
+     assert(!PyErr_Occurred());
+     VALIDATE_POSITIONS(p);
+     int ret = -1;
+-    if (++state->recursion_depth > state->recursion_limit) {
++    if (++state->recursion_depth > state->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+                         "maximum recursion depth exceeded during compilation");
+         return 0;
+@@ -725,7 +725,7 @@
+     assert(!PyErr_Occurred());
+     VALIDATE_POSITIONS(stmt);
+     int ret = -1;
+-    if (++state->recursion_depth > state->recursion_limit) {
++    if (++state->recursion_depth > state->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+                         "maximum recursion depth exceeded during compilation");
+         return 0;
+--- Python-3.12.16/Python/ast_opt.c
++++ Python-3.12.16/Python/ast_opt.c
+@@ -710,7 +710,7 @@
+ static int
+ astfold_expr(expr_ty node_, PyArena *ctx_, _PyASTOptimizeState *state)
+ {
+-    if (++state->recursion_depth > state->recursion_limit) {
++    if (++state->recursion_depth > state->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+                         "maximum recursion depth exceeded during compilation");
+         return 0;
+@@ -873,7 +873,7 @@
+ static int
+ astfold_stmt(stmt_ty node_, PyArena *ctx_, _PyASTOptimizeState *state)
+ {
+-    if (++state->recursion_depth > state->recursion_limit) {
++    if (++state->recursion_depth > state->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+                         "maximum recursion depth exceeded during compilation");
+         return 0;
+@@ -1033,7 +1033,7 @@
+     // Currently, this is really only used to form complex/negative numeric
+     // constants in MatchValue and MatchMapping nodes
+     // We still recurse into all subexpressions and subpatterns anyway
+-    if (++state->recursion_depth > state->recursion_limit) {
++    if (++state->recursion_depth > state->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+                         "maximum recursion depth exceeded during compilation");
+         return 0;
+--- Python-3.12.16/Python/Python-ast.c
++++ Python-3.12.16/Python/Python-ast.c
+@@ -3808,7 +3808,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -3889,7 +3889,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -4511,7 +4511,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5104,7 +5104,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5151,7 +5151,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5217,7 +5217,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5279,7 +5279,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5340,7 +5340,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5396,7 +5396,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5452,7 +5452,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5488,7 +5488,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5529,7 +5529,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5696,7 +5696,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+@@ -5736,7 +5736,7 @@
+     if (!o) {
+         Py_RETURN_NONE;
+     }
+-    if (++vstate->recursion_depth > vstate->recursion_limit) {
++    if (++vstate->recursion_depth > vstate->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+             "maximum recursion depth exceeded during ast construction");
+         return 0;
+--- Python-3.12.16/Python/symtable.c
++++ Python-3.12.16/Python/symtable.c
+@@ -1523,7 +1523,7 @@
+ static int
+ symtable_visit_stmt(struct symtable *st, stmt_ty s)
+ {
+-    if (++st->recursion_depth > st->recursion_limit) {
++    if (++st->recursion_depth > st->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+                         "maximum recursion depth exceeded during compilation");
+         VISIT_QUIT(st, 0);
+@@ -2023,7 +2023,7 @@
+ static int
+ symtable_visit_expr(struct symtable *st, expr_ty e)
+ {
+-    if (++st->recursion_depth > st->recursion_limit) {
++    if (++st->recursion_depth > st->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+                         "maximum recursion depth exceeded during compilation");
+         VISIT_QUIT(st, 0);
+@@ -2212,7 +2212,7 @@
+ static int
+ symtable_visit_type_param(struct symtable *st, type_param_ty tp)
+ {
+-    if (++st->recursion_depth > st->recursion_limit) {
++    if (++st->recursion_depth > st->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+                         "maximum recursion depth exceeded during compilation");
+         VISIT_QUIT(st, 0);
+@@ -2257,7 +2257,7 @@
+ static int
+ symtable_visit_pattern(struct symtable *st, pattern_ty p)
+ {
+-    if (++st->recursion_depth > st->recursion_limit) {
++    if (++st->recursion_depth > st->recursion_limit || _gcpu_stack_low_compiler()) {
+         PyErr_SetString(PyExc_RecursionError,
+                         "maximum recursion depth exceeded during compilation");
+         VISIT_QUIT(st, 0);
+--- Python-3.12.16/Python/compile.c
++++ Python-3.12.16/Python/compile.c
+@@ -3935,6 +3935,10 @@
+ static int
+ compiler_visit_stmt(struct compiler *c, stmt_ty s)
+ {
++    if (_gcpu_stack_low_compiler()) {
++        PyErr_SetString(PyExc_RecursionError, "maximum recursion depth exceeded during compilation");
++        return ERROR;
++    }
+ 
+     switch (s->kind) {
+     case FunctionDef_kind:
+@@ -6222,6 +6226,10 @@
+ static int
+ compiler_visit_expr(struct compiler *c, expr_ty e)
+ {
++    if (_gcpu_stack_low_compiler()) {
++        PyErr_SetString(PyExc_RecursionError, "maximum recursion depth exceeded during compilation");
++        return ERROR;
++    }
+     int res = compiler_visit_expr1(c, e);
+     return res;
+ }
+@@ -7278,6 +7286,10 @@
+ static int
+ compiler_pattern(struct compiler *c, pattern_ty p, pattern_context *pc)
+ {
++    if (_gcpu_stack_low_compiler()) {
++        PyErr_SetString(PyExc_RecursionError, "maximum recursion depth exceeded during compilation");
++        return ERROR;
++    }
+     switch (p->kind) {
+         case MatchValue_kind:
+             return compiler_pattern_value(c, p, pc);
+--- Python-3.12.16/Python/marshal.c
++++ Python-3.12.16/Python/marshal.c
+@@ -351,7 +351,7 @@
+ 
+     p->depth++;
+ 
+-    if (p->depth > MAX_MARSHAL_STACK_DEPTH) {
++    if (p->depth > MAX_MARSHAL_STACK_DEPTH || _gcpu_stack_low_compiler()) {
+         p->error = WFERR_NESTEDTOODEEP;
+     }
+     else if (v == NULL) {
+@@ -997,7 +997,7 @@
+ 
+     p->depth++;
+ 
+-    if (p->depth > MAX_MARSHAL_STACK_DEPTH) {
++    if (p->depth > MAX_MARSHAL_STACK_DEPTH || _gcpu_stack_low_compiler()) {
+         p->depth--;
+         PyErr_SetString(PyExc_ValueError, "recursion limit exceeded");
+         return NULL;
+--- Python-3.12.16/Modules/_decimal/libmpdec/transpose.c
++++ Python-3.12.16/Modules/_decimal/libmpdec/transpose.c
+@@ -41,7 +41,11 @@
+ 
+ 
+ #define BUFSIZE 4096
+-#define SIDE 128
++#ifdef __NVPTX__
++#  define SIDE 32   /* GCPU: two SIDE x SIDE buffers on the stack */
++#else
++#  define SIDE 128
++#endif
+ 
+ 
+ /* Bignum: The transpose functions are used for very large transforms

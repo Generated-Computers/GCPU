@@ -43,9 +43,9 @@ struct ShFrame {
     int nfd0;                   // <(command) files of the enclosing command (restored when a simple command pops)
     void *x;
     uint64_t t0;                // list frames: start of a `time` pipeline (ns)
+    uint64_t tmo_end, dl0;      // run by `timeout`: when it must end (0: no limit), and S->dl outside of it
 };
 SBX_HD static void sh_time_report(SbxSh *S, ShFrame *F, int mode);   // sbx_tools2b.h
-SBX_HD static uint64_t sbx_now_ns();                                 // sbx_tools2b.h
 struct ShSim;
 SBX_HD static int sh_wrapper(SbxSh *S, ShFrame *F, ShSim *X);
 SBX_HD static bool sh_xt_simple(SbxSh *S, ShFrame *F, ShSim *X);
@@ -136,7 +136,7 @@ SBX_HD static SBX_NOINLINE ShFrame *sh_push(SbxSh *S, int kind, const ShAst *T, 
     ShFrame *F = &S->fr[S->nfr++];
     F->kind = (uint8_t)kind; F->flags = flags; F->state = 0; F->T = T; F->nd = nd;
     F->i = F->n = F->st = 0; F->io = io; F->amark = S->C->A->n; F->keep_arena = false;
-    F->nfh = 0; F->snap = 0; F->save = 0; F->nsave = 0; F->setpos = false; F->x = 0; F->nfd0 = S->nfd;
+    F->nfh = 0; F->snap = 0; F->save = 0; F->nsave = 0; F->setpos = false; F->x = 0; F->nfd0 = S->nfd; F->tmo_end = 0;
     return F;
 }
 
@@ -159,6 +159,7 @@ SBX_HD static SBX_NOINLINE void sh_pop(SbxSh *S, int st) {
     if (F->kind == F_SIMPLE) { S->nfd = F->nfd0; S->simple_seq++; S->simple_st = st; }   // PIPESTATUS
     if (F->snap) sh_restore(S, F->snap);
     if (!F->keep_arena) S->C->A->n = F->amark;
+    if (F->tmo_end) S->dl = F->dl0;
     S->nfr--;
     S->ret = st;
 }
@@ -1238,6 +1239,7 @@ SBX_HD static SBX_NOINLINE int sh_command_leaf(SbxSh *S, ShFrame *F, ShSim *X) {
     if (in->partial && in->pos < in->n) { bio.in = 0; bio.nin = 0; }
     int st = sh_run_argv(S, argc, av, &bio);
     if (st == SBX_UNSUPPORTED) {
+        if (S->late) { S->late = S->unsup = false; S->why = 0; return 137; }      // it ran out of time, like a killed process
         if (!S->why) {
             static const char *pw[] = {"form of cat", "form of head", "form of tail", "form of grep", "form of sort", "form of uniq",
                 "form of cut", "form of sed", "form of find", "form of ls", "form of wc", "form of xargs", "form of printf",
@@ -1721,11 +1723,34 @@ SBX_HD static SBX_NOINLINE int sh_unwind(SbxSh *S) {
     return -1;
 }
 
+// Time is up (S->dl). The outermost command under an expired `timeout` ends with status 124; if the time of everything
+// in this loop is up (dl0), all of it ends with 137. The frames are unwound as by `exit` (sh_loop): redirections are
+// flushed and what the command did so far stays.
+SBX_HD static SBX_NOINLINE void sh_expire(SbxSh *S, int base, uint64_t dl0) {
+    const uint64_t t = sbx_now_ns();
+    int k = base;
+    S->kill_st = 137;
+    if (!sh_stopped(S) && (!dl0 || t <= dl0)) {
+        while (k < S->nfr && !(S->fr[k].tmo_end && t > S->fr[k].tmo_end)) k++;
+        if (k == S->nfr) return;
+        S->kill_st = 124;
+    }
+    S->kill_to = k;
+}
+
 SBX_HD static SBX_NOINLINE int sh_loop(SbxSh *S, int base) {
+    const uint64_t dl0 = S->dl;
+    S->kill_to = -1;
     while (S->nfr > base) {
+        if (S->kill_to < 0 && sh_late(S)) sh_expire(S, base, dl0);
+        if (S->kill_to >= 0) { S->trap_exit = 0; S->ntrap_exit = 0; S->ctl = CTL_EXIT; S->ctl_st = S->kill_st; }
         if (S->unsup || S->C->A->oom) { if (!S->why) S->why = S->C->A->oom ? "out of memory" : "unsupported"; return SBX_UNSUPPORTED; }
-        if (++S->steps > SH_MAXSTEPS) { S->why = "shell step budget"; return SBX_UNSUPPORTED; }
-        if (S->ctl) { if (sh_unwind(S) < 0) return SBX_UNSUPPORTED; continue; }
+        if (++S->steps > SH_MAXSTEPS && !(S->gpu_only && S->dl)) { S->why = "shell step budget"; return SBX_UNSUPPORTED; }   // (time limit: no other limit needed)
+        if (S->ctl) {
+            if (sh_unwind(S) < 0) return SBX_UNSUPPORTED;
+            if (S->kill_to >= 0 && S->nfr <= S->kill_to) { S->kill_to = -1; S->ctl = 0; S->ret = S->kill_st; }
+            continue;
+        }
         ShFrame *F = &S->fr[S->nfr - 1];
         int r;
         switch (F->kind) {
@@ -1762,6 +1787,10 @@ SBX_HD static SBX_NOINLINE int sbx_sh_run(SbxSh *S, const uint8_t *cmd, uint32_t
     S->srcname = 0; S->nsrcname = 0; S->psub = 0; S->psub_i = 0; S->prepped_next = false;
     S->ntmp = 0; S->out0 = C->out->n; S->data0 = C->V->data_used; S->nfd = 0; S->sp0 = sbx_sp();
     S->npst = 0; S->pst_seq = 0; S->simple_seq = 0; S->simple_st = 0; S->tmo_ns = 0; S->trap_exit = 0; S->ntrap_exit = 0;
+    S->late = S->said = false; S->dl = 0;
+#if defined(SBX_CALL_DEADLINE) && defined(__CUDA_ARCH__)
+    S->dl = SBX_CALL_DEADLINE();      // agentd: this tool call's deadline
+#endif
     S->rng = 0x9E3779B97F4A7C15ull ^ (uint64_t)C->V->data_used * 0x100000001B3ull ^ (uint64_t)C->V->n_ino << 32 ^ (uint64_t)n;
     if (!S->rng) S->rng = 1;
     // the jail's environment (exported), then bash's own variables
@@ -1789,7 +1818,12 @@ SBX_HD static SBX_NOINLINE int sbx_sh_run(SbxSh *S, const uint8_t *cmd, uint32_t
     if (!F) return SBX_UNSUPPORTED;
     int st = sh_loop(S, 0);
     if (st == SBX_UNSUPPORTED) return st;
-    st = sh_trap_top(S, st, io);                      // the top-level shell's EXIT trap (sbx_tools2b.h)
+    if (sh_late(S)) {
+        if (sh_stopped(S)) sb_s(C->out, "bash: killed: the task was cancelled\n");
+        else if (!S->said) sb_s(C->out, "bash: " SH_KILLED_MSG);
+        st = 137;
+    }
+    else st = sh_trap_top(S, st, io);                 // the top-level shell's EXIT trap (sbx_tools2b.h)
     if (st == SBX_UNSUPPORTED) return st;
     if (!sh_flush_all(S)) return SBX_UNSUPPORTED;
     // a mktemp name in the output or in a file written now would differ from the jail's random one

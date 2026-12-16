@@ -1,9 +1,21 @@
 // npyvm_mps.h - shared /dev/shm bridge layout between agentd (npyvm.cu) and the MPS-isolated npyvm-mps process.
 // Both processes map the same /dev/shm/<name> file with cudaHostRegisterMapped / CU_MEMHOSTREGISTER_DEVICEMAP.
 // No CUDA VRAM pointer ever crosses processes: each side derives its own device pointer from (dev_base + offset).
+//
+// A call (PyJob in the bridge), besides what pyvm_abi.h says:
+//   t_end   in: the %globaltimer time the call must end by (0: its instruction budget alone), the caller may move it
+//           forward while the call runs; out: when it ended
+//   pad     0: not started; 1..5: where the bridge kernel is with it (4: running)
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+
+#define NPY_STACK (256u << 10)   // bytes of stack per GPU thread (nested imports take about 3.5 KiB per level)
+
+// PyCtl fields that the bridge does not need otherwise:
+#define NPY_MPS_ENDED brk_lo     // why the bridge kernel ended (NPY_MPS_STUCK: a call cannot be interrupted; 0: stop)
+#define NPY_MPS_GONE  brk_hi     // python3 could not be restarted: calls fail at once
+enum : uint32_t { NPY_MPS_STUCK = 1 };
 
 enum : size_t {
     NPY_MPS_CTL_OFF    = 0,

@@ -6,10 +6,13 @@
 #   vm/native/build.sh toolchain   clang/LLVM 23 from conda-forge into $NPY/llvm (micromamba, new env)
 #   vm/native/build.sh musl        musl-nvptx64: arch port (vm/native/musl) -> $NPY/sysroot (headers, libc.a, bc/libc.bc)
 #   vm/native/build.sh cpython     configure + compile CPython to bitcode (ncc.py) -> $NPY/out/py.bc (+ npy_glue)
+#   vm/native/build.sh sqlite      add SQLite and the _sqlite3 module -> $NPY/out/py_sql.bc
 #   vm/native/build.sh usr         /usr tree: the rv32 stdlib (hard links) + _gcpu_zygote_n.py + _sysconfigdata
 #   vm/native/build.sh rt          device runtime -> $NPY/obj/gcpu_rt.bc
 #   vm/native/build.sh cubin [PROG.bc OUT]   link + internalize + O2 + break_cycles + llc + ptxas (default: python)
 #   vm/native/build.sh harness     host test harness -> $NPY/bin/npy_run
+# The python3 that GCPU ships: cpython, sqlite, rt, then  build.sh cubin $NPY/out/py_sql.bc $NPY/out/python_sql ,
+# and vm/native/package.py.
 # Toolchain notes: llvm-link's --only-needed applies to every input but the first (link the program first, then
 # libc); musl's libc.a has duplicate member names (merge obj/ instead); NVPTX rejects cyclic global initializers
 # (break_cycles.py); libm calls must stay calls (-fmath-errno: NVPTX cannot lower llvm.pow & co.); llc needs a big
@@ -66,7 +69,8 @@ EOF
 cpython)
   P=$NPY/src/Python-3.12.16
   if [ ! -d $P ]; then
-    tar xf $PYRV/src/Python-3.12.16.tar.xz -C $NPY/src && (cd $NPY/src && patch -p0 < $HERE/cpython/cpython-nvptx64.patch) && python3 -I $HERE/cpython/table_static_strings.py $P
+    tar xf $PYRV/src/Python-3.12.16.tar.xz -C $NPY/src && (cd $NPY/src && patch -p0 < $HERE/cpython/cpython-nvptx64.patch) && python3 -I $HERE/cpython/table_static_strings.py $P &&
+      sed -i 's/if (p->level++ == MAXSTACK) {/if (p->level++ == MAXSTACK || _gcpu_stack_low_compiler()) {/' $P/Parser/parser.c
   fi
   mkdir -p $NPY/build/cpython && cd $NPY/build/cpython
   [ -f Makefile ] || CONFIG_SITE=$HERE/cpython/config.site-nvptx PKG_CONFIG=false MODULE_BUILDTYPE=static CC=$NPY/bin/ncc.py \
@@ -77,6 +81,23 @@ cpython)
   $NPY/bin/ncc.py -O2 -I. -I$P/Include -c -o npy_glue.bc $HERE/npy_glue.c
   $L/llvm-link -o $NPY/out/cpy.bc $(find . -name '*.o' -not -path './Programs/*' | sort)
   $L/llvm-link -o $NPY/out/py.bc npy_glue.bc $NPY/out/cpy.bc ;;
+sqlite)
+  P=$NPY/src/Python-3.12.16 B=$NPY/build/sqlite_mod Q=${SQLITE:-$PYRV/src/sqlite/sqlite-amalgamation-3550000}
+  mkdir -p $B && cd $NPY/build/cpython
+  # SQLITE_MAX_EXPR_DEPTH: SQLite's own error ("Expression tree is too large") before the GPU thread's stack is used up
+  SQ="-I$Q -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_WAL"
+  $NPY/bin/ncc.py -O2 -w $SQ -DSQLITE_MAX_EXPR_DEPTH=${SQLITE_DEPTH:-500} -c -o $B/sqlite3.bc $Q/sqlite3.c
+  for f in blob connection cursor microprotocols module prepare_protocol row statement util; do
+    $NPY/bin/ncc.py -O2 -w -fno-strict-overflow -DNDEBUG -std=c11 -fvisibility=hidden $SQ -I. -I$P/Include -I$P/Include/internal \
+      -DPy_BUILD_CORE_MODULE=1 -c -o $B/$f.bc $P/Modules/_sqlite/$f.c
+  done
+  # the built-in module table, with _sqlite3
+  sed -e 's/^extern PyObject\* PyInit__struct(void);/extern PyObject* PyInit__sqlite3(void);\n&/' -e 's/^ *{"_struct", PyInit__struct},/    {"_sqlite3", PyInit__sqlite3},\n&/' \
+    Modules/config.c > $B/config.c
+  grep -q '"_sqlite3", PyInit__sqlite3' $B/config.c
+  $NPY/bin/ncc.py -O2 -w -I. -I$P/Include -I$P/Include/internal -DPy_BUILD_CORE -c -o $B/config.bc $B/config.c
+  $L/llvm-link -o $NPY/out/cpy_sql.bc $(find . -name '*.o' -not -path './Programs/*' -not -path './Modules/config.o' | sort) $B/*.bc
+  $L/llvm-link -o $NPY/out/py_sql.bc npy_glue.bc $NPY/out/cpy_sql.bc ;;
 usr)
   [ -d $NPY/fsroot/usr ] || { mkdir -p $NPY/fsroot && cp -al $PYRV/fsroot/usr $NPY/fsroot/; }
   (cd $NPY/build/cpython && make pybuilddir.txt >/dev/null 2>&1 || true)
@@ -91,7 +112,7 @@ cubin)
   if [ -z "$SKIP_OPT" ]; then   # SKIP_OPT=1: reuse $OUT.opt.bc
   $L/llvm-link -o $OUT.prog.bc $PROG $NPY/obj/gcpu_rt.bc
   $L/llvm-link -o $OUT.linked.bc $OUT.prog.bc --only-needed $NPY/sysroot/bc/libc.bc
-  $L/opt -internalize-public-api-list=gcpu_entry -internalize-public-api-list=gcpu_serve -internalize-public-api-list=gcpu_dispatch -internalize-public-api-list=gcpu_ctl \
+  $L/opt -internalize-public-api-list=gcpu_entry -internalize-public-api-list=gcpu_serve -internalize-public-api-list=gcpu_dispatch -internalize-public-api-list=gcpu_ctl -internalize-public-api-list=gcpu_stack_over -internalize-public-api-list=gcpu_stack_end -internalize-public-api-list=gcpu_stack_soft \
     -internalize-public-api-list=gcpu_anchor_data -internalize-public-api-list=gcpu_anchor_bss \
     -passes="internalize,globaldce,${OPTPIPE:-default<O2>}" -o $OUT.opt.bc $OUT.linked.bc
   fi
@@ -100,7 +121,7 @@ cubin)
   # ptxas of the 276 MB PTX takes far longer). --rename-dots: split externalizes privates such as .str.5
   SD=$OUT.split; NSPLIT=${NSPLIT:-48}
   mkdir -p $SD && find $SD -maxdepth 1 -name 'part*' -delete
-  python3 -I $HERE/break_cycles.py $OUT.opt.ll $SD/nc.ll --rename-dots --tramp
+  python3 -I $HERE/break_cycles.py $OUT.opt.ll $SD/nc.ll --rename-dots --tramp --stack-guard
   rm -f $OUT.opt.ll
   $L/llvm-as -o $SD/nc.bc $SD/nc.ll && rm -f $SD/nc.ll
   $L/llvm-split -j $NSPLIT -o $SD/part $SD/nc.bc

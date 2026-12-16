@@ -120,7 +120,7 @@ def native_python():
 
 class Mps:
     """A private user-mode MPS daemon for this server. python3 then runs in its own GPU address space with a stack for
-    a few SMs (about 0.5 GiB); inside agentd's context it would reserve 13.6 GiB on an A100."""
+    a few SMs (about 2 GiB); inside agentd's context it would reserve 13 to 54 GiB on an A100."""
 
     def __init__(self, gpu, keep=False):
         self.dir = tempfile.mkdtemp(prefix="gcpu-mps-")
@@ -169,7 +169,7 @@ def python_env(a, keep=False):
             # the daemon sees only this GPU, so its clients call it 0
             env.update(a.mps.env, AGENTD_NPY_MPS="1", CUDA_VISIBLE_DEVICES="0")
         except (OSError, RuntimeError) as ex:
-            log(event="warn", msg="no MPS daemon (%s): python3 will need 13.6 GiB of free GPU memory" % ex)
+            log(event="warn", msg="no MPS daemon (%s): python3 will need at least 13.5 GiB of free GPU memory" % ex)
     return env
 
 
@@ -230,6 +230,7 @@ class Runtime:
         self.agents_off = None           # why there are no agents (None: there are)
         self.jail_restarts = 0
         self._down = False
+        self.dead = False                # the GPU stopped (a fault ends every kernel on it): see watch()
 
     def start(self):
         a = self.a
@@ -271,6 +272,31 @@ class Runtime:
         if a.agents and not a.no_jail_worker and not a.gpu_only:     # GPU-only: there is no host jail at all
             self._spawn_jail()
             threading.Thread(target=self._supervise_jail, name="jail-supervisor", daemon=True).start()
+
+    def watch(self, on_dead, limit_s=20.0):
+        """The resident loop counts its rounds in shared memory. When the count stands still, a GPU fault has ended the
+        kernels (the frozen boot process cannot tell): fail what is open and let main() start over."""
+        def run():
+            hb = lambda: (self.lane.c.get64("heartbeat"), self.agents.cl.r.g64("heartbeat") if self.agents else 0)  # noqa: E731
+            last, since = [None, None], [time.time()] * 2
+            while not self._down:
+                time.sleep(1)
+                try:
+                    now = hb()
+                except Exception:  # noqa: BLE001 - the region is going away: shutdown
+                    return
+                for k in range(2 if self.agents else 1):
+                    if now[k] != last[k]:
+                        last[k], since[k] = now[k], time.time()
+                if time.time() - min(since[:2 if self.agents else 1]) > limit_s and not self._down:
+                    self.dead = True
+                    log(event="gpu_stopped", msg="the GPU stopped responding (a GPU fault ends every kernel on it)")
+                    self.lane.fail("the GPU stopped; the server is restarting")
+                    if self.agents is not None:
+                        self.agents.fail("the GPU stopped; the server is restarting")
+                    on_dead()
+                    return
+        threading.Thread(target=run, name="gpu-watch", daemon=True).start()
 
     def _spawn_jail(self):
         """The host jail worker (agentd_host.jail_worker via jail_compat), its output in <log-dir>/jail.out."""
@@ -346,6 +372,8 @@ class Runtime:
             self.agents.close(remove_dirs=not a.keep_work)
         if self.jail is not None:
             _terminate(self.jail.pid, self.jail)
+        if self.dead and self.owned and self.boot is not None:
+            self.boot.kill()                            # its kernels are gone: nothing would answer a clean stop
         if self.boot_pid:
             try:
                 os.kill(self.boot_pid, signal.SIGCONT)
@@ -435,6 +463,8 @@ def create_app(rt, chat, agents, model_name, auth=None):
 
     @app.get("/health")
     async def health():
+        if rt.dead:
+            return JSONResponse({"ok": False, "error": "the GPU stopped; the server is restarting"}, status_code=503)
         return {"ok": True, "auth_enabled": auth.enabled, "agents": agents is not None,
                 "python": bool(agents is not None and rt.python)}
 
@@ -721,10 +751,26 @@ def main(argv=None):
             log(event="serving", url="http://127.0.0.1:%d" % a.port, model=name, shm=rt.shm, agentd=rt.agd,
                 lane=rt.lane.c.lane, agentd_lane=rt.agents.cl.r.g32("lane") if rt.agents else None,
                 agents_off=rt.agents_off)
+            loop = asyncio.get_running_loop()
+
+            def stop_serving():
+                time.sleep(1)                             # the failed requests still get their answers
+                loop.call_soon_threadsafe(setattr, server, "should_exit", True)
+            rt.watch(stop_serving)
             await server.serve()
         asyncio.run(_serve())
     finally:
         rt.shutdown()
+    if rt.dead and rt.owned:
+        # start over in place: same arguments, same port. Give up if it keeps happening right after the start
+        n = int(os.environ.get("GCPU_RESTARTS", "0")) + 1 if time.time() - rt.t_ready < 300 else 1
+        if n > 3:
+            raise SystemExit("the GPU stopped %d times in a row right after the start" % (n - 1))
+        log(event="restarting", attempt=n)
+        os.execve(sys.executable, [sys.executable, os.path.abspath(__file__)] + (argv if argv is not None else sys.argv[1:]),
+                  dict(os.environ, GCPU_RESTARTS=str(n)))
+    if rt.dead:
+        raise SystemExit("the attached engine's GPU stopped")
 
 
 if __name__ == "__main__":

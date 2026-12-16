@@ -422,6 +422,10 @@ SBX_HD static SBX_NOINLINE SbxCallResult sbx_run_call(SbxCtx *C, SbxSh *sh, cons
             if (st != SBX_UNSUPPORTED && !C->A->oom) { r.exit = st; return r; }
             sbx_vfs_rollback(C->V, &M);
             o->n = 0;
+#if defined(SBX_CALL_EXPIRED) && defined(__CUDA_ARCH__)
+            if (sh_stopped(sh)) { sb_s(o, "bash: killed: the task was cancelled\n"); r.exit = 137; return r; }
+            if (SBX_CALL_EXPIRED(sh)) { sb_s(o, "bash: " SH_KILLED_MSG); r.exit = 137; return r; }
+#endif
         }
         // 2) needs a real process: classify, apply the capability profile
         bool url_only = false;
@@ -462,6 +466,7 @@ SBX_HD static inline int sbx_seg(const SbxTok &T, const uint8_t *text, int n, in
 struct SbxAgent {
     SbxVfs V; SbxArena A; SbxBuf out; SbxCtx C; SbxSh S; SbxPs PS; SbxRe re; int32_t re_scr[8 * SBX_RE_MAXI + 64];
     SbxPolicy P;
+    const uint32_t *stop;                            // the task's cancel flag (0: none): ends a running shell command
     // current turn
     SbxCall calls[SBX_MAXCALLS]; int ncalls, next_call;
     uint8_t *text; int text_len, text_cap;          // decoded turn
@@ -497,7 +502,7 @@ SBX_HD static SBX_NOINLINE SbxAgent *sbx_agent_init(uint8_t *base, const SbxAgen
     g->res = take(z.res); g->res_cap = (uint32_t)z.res; g->res_n = 0;
     g->C.V = &g->V; g->C.A = &g->A; g->C.out = &g->out; g->C.re = &g->re; g->C.re_scratch = g->re_scr;
     memset(&g->S, 0, sizeof(SbxSh));
-    g->P = P;
+    g->P = P; g->stop = 0;
     g->ncalls = g->next_call = 0;
     g->turns = g->n_calls = g->n_gpu = g->n_jail = g->n_net = g->n_denied = g->n_invalid = g->n_spawn = 0;
     g->depth = 0;
@@ -507,7 +512,7 @@ SBX_HD static SBX_NOINLINE SbxAgent *sbx_agent_init(uint8_t *base, const SbxAgen
 
 SBX_HD static inline void sbx_agent_shell_env(SbxAgent *g) {
     memset(&g->S, 0, sizeof(SbxSh));
-    g->S.C = &g->C;
+    g->S.C = &g->C; g->S.stop = g->stop;
     sh_setvar(&g->S, (const uint8_t *)"HOME", 4, (const uint8_t *)SBX_ROOT, SBX_ROOT_LEN);
     sh_setvar(&g->S, (const uint8_t *)"PWD", 3, (const uint8_t *)SBX_ROOT, SBX_ROOT_LEN);
     sh_setvar(&g->S, (const uint8_t *)"USER", 4, (const uint8_t *)"agent", 5);

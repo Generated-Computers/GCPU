@@ -26,6 +26,7 @@
 #include "npyvm_mps.h"
 #include "pyvm.h"
 #include "../../vm/src/vm.h"
+#include "../../vm/native/npyvm_abi.h"
 
 namespace {
 struct NCtlH {   // == gcpu_rt.cpp NCtl (prefix the host sets)
@@ -135,6 +136,8 @@ bool globals(const std::vector<char> &img, CUmodule m, std::vector<std::pair<CUd
 }  // namespace
 
 extern "C" int pyvm_enabled() { return g_dctl != nullptr; }
+static size_t g_stack = 0;
+extern "C" size_t pyvm_stack_bytes() { return g_dctl && !g_mps ? g_stack : 0; }
 
 static void *prepare_slots(uint32_t nslots, uint64_t budget) {
     const char *cub = getenv("AGENTD_PYTHON_NATIVE"), *usr = getenv("AGENTD_NPY_USR");
@@ -149,8 +152,9 @@ static void *prepare_slots(uint32_t nslots, uint64_t budget) {
     const uint32_t ram_mib = getenv("AGENTD_NPY_RAM_MIB") ? (uint32_t)atoi(getenv("AGENTD_NPY_RAM_MIB")) : 256;
     const char *mps_env = getenv("AGENTD_NPY_MPS");
     if (mps_env && atoi(mps_env)) {
-        // Spawn isolated MPS sidecar (npyvm-mps) with small SM percentage so 64 KiB stack uses ~252-504 MiB
-        // instead of 13.6 GiB, and agentd stays at 7168 B stack with hardware MMU isolation.
+        // Spawn isolated MPS sidecar (npyvm-mps) with small SM percentage so its 256 KiB stack takes 2 GiB
+        // instead of 54 GiB, and agentd keeps its own small stack. Note that MPS isolates memory, not faults: a GPU fault in
+        // python3 would end every client of the GPU, the model server included (hence the guards in vm/native).
         char bname[64], bpath[128];
         snprintf(bname, sizeof bname, "gcpu-npy-mps-%d", (int)getpid());
         snprintf(bpath, sizeof bpath, "/dev/shm/%s", bname);
@@ -208,7 +212,7 @@ static void *prepare_slots(uint32_t nslots, uint64_t budget) {
             snprintf(s_ram, sizeof s_ram, "%u", ram_mib);
             snprintf(s_bud, sizeof s_bud, "%llu", (unsigned long long)budget);
             const char *stk = getenv("AGENTD_NPY_STACK");
-            snprintf(s_stk, sizeof s_stk, "%s", stk && *stk ? stk : "65536");
+            snprintf(s_stk, sizeof s_stk, "%s", stk && *stk ? stk : std::to_string(NPY_STACK).c_str());
             const char *argv[] = {bin.c_str(), "--shm", bname, "--cubin", cub, "--usr", usr,
                                   "--slots", s_slots, "--ram-mib", s_ram, "--budget", s_bud, "--stack", s_stk, nullptr};
             execv(bin.c_str(), (char *const *)argv);
@@ -237,15 +241,18 @@ static void *prepare_slots(uint32_t nslots, uint64_t budget) {
     }
     PyCtl H; memset(&H, 0, sizeof H);
     H.magic = PY_MAGIC; H.nslots = nslots; H.ram_size = ram_mib << 20; H.ksize = rv::lx::KSIZE; H.budget = budget; H.ocap = 1u << 20;
-    const size_t npy_stack = getenv("AGENTD_NPY_STACK") ? (size_t)atol(getenv("AGENTD_NPY_STACK")) : 65536;
-    {   // in this context the stack is reserved for every thread the GPU can hold: say what is missing up front
+    size_t npy_stack = getenv("AGENTD_NPY_STACK") ? (size_t)atol(getenv("AGENTD_NPY_STACK")) : 0;
+    {   // in this context the stack is reserved for every thread the GPU can hold: take what fits
         size_t fr = 0, tot = 0; CUdevice dev; int sms = 0;
         NCK(cuMemGetInfo(&fr, &tot)); NCK(cuCtxGetDevice(&dev));
         NCK(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev));
+        const size_t slots = (size_t)nslots * (2 * ((size_t)H.ram_size + H.ksize) + (64u << 20));
+        for (size_t s : {256, 192, 128, 96, 64})
+            if (!npy_stack && (s == 64 || (size_t)sms * 2048 * (s << 10) + slots < fr / 2)) npy_stack = s << 10;
         const size_t need = (size_t)sms * 2048 * npy_stack + (size_t)nslots * (2 * ((size_t)H.ram_size + H.ksize) + (64u << 20));
         if (need > fr) {
             fprintf(stderr, "npyvm: not enough device memory: python3 in agentd's own context needs %.1f GiB (mostly its stack), "
-                            "%.1f GiB are free. Use AGENTD_NPY_MPS=1 (about 0.5 GiB of stack; needs an MPS daemon) or a lower --gpu-mem\n",
+                            "%.1f GiB are free. Use AGENTD_NPY_MPS=1 (about 2 GiB of stack; needs an MPS daemon) or a lower --gpu-mem\n",
                     need / 1073741824.0, fr / 1073741824.0);
             return nullptr;
         }
@@ -273,6 +280,7 @@ static void *prepare_slots(uint32_t nslots, uint64_t budget) {
     for (uint32_t k = 0; k < nslots; k++) {
         Mod &M = g_mods[k];
         NCK(cuModuleLoadData(&M.m, img.data()));
+        npy_set_stack(M.m, npy_stack);
         NCK(cuModuleGetFunction(&M.entry, M.m, "gcpu_entry"));
         NCK(cuModuleGetFunction(&M.serve, M.m, "gcpu_serve"));
         NCK(cuFuncLoad(M.serve));   // now: CUDA's lazy loading would wait for an idle device behind the resident loop
@@ -290,8 +298,9 @@ static void *prepare_slots(uint32_t nslots, uint64_t budget) {
         c.brk_hi = H.ram_size - (64u << 10); c.hart = k; c.envp = denv; c.argv0 = dstr + a0;
         NCK(cuMemcpyHtoD(M.ctl, &c, sizeof c));
     }
-    // Native CPython needs a 64 KiB GPU stack for INIT and CALL (before agentd sets AGENTD_STACK).
+    // INIT and CALL need the stack the program was told about (agentd.cu does not lower it afterwards).
     NCK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, npy_stack));
+    g_stack = npy_stack;
     NCK(cuMemcpyHtoD((CUdeviceptr)dj, jobs.data(), sizeof(PyJob) * nslots));
     for (uint32_t k = 0; k < nslots; k++) {
         NCK(cuStreamCreate(&st[k], CU_STREAM_NON_BLOCKING));
@@ -398,7 +407,7 @@ extern "C" void pyvm_stop() {
     if (!g_dctl) return;
     if (g_mps) {
         if (g_mps_host) *(volatile uint32_t *)(g_mps_host + offsetof(PyCtl, stop)) = 1;
-        if (g_mps_pid > 0) { kill(g_mps_pid, SIGCONT); waitpid(g_mps_pid, nullptr, 0); g_mps_pid = -1; }
+        if (g_mps_pid > 0) { kill(g_mps_pid, SIGCONT); kill(g_mps_pid, SIGTERM); waitpid(g_mps_pid, nullptr, 0); g_mps_pid = -1; }
         if (g_mps_host) { cuMemHostUnregister(g_mps_host); munmap(g_mps_host, g_mps_bytes); g_mps_host = nullptr; }
         if (!g_mps_shm.empty()) { unlink(g_mps_shm.c_str()); g_mps_shm.clear(); }
         g_dctl = nullptr; g_mps = false;

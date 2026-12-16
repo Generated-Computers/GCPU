@@ -9,6 +9,7 @@ import json
 import mmap
 import os
 import struct
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,7 +30,7 @@ TASK_HDR = 1104          # AgdTask
 EV_HDR = 48              # AgdEvent
 JQ_HDR = JR_HDR = 40     # AgdJailReq / AgdJailRes
 EV_KIND = {1: "TURN", 2: "CALL", 3: "RESULT", 4: "FINAL", 5: "ERROR", 6: "STATS", 7: "FILE", 8: "DELETED", 9: "WSDONE",
-           10: "ASK"}
+           10: "ASK", 11: "VERIFY"}
 PLACE = {0: "GPU", 1: "JAIL", 2: "NET", 3: "HOSTFS", 4: "DEVICE", 5: "INVALID"}
 VERDICT = {0: "allow", 1: "deny", 2: "ask"}
 TOOL_NAMES = ["bash", "read", "write", "edit", "glob", "grep", "list", "todowrite", "webfetch", "skill", "task", "powershell",
@@ -163,8 +164,16 @@ class Region:
                 for i in range(n)]
 
 
-def ws_image(files):
-    b = [struct.pack("<I", len(files))]
+VERIFY_CAP = 4096        # AGD_VERIFY_CAP
+
+
+def ws_image(files, verify=None):
+    """verify: (command, seconds): agentd runs it on the GPU when the task ends and reports a VERIFY event."""
+    b = [struct.pack("<I", len(files) + (1 if verify else 0))]
+    if verify:
+        cmd = verify[0].encode()
+        assert len(cmd) <= VERIFY_CAP, "verify command too long"
+        b += [struct.pack("<I", 7), b"\x01verify", struct.pack("<II", 4 + len(cmd), int(verify[1] * 1000)), cmd]
     for p, d in files.items():
         # "\x00skills/..." entries go to the read-only /skills namespace, everything else under /workspace
         pb = ("/" + p[1:] if p.startswith("\x00") else "/workspace/" + p.lstrip("/")).encode()
@@ -178,12 +187,14 @@ class Client:
     def __init__(self, name):
         self.r = Region(name)
         self.ev_head = self.r.g64("ev_head")
+        self._cancel_lock = threading.Lock()
 
     def submit(self, task_id, prompt_ids, files, profile="default", allow=DEFAULT_ALLOW, max_new=2048, prefix_len=0,
-               skills=None, temperature=0.0, seed=0):
+               skills=None, temperature=0.0, seed=0, verify=None):
         """prefix_len: leading prompt ids that are the system + tools prefix (subagents reuse it);
         skills: {name: SKILL.md text} loaded read-only at /skills/<name>/SKILL.md;
-        temperature/seed: sampling parameters (0.0 = greedy; packed into AgdTask.sample)."""
+        temperature/seed: sampling parameters (0.0 = greedy; packed into AgdTask.sample);
+        verify: (command, seconds), run on the GPU in the agent's workspace when the task ends (VERIFY event)."""
         files = dict(files)
         for name, text in (skills or {}).items():
             files["\x00skills/%s/SKILL.md" % name] = text.encode() if isinstance(text, str) else text
@@ -192,7 +203,7 @@ class Client:
         while tail - r.g64("task_head") >= r.ntask:
             time.sleep(0.01)
         off = r.task_off + (tail % r.ntask) * r.task_bytes
-        img = ws_image(files)
+        img = ws_image(files, verify)
         body = struct.pack("<%di" % len(prompt_ids), *prompt_ids) + img
         assert TASK_HDR + len(body) <= r.task_bytes, "task too large"
         al = allow.encode()[:1023]
@@ -207,14 +218,16 @@ class Client:
         r.s64("task_tail", tail + 1)
 
     def cancel(self, task_id):
-        """End a task (and its subagents): a generating agent stops now, one waiting on the jail or a subagent when
-        that returns. The task still exports its workspace; its events end with ERROR, WSDONE, STATS."""
+        """End a task (and its subagents): a generating agent stops now, and so does a tool call running on the GPU; one
+        waiting on the jail stops when that returns; a task that has not started never does. The task still exports its
+        workspace; its events end with ERROR, WSDONE, STATS."""
         r = self.r
-        tail = r.g64("cancel_tail")
-        while tail - r.g64("cancel_head") >= 32:
-            time.sleep(0.001)
-        struct.pack_into("<Q", r.mm, C64["cancel_ids"] + 8 * (tail % 32), task_id)
-        r.s64("cancel_tail", tail + 1)
+        with self._cancel_lock:
+            tail = r.g64("cancel_tail")
+            while tail - r.g64("cancel_head") >= 32:
+                time.sleep(0.001)
+            struct.pack_into("<Q", r.mm, C64["cancel_ids"] + 8 * (tail % 32), task_id)
+            r.s64("cancel_tail", tail + 1)
 
     def approve(self, task_id, call, allow):
         """Answer an ASK event (attended profile): task_id as in the event (e["sub"] for a subagent, else e["task"]),

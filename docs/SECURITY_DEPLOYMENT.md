@@ -32,13 +32,19 @@ What GCPU isolates in software, inside one GPU and one CUDA context:
   - Fuzzing found memory-safety bugs in exactly that code (`sandbox/results/security_report.md`). Examples: arena overflows in `sed s///g` and in PowerShell variable expansion, and an out-of-bounds read in `Select-Object -Skip -5`.
   - In a shared context, a bug like these lets one agent read or corrupt another agent's workspace, KV cache or results.
 - **A GPU fault is a context-wide denial of service.**
-  - An illegal address or a stack overflow poisons the whole CUDA context: every agent and the engine on that GPU stop.
+  - An illegal address or a stack overflow poisons the whole CUDA context: every agent and the engine on that GPU stop. MPS
+    does not change that: it isolates memory, but a fault in the python3 process ends the engine's process too.
   - Before the fixes, a single bash call such as `mkdir -p a/a/.../a && tree` (more than about 16 levels) or `grep -E '((((((...a))))))'` did this.
   - The fixes bound every recursion the fuzzer found, but the risk class remains.
+  - GPU python3 checks its stack in every function (2026-12-16; `sandbox/tests/agentd_crash.py`). Before that, printing a deeply
+    nested list was enough. A program that builds its own bytecode can still make CPython read wild memory and fault the GPU.
+  - `gcpu_serve.py` restarts itself after a fault (about two minutes with a 35B model). That limits the damage; it does not stop a
+    tenant from doing it again. Tenants who do not trust each other need separate GPUs or MIG slices.
 - **Time is shared.**
   - One GPU thread runs one tool call.
   - The step budgets added tonight (regex, glob, brace scanning) bound each call to a few seconds of GPU time.
-  - There is still no general per-call watchdog.
+  - Every tool call has a wall-clock limit that the GPU enforces (`AGENTD_CALL_DEADLINE_S`, default 300 s), and cancelling a
+    task stops its running tool. One tool call occupies one worker until then.
 
 **Rule:** treat one GPU context as **one trust domain**.
 - Agents that act for the same principal (one user, one task tree) may share it.

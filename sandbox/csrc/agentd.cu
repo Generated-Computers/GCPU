@@ -36,8 +36,8 @@ __device__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io);
 __device__ uint32_t g_sh_room;
 #define SBX_AGENT_STACK_ROOM g_sh_room
 // One wall-clock deadline per tool call (AGENTD_CALL_DEADLINE_S, default 300 s; 0 = none): set when a call starts
-// (sbx_agent_step, SBX_CALL_BEGIN), checked by anything that can run long (python3 and cc waits, the shell loop) through
-// SBX_CALL_EXPIRED(). Indexed by the worker block (one call at a time per worker).
+// (sbx_agent_step, SBX_CALL_BEGIN). The shell takes it over as S->dl, with any `timeout` in force, and everything that can
+// run long checks that (sh_late: the shell loop, awk, jq, sed, python3, cc). Indexed by the worker block.
 __device__ uint64_t g_call_deadline[65];          // [block]: block 0 is the dispatcher, 1..64 workers
 __device__ uint64_t g_call_limit_ns;
 __device__ __forceinline__ uint64_t agd_now_ns() { uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
@@ -51,11 +51,12 @@ __device__ __forceinline__ bool agd_call_expired() {
 }
 #define SBX_CALL_BEGIN() agd_call_begin()
 #define SBX_CALL_EXPIRED(...) agd_call_expired()
+#define SBX_CALL_DEADLINE() agd_call_deadline_ns()
 #include "sbx_agent.h"
 #include "pyvm.h"
-// the cvm waits in sbx_cc.h: the call's deadline bounds the job, and the worker mirror shows them (agd_wmon below)
+#include "npyvm_mps.h"
+// the worker mirror shows the waits of sbx_cc.h (agd_wmon below)
 __device__ __forceinline__ void agd_wmon(uint32_t kind, uint32_t aux, bool start);
-#define SBX_CALL_DEADLINE() agd_call_deadline_ns()
 #define SBX_CC_WMON(slot) agd_wmon(3u /* AGW_CC */, (slot), false)
 #include "sbx_cc.h"
 #include "sbx_net_crypto.h"
@@ -97,7 +98,10 @@ struct AgdTask { uint64_t seq, task_id; uint32_t flags[10]; uint32_t max_new, n_
 // event slot: header then payload
 enum { EV_TURN = 1, EV_CALL = 2, EV_RESULT = 3, EV_FINAL = 4, EV_ERROR = 5, EV_STATS = 6,
        EV_FILE = 7, EV_DELETED = 8, EV_WSDONE = 9,     // workspace export at the end of a task (before STATS)
-       EV_ASK = 10 };                                  // attended: the user decides on a call ([reason] NUL [command])
+       EV_ASK = 10,                                    // attended: the user decides on a call ([reason] NUL [command])
+       EV_VERIFY = 11 };                               // the task's verify command ran (after WSDONE): exit, output
+#define AGD_VERIFY_CAP 4096                            // bytes of a verify command
+#define AGD_TASK_CANCELLED 0x80000000u                 // AgdTask.flags[0] (set by the dispatcher): never start it
 // EV_FILE payload: [u32 path_len][path][u32 size][u32 offset][u32 mode][chunk]; EV_DELETED: path;
 // EV_WSDONE: [u32 files][u32 deleted][u32 bytes][u32 dropped]
 struct AgdEvent { uint64_t seq, task_id; uint32_t kind, turn, call, place, verdict; int32_t exit; uint32_t len, total; };
@@ -124,6 +128,7 @@ struct AgdSlot {
     uint32_t cancel_req;                                // the client cancelled the task: end it at the next job
     uint32_t ask_allow;                                 // W_ASKED: 1 = the user allowed the call, 2 = denied
     uint64_t task_seq, jr_seq;                          // W_INIT: task ring index; W_JAIL: jail response index
+    uint32_t vlen, vms; uint8_t vcmd[AGD_VERIFY_CAP];   // the task's verify command (vlen 0: none) and its time limit
     uint32_t clock0, nino0;                             // VFS clock / inode count right after the workspace was loaded
     SbxAgent *ag;
     int32_t *turn;        // this turn's tokens
@@ -389,14 +394,21 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     if (!c) { S->why = "python3 is not installed on this GPU system"; S->why_arg = av[0]; return SBX_UNSUPPORTED; }
     SbxCtx *C = S->C;
     if (!sh_flush_all(S)) return SBX_UNSUPPORTED;    // earlier redirections reach the files first
+    const bool is_mps = c->magic == PY_MPS_MAGIC;
+    const uint64_t dl = S->dl;                       // the command's time limit: the tool call's, or a `timeout`'s
+    auto gone = [&]() -> bool { return is_mps && VU32(c->NPY_MPS_GONE); };
     PyJob *J = nullptr;
     for (;;) {                                       // a free job slot
+        if (gone()) { S->why = "python3 (it could not be restarted)"; return SBX_UNSUPPORTED; }
         for (uint32_t k = 0; k < c->nslots && !J; k++)
             if (VU32(c->jobs[k].state) == PJ_FREE && cas_acq(&c->jobs[k].state, PJ_FREE, PJ_SETUP) == PJ_FREE) J = &c->jobs[k];
             else if (k < 256 && VU32(g_py_abandon[k]) && VU32(c->jobs[k].state) == PJ_DONE &&
                      cas_acq(&c->jobs[k].state, PJ_DONE, PJ_SETUP) == PJ_DONE) { VU32(g_py_abandon[k]) = 0; J = &c->jobs[k]; }
         if (J) break;
-        if (agd_call_expired()) { sb_s(io->err, "python3: killed: no free python3 slot within the tool call's time limit\n"); return S->tmo_ns ? 124 : 137; }
+        if (sh_late(S)) {
+            if (agd_call_expired()) { sb_s(io->err, "python3: killed: no free python3 slot within the tool call's time limit\n"); S->said = true; }
+            return 137;
+        }
         __nanosleep(200000);
     }
     // request: cwd NUL argc NUL argv... env...  (see vm/guests/python/_gcpu_zygote.py)
@@ -419,7 +431,6 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     J->io.in = nin ? J->inbuf : nullptr; J->io.in_n = nin;
     J->io.out[0] = J->obuf[0]; J->io.out[1] = J->obuf[1]; J->io.ocap = c->ocap; J->io.on[0] = J->io.on[1] = 0;
     J->io.merged = io->out == io->err;
-    const bool is_mps = (c->magic == PY_MPS_MAGIC);
     if (is_mps) {
         agd_py_pack_ws(C->V, J->ram, c->ram_size);
         J->io.ws = nullptr;
@@ -427,25 +438,36 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         J->io.ws = (const rv::lx::WsVfs *)C->V;
     }
     J->io.seed = atomicAdd(&c->seq, 1u) + 1;
-    J->budget = 0; J->end = 0;
-    if (S->tmo_ns) {   // `timeout DUR python3 ...`: DUR seconds of GPU time at ~6 M guest instructions/s (JIT)
-        const uint64_t b = S->tmo_ns / 1000ull * 6ull;   // ns -> instructions (6 per us)
-        if (b < c->budget) J->budget = b ? b : 1;
+    J->budget = c->budget; J->end = 0;
+    J->t_post = agd_now_ns();
+    bool cut = false;                                // the time limit comes before the instruction budget (6 per us)
+    if (dl) {
+        const uint64_t b = dl > J->t_post ? (dl - J->t_post) / 1000ull * 6ull : 0ull;
+        if (b < J->budget) { J->budget = b ? b : 1; cut = true; }
     }
-    J->t_post = agd_ns();
+    if (is_mps) { J->t_end = dl; J->pad = 0; }       // the sidecar ends the call at dl (npyvm_mps.cu)
     if (is_mps) { __threadfence_system(); st_rel_sys(&J->state, PJ_RUN); }
     else { __threadfence(); st_rel(&J->state, PJ_RUN); }
     const uint32_t slot = (uint32_t)(J - c->jobs);
     agd_wmon(AGW_PY, slot, false);
+    uint64_t end_at = dl;
     for (uint32_t spin = 0; (is_mps ? ld_acq_sys(&J->state) : ld_acq(&J->state)) != PJ_DONE; spin++) {
         __nanosleep(50000);
+        if (sh_stopped(S) && (!end_at || end_at > agd_now_ns())) {   // the task was cancelled: end the call now
+            end_at = agd_now_ns();
+            if (is_mps) *(volatile uint64_t *)&J->t_end = end_at;
+        }
         if ((spin & 255) == 0) agd_wmon(AGW_PY, slot, false);
-        if (agd_call_expired()) {         // the tool call's wall-clock deadline: give up; the slot is recycled when the guest stops
+        // The call ends at dl by itself. If it does not (the sidecar is being restarted, or in-process python3 is inside a
+        // C loop that cannot be interrupted), give up: the slot is recycled when the call has ended.
+        const uint64_t t = agd_now_ns();
+        if ((end_at && t > end_at && (t > end_at + (is_mps ? 5000000000ull : 1000000000ull) || (is_mps && !VU32(J->pad)))) || gone()) {
             if (slot < 256) VU32(g_py_abandon[slot]) = 1;
             __threadfence();
-            sb_s(io->err, "python3: killed: the tool call exceeded its wall-clock limit on this GPU system\n");
+            if (gone()) sb_s(io->err, "python3: killed: python3 could not be restarted on this GPU system\n");
+            else if (!sh_stopped(S) && agd_call_expired()) { sb_s(io->err, "python3: " SH_KILLED_MSG); S->said = true; }
             agd_wmon(AGW_JOB, 0, false);
-            return S->tmo_ns ? 124 : 137;
+            return 137;
         }
     }
     agd_wmon(AGW_JOB, 0, false);
@@ -458,8 +480,11 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     int st;
     const uint32_t end = J->end;
     if (end == PY_EXITED) st = (int)(J->exit_code & 255);
-    else if (end == PY_BUDGET && S->tmo_ns) st = 124;   // inside `timeout DUR ...`: GNU timeout's status, no message
-    else if (end == PY_BUDGET) { sb_s(io->err, "python3: killed: the call used its whole GPU instruction budget\n"); st = 137; }
+    else if (end == PY_BUDGET && sh_stopped(S)) st = 137;   // the task was cancelled: the shell says so
+    else if (end == PY_BUDGET && cut) {                  // its time is up: the tool call's, or a `timeout`'s (no message then)
+        if (dl == agd_call_deadline_ns()) { sb_s(io->err, "python3: " SH_KILLED_MSG); S->said = true; }
+        st = 137;
+    } else if (end == PY_BUDGET) { sb_s(io->err, "python3: killed: the call used its whole GPU instruction budget\n"); st = 137; }
     else if (end == PY_STOPPED) { sb_s(io->err, "python3: stopped: the system is shutting down\n"); st = 143; }
     else { sb_s(io->err, "python3: crashed (rvvm cause "); sb_u(io->err, J->cause); sb_s(io->err, " at pc "); sb_u(io->err, J->pc); sb_s(io->err, ")\n"); st = 139; }
     if (!ok) sb_s(io->err, "python3: the workspace is full: some written files were not kept\n");
@@ -645,7 +670,7 @@ __device__ __noinline__ void agd_spawn_setup(Agd *D, AgdSlot *S, int ja, const u
     SbxAgent *cg0 = Cs->ag;
     SbxAgentSizes z{cg0->V.ino_cap, cg0->V.data_cap, cg0->A.cap, cg0->out.cap, (uint64_t)cg0->text_cap, cg0->res_cap};
     Cs->ag = sbx_agent_init((uint8_t *)cg0, z, Cs->pol);
-    Cs->ag->depth = 1;
+    Cs->ag->depth = 1; Cs->ag->stop = &Cs->cancel_req;
     Cs->ag->C.V = pg->C.V;                         // shared workspace (the parent waits meanwhile)
     Cs->task_id = (1ull << 63) | ((S->task_id & 0x7FFFFFFFFFFFFFull) << 8) | (S->nchild++ & 0xFF);
     Cs->gen++;
@@ -718,11 +743,33 @@ __device__ __noinline__ void agd_resume_setup(Agd *D, AgdSlot *S, const uint8_t 
     (*nseg) = ns;
 }
 
+// The task's verify command, on the GPU, in the agent's own workspace. It runs after the export, so nothing it writes
+// reaches the result. GPU-only whatever the task's profile: what the GPU cannot run counts as a failure (126).
+__device__ __noinline__ void agd_verify_t0(Agd *D, AgdSlot *S) {
+    SbxAgent *g = S->ag;
+    SbxPolicy &P = S->pol;                              // the agent has its own copy; the task is over
+    P.gpu = 1; P.jail = P.net = P.hostfs = P.device = P.attended = 0; P.gpu_only = 1;
+    SbxCall &c = g->calls[0];                           // the turn is over: its call slots are free
+    c.np = 1; c.malformed = false; c.cut = false; c.tool = TOOL_BASH;
+    c.fn = (const uint8_t *)"bash"; c.nfn = 4;
+    c.p[0].name = (const uint8_t *)"command"; c.p[0].nn = 7; c.p[0].val = S->vcmd; c.p[0].nv = S->vlen;
+    sbx_agent_gc(g);
+    g->A.n = 0; g->A.oom = 0; g->out.n = 0; g->out.trunc = 0;
+    sbx_agent_shell_env(g);
+    g_call_deadline[blockIdx.x] = agd_now_ns() + (uint64_t)S->vms * 1000000ull;
+    const SbxCallResult r = sbx_run_call(&g->C, &g->S, P, c, 0, &g->PS);
+    const bool ran = r.place == PL_GPU && r.verdict == V_ALLOW && !r.escalate && !r.spawn;
+    const bool late = agd_call_expired();
+    agd_event2(D, S->task_id, EV_VERIFY, g->turns, 0, (uint32_t)r.place, (uint32_t)r.verdict, !ran ? 126 : late ? 124 : r.exit,
+               nullptr, 0, g->out.p, g->out.n, 5000000000ull);
+}
+
 // A task (or subagent) ends: export, totals, and the parent's pending call gets the subagent's answer.
 __device__ __noinline__ void agd_finish_t0(Agd *D, int k, const char *err) {
     AgdSlot *S = &D->slot[k];
     SbxAgent *g = S->ag;
     if (S->parent < 0) agd_export(D, S);
+    if (S->parent < 0 && S->vlen && !VU32(S->cancel_req)) agd_verify_t0(D, S);
     agd_task_stats(D, S->task_id, g);
     if (S->parent >= 0) {
         AgdSlot *Pp = &D->slot[S->parent];
@@ -754,7 +801,7 @@ __device__ __noinline__ int agd_init_t0(Agd *D, int k, const int32_t **ids) {
     const AgdTask *tk = (const AgdTask *)slot;
     S->sample = tk->sample;
     SbxPolicy &P = S->pol; memset(&P, 0, sizeof(P));
-    P.gpu = tk->flags[0]; P.jail = tk->flags[1]; P.net = tk->flags[2]; P.hostfs = tk->flags[3];
+    P.gpu = tk->flags[0] & 1; P.jail = tk->flags[1]; P.net = tk->flags[2]; P.hostfs = tk->flags[3];
     P.device = tk->flags[4]; P.attended = tk->flags[5]; P.max_calls = tk->flags[6]; P.max_jail = tk->flags[7];
     P.max_net = tk->flags[8]; P.max_turns = tk->flags[9];
     for (uint32_t s = 0; s < tk->allow_len && P.nallow < 32;) {
@@ -770,12 +817,18 @@ __device__ __noinline__ int agd_init_t0(Agd *D, int k, const int32_t **ids) {
     SbxAgent *g = S->ag;
     SbxAgentSizes z{g->V.ino_cap, g->V.data_cap, g->A.cap, g->out.cap, (uint64_t)g->text_cap, g->res_cap};
     S->ag = sbx_agent_init((uint8_t *)g, z, P);
+    S->ag->stop = &S->cancel_req;
     // workspace image
     const uint8_t *img = slot + sizeof(AgdTask) + 4ull * tk->n_prompt;
     uint32_t nf; memcpy(&nf, img, 4); const uint8_t *q = img + 4;
     uint8_t *rel = S->ag->text;
+    S->vlen = 0;
     for (uint32_t f = 0; f < nf; f++) {
         uint32_t pl, dl; memcpy(&pl, q, 4); q += 4; const uint8_t *pp = q; q += pl; memcpy(&dl, q, 4); q += 4;
+        if (pl == 7 && pp[0] == 1 && sbx_eq(pp + 1, 6, (const uint8_t *)"verify", 6)) {   // not a file: [u32 ms][command]
+            if (dl > 4 && dl - 4 <= AGD_VERIFY_CAP) { memcpy(&S->vms, q, 4); S->vlen = dl - 4; for (uint32_t z = 0; z < S->vlen; z++) S->vcmd[z] = q[4 + z]; }
+            q += dl; continue;
+        }
         int r = sbx_path_norm((const uint8_t *)"", 0, pp, pl, rel);
         if (r > 0) sbx_vfs_write(&S->ag->V, rel, (uint32_t)r, q, dl);
         q += dl;
@@ -786,11 +839,13 @@ __device__ __noinline__ int agd_init_t0(Agd *D, int k, const int32_t **ids) {
     const int32_t *pids = (const int32_t *)(slot + sizeof(AgdTask));
     S->prefix_len = tk->prefix_len <= S->prefix_cap && tk->prefix_len <= tk->n_prompt ? tk->prefix_len : 0;
     for (uint32_t q2 = 0; q2 < S->prefix_len; q2++) S->prefix[q2] = pids[q2];
-    S->parent = -1; S->child = -1; S->nchild = 0; VU32(S->cancel_req) = 0; S->ask_allow = 0;
+    const bool gone = VU32(tk->flags[0]) & AGD_TASK_CANCELLED;      // cancelled while it was waiting in the ring
+    S->parent = -1; S->child = -1; S->nchild = 0; VU32(S->cancel_req) = gone; S->ask_allow = 0;
     S->task_id = tk->task_id; S->max_new = tk->max_new; S->think = c->think; VU32(S->ntok) = 0;
     S->turn_limit = P.max_turns ? P.max_turns : 50;
     S->gen++;
     S->rid = ((uint64_t)(S->gen & 0x7FFFFFFFu) << 32) | (uint32_t)k;
+    if (gone) { VU32(S->state) = AS_BUSY; return -1; }
     __threadfence();
     VU32(S->state) = AS_GEN;                 // before its SUBMIT: its tokens can come back at once
     *ids = pids;
@@ -978,13 +1033,21 @@ __device__ __noinline__ void agd_dispatch(Agd *D) {
                 busy = true;
             }
         }
-        // 2b. cancellations from the client: the task and its subagents end at their next job (a generating agent
-        //     at once: its request is cancelled now)
+        // 2b. cancellations from the client: a generating agent ends at once (its request is cancelled now), a running tool
+        //     call is ended (SbxSh.stop) and the task with it; a task still in the ring is marked and never starts
         {
             const uint64_t head = vload64((volatile uint64_t *)&c->cancel_head);
             if (vload64((volatile uint64_t *)&c->cancel_tail) > head) {
                 const uint64_t id = vload64((volatile uint64_t *)&c->cancel_ids[head % 32]);
-                for (int k = 0; k < (int)D->max_agents; k++) {
+                bool later = false;                                    // its slot is being set up: look again when it is
+                const uint64_t th = vload64((volatile uint64_t *)&c->task_head), tt = vload64((volatile uint64_t *)&c->task_tail);
+                for (uint64_t q = th; q < tt; q++) {
+                    AgdTask *tk = (AgdTask *)(D->task + (q % c->ntask) * (size_t)c->task_bytes);
+                    if (vload64((volatile const uint64_t *)&tk->seq) != q + 1 || vload64((volatile const uint64_t *)&tk->task_id) != id) continue;
+                    if (q == th && ld_acq(&D->init_busy)) later = true;
+                    else VU32(tk->flags[0]) |= AGD_TASK_CANCELLED;
+                }
+                for (int k = 0; k < (int)D->max_agents && !later; k++) {
                     AgdSlot *S = &D->slot[k];
                     const uint32_t st = VU32(S->state);
                     if (st == AS_FREE || st == AS_INIT || VU64(S->task_id) != id || S->parent >= 0) continue;
@@ -993,12 +1056,11 @@ __device__ __noinline__ void agd_dispatch(Agd *D) {
                         VU32(Q->cancel_req) = 1;
                         __threadfence();
                         const uint32_t qs = VU32(Q->state);
-                        if (qs == AS_GEN || qs == AS_WAIT_ASK) { VU32(Q->state) = AS_BUSY; agd_post(D, q, W_CANCEL); }
+                        if ((qs == AS_GEN || qs == AS_WAIT_ASK) && atomicCAS(&Q->state, qs, (uint32_t)AS_BUSY) == qs) agd_post(D, q, W_CANCEL);
                     }
                     break;
                 }
-                vstore64((volatile uint64_t *)&c->cancel_head, head + 1);
-                busy = true;
+                if (!later) { vstore64((volatile uint64_t *)&c->cancel_head, head + 1); busy = true; }
             }
         }
         // 2c. the user's answers to EV_ASK (task id as in the event: a subagent's own id)
@@ -1088,9 +1150,9 @@ __device__ __noinline__ void agd_worker(Agd *D) {
         if (t == 0) { free_s = 0; st_s = -2; }        // st_s: the agent's step status (-2: nothing more this job)
         __syncthreads();
         if (job_s == W_INIT) {
-            if (t == 0) n_s = agd_init_t0(D, k, &ids_s);
+            if (t == 0) { n_s = agd_init_t0(D, k, &ids_s); if (n_s < 0) { agd_cancel_t0(D, k); free_s = 1; } }
             __syncthreads();
-            agd_submit(D, GCPU_REQ_SUBMIT, S->rid, ids_s, (uint32_t)n_s, S->max_new, true, S->prefix_len, S->sample);
+            if (n_s >= 0) agd_submit(D, GCPU_REQ_SUBMIT, S->rid, ids_s, (uint32_t)n_s, S->max_new, true, S->prefix_len, S->sample);
             if (t == 0) { vstore64((volatile uint64_t *)&D->ctl->task_head, S->task_seq + 1); st_rel(&D->init_busy, 0); }
         } else if (job_s == W_REJECT) {
             if (t == 0) agd_reject_t0(D, k);
@@ -1105,6 +1167,9 @@ __device__ __noinline__ void agd_worker(Agd *D) {
         } else {
             if (t == 0) st_s = job_s == W_TURN ? agd_turn_t0(D, k) : job_s == W_JAIL ? agd_jail_t0(D, k) :
                                job_s == W_ASKED ? agd_asked_t0(D, k) : agd_step_t0(D, k);
+            __syncthreads();
+            // cancelled while its tools ran: it ends here, and asks the model or the host for nothing more
+            if (t == 0 && st_s >= 0 && VU32(S->cancel_req)) { agd_cancel_t0(D, k); st_s = -1; }
             __syncthreads();
             if (st_s == -1) {                          // the task ended: cancel its request (frees its KV)
                 agd_submit(D, GCPU_REQ_CANCEL, S->rid, 0, 0, 0, false);
@@ -1149,6 +1214,8 @@ __device__ __noinline__ void agd_worker(Agd *D) {
                 __syncthreads();
                 if (at > (int)D->max_prompt) at = (int)D->max_prompt;   // the engine rejects longer records
                 agd_submit(D, GCPU_REQ_RESUME, S->rid, S->resume, (uint32_t)at, S->max_new, true, 0, S->sample);
+                // cancelled just before it was AS_GEN again: the dispatcher left that to this worker
+                if (t == 0 && VU32(S->cancel_req) && atomicCAS(&S->state, (uint32_t)AS_GEN, (uint32_t)AS_BUSY) == AS_GEN) agd_post(D, k, W_CANCEL);
                 if (t == 0) { agd_stat(D, ST_TURNS, 1); agd_stat(D, ST_CALLS, (unsigned long long)S->ag->ncalls); st_s = -2; }
             }
             __syncthreads();
@@ -1539,7 +1606,8 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
     // (~3.2 GB on A100, +1.8 GB over 7 KB) eliminates GPU stack-guard declines on make and nested scripts.
     const char *stk = getenv("AGENTD_STACK");
     const size_t req_stk = stk ? (size_t)atol(stk) : 16384;
-    HCK(cudaDeviceSetLimit(cudaLimitStackSize, req_stk));
+    const size_t py_stk = pyvm_stack_bytes ? pyvm_stack_bytes() : 0;      // python3 in this context (no MPS): its kernels need more
+    HCK(cudaDeviceSetLimit(cudaLimitStackSize, req_stk > py_stk ? req_stk : py_stk));
     agd_warm<<<1, 32>>>(nullptr);
     HCK(cudaGetLastError());
     // CUDA 12 loads kernels lazily at their first launch, and that load can wait for an idle device: a first launch

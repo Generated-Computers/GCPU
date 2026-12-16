@@ -25,3 +25,4 @@ sandbox/tests/escal_corpus.jsonl
 /vm/tests/build/
 /vm/tests/env/
 /sandbox/csrc/obj/
+bench/agentic/results/.pids

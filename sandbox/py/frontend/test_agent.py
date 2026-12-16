@@ -234,9 +234,10 @@ def run_task(base, scratch, name, src, out, prompt=None, profile="offline", max_
 
 
 def cancel_tests(base, scratch, src, name):
-    """1) cancel while the model generates (a long write): agentd frees the slot, no export;
-    2) cancel while the agent waits for the jail (sleep 12): its next RESUME is rejected, the task ends with an export.
-    Then a normal task must still run (the slots are free)."""
+    """1) cancel while the model generates (a long write);
+    2) cancel while a tool call runs (an endless python3): it is stopped at once on the GPU. With a host jail (--allow-host-jail)
+       the task ends when the jail's call returns.
+    Both tasks end with an export. Then a normal task must still run (the slots are free)."""
     out = {}
     # 1: generating
     st, r = http(base, "POST", "/v1/agent/tasks", dict(
@@ -248,26 +249,30 @@ def cancel_tests(base, scratch, src, name):
     info = wait_terminal(base, r["id"])
     out["generating"] = dict(status=info["status"], error=info["error"], turns=info["turns"],
                              cancel_to_terminal_s=round(time.time() - t0, 2), cancel_response=c)
-    # 2: waiting for the jail
+    # 2: a running tool call
     st, r = http(base, "POST", "/v1/agent/tasks", dict(
-        prompt="Use the bash tool to run exactly this command: python3 -c 'import time; time.sleep(12); print(42)'  -- then report "
+        prompt="Use the bash tool to run exactly this command: python3 -c 'while True: pass'  -- then report "
                "what it printed.",
         repo=src))
     sent = {}
 
+    def cancel():
+        sent["t"] = time.time()
+        sent["resp"] = http(base, "POST", "/v1/agent/tasks/%s/cancel" % r["id"])[1]
+
     def on_event(e):
-        if e["kind"] == "CALL" and e.get("place") == "JAIL" and not sent:
-            sent["t"] = time.time()
-            sent["resp"] = http(base, "POST", "/v1/agent/tasks/%s/cancel" % r["id"])[1]
+        if e["kind"] == "TURN" and "timer" not in sent:      # its tool call starts now
+            sent["timer"] = threading.Timer(3.0, cancel)
+            sent["timer"].start()
     evs, done, _ = follow(base, r["id"], timeout=180, on_event=on_event)
     info = http(base, "GET", "/v1/agent/tasks/%s" % r["id"])[1]
     st, dj = http(base, "GET", "/v1/agent/tasks/%s/diff?format=json" % r["id"])
-    out["waiting_for_jail"] = dict(status=info["status"], error=info["error"], turns=info["turns"],
-                                   cancel_to_terminal_s=round(time.time() - sent["t"], 2) if sent else None,
-                                   export=info["workspace"]["export"], diff_status=st)
+    out["running_tool"] = dict(status=info["status"], error=info["error"], turns=info["turns"],
+                               cancel_to_terminal_s=round(time.time() - sent["t"], 2) if "t" in sent else None,
+                               export=info["workspace"]["export"], diff_status=st)
     after = run_task(base, scratch, name, src, {})
     out["next_task_ok"] = after.get("ok")
-    out["ok"] = out["generating"]["status"] == "cancelled" and out["waiting_for_jail"]["status"] == "cancelled" \
+    out["ok"] = out["generating"]["status"] == "cancelled" and out["running_tool"]["status"] == "cancelled" \
         and st == 200 and after.get("ok")
     print(json.dumps(dict(cancel=out)), flush=True)
     return out

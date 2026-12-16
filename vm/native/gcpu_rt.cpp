@@ -10,6 +10,7 @@
 //    are bounced through a scratch window at the top of the RAM.
 //  * gcpu_entry, the kernel: INIT starts libc and runs the program's init hook (CPython + the zygote); CALL runs
 //    its call hook (one python3 command). Process exit ends the thread (PTX exit) after recording the code.
+#include "npyvm_abi.h"
 #include <stdint.h>
 #include <stddef.h>
 #define RVVM_NVRTC 1
@@ -44,6 +45,15 @@ __attribute__((visibility("default"))) NCtl gcpu_ctl;
 // anchors whose addresses locate the module's .data / .bss (the snapshot copies both sections whole)
 __attribute__((visibility("default"))) uint64_t gcpu_anchor_data = 0x4743505544415441ull;
 __attribute__((visibility("default"))) uint64_t gcpu_anchor_bss;
+
+// The stack of a GPU thread grows down from GCPU_STACK_TOP in its local memory (sm_8x). The host sets the two limits from
+// the stack size it gives the context (npyvm_abi.h); these values are for 64 KiB.
+//   gcpu_stack_soft   below it, CPython raises RecursionError (pyport.h)
+//   gcpu_stack_end    below it, the guard that break_cycles.py --stack-guard puts in every function sets gcpu_stack_over,
+//                     and the thread leaves
+extern const __attribute__((address_space(4), visibility("default"))) uint32_t gcpu_stack_soft = npy_stack_soft(64u << 10);
+extern const __attribute__((address_space(4), visibility("default"))) uint32_t gcpu_stack_end = npy_stack_end(64u << 10);
+__attribute__((visibility("default"))) uint32_t gcpu_stack_over;
 
 int gcpu_main_init(void);   // the program's hooks (npy_glue.c)
 void __gcpu_init_cycles(void);   // initialisers of globals on reference cycles (break_cycles.py)
@@ -353,6 +363,8 @@ extern "C" [[clang::nvptx_kernel]] void gcpu_entry() {
     if (__nvvm_read_ptx_sreg_tid_x() != 0 || __nvvm_read_ptx_sreg_ctaid_x() != 0) return;
     NCtl &c = gcpu_ctl;
     c.t0 = gt_ns();
+    uint32_t sp; asm volatile("stacksave.u32 %0;" : "=r"(sp));
+    if (sp > GCPU_STACK_TOP || sp < GCPU_STACK_TOP - 4096) { c.state = 5; return; }      // another layout: the guards would not work
     c.state = 0; c.nsys = 0; c.sys_ns = 0;
     if (c.op == 1) {
         __gcpu_init_cycles();
@@ -397,6 +409,21 @@ static void job_done(uint32_t end) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     __atomic_store_n(&J->state, (uint32_t)PJ_DONE, __ATOMIC_RELEASE);
     gcpu_ctl.job = nullptr;
+}
+
+// The executor left because its stack was used up: complete the call for it (on the watcher thread).
+static void stack_over() {
+    __atomic_store_n(&gcpu_stack_over, 0u, __ATOMIC_RELAXED);
+    PyJob *J = (PyJob *)gcpu_ctl.job;
+    if (J) {
+        const char *m = "python3: killed: stack overflow (a recursion is too deep for this GPU system)\n";
+        const int s = J->io.merged ? 0 : 1;
+        for (uint32_t n = J->io.on[s]; *m && n < J->io.ocap; m++) { J->io.out[s][n++] = (uint8_t)*m; J->io.on[s] = n; }
+        gcpu_ctl.exit_code = 139;
+        gcpu_ctl.state = 3; gcpu_ctl.t1 = gt_ns();
+        job_done(1 /* PY_EXITED */);
+    }
+    __atomic_store_n(&gcpu_ctl.exec_dead, 1u, __ATOMIC_RELEASE);
 }
 
 static int kill_call(void *) {   // pending call on the executor: the call is over its deadline
@@ -490,6 +517,7 @@ extern "C" [[clang::nvptx_kernel]] void gcpu_serve(NSlot *S) {
                 if (t == ex + 1) { S->dead = 1; st_rel(&S->nexec, ex + 1); st_rel(&S->done, r); }
                 continue;
             }
+            if (t == ex + 1 && ld_acq(&gcpu_stack_over)) { stack_over(); continue; }
             if (t == ex + 1 && !g.killed && g.job && (gt_ns() > g.deadline || stopping(c))) {
                 g.killed = 1;
                 dispatch(D_KILL);

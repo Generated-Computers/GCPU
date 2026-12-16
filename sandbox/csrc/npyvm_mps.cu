@@ -1,21 +1,26 @@
 // npyvm-mps: isolated CUDA MPS sidecar running native nvptx64 CPython (python_sql.cubin) for agentd.
 //
 // Runs under user-mode CUDA MPS with a small SM share (e.g. CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=4) so its
-// 64 KiB per-thread CUDA stack reserves ~504 MiB of VRAM instead of 13.6 GiB, and enforces hardware MMU
+// 256 KiB per-thread CUDA stack reserves 2 GiB of VRAM instead of 54 GiB, and enforces hardware MMU
 // separation from the LLM engine + agentd process. All per-call handoff runs GPU-to-GPU via mapped pinned
 // /dev/shm memory (mps_proxy_kernel <-> agentd.cu).
 //
-// Two processes: a supervisor (no CUDA) and the worker that owns the GPU context. A call inside a long C loop (a
-// runaway regex, sum(itertools.count())) cannot be interrupted on the GPU and would take its slot away for good, so the
-// supervisor watches the bridge: if a call is still running well past its budget, it ends the worker, reports that
-// call as over budget and starts a new worker. The other slots' requests are still in the bridge, so the new worker
-// runs them again; a call changes nothing outside its own overlay, so running it twice is safe.
+// The GPU enforces each call's time limit. gcpu_serve's watcher thread ends a call at its next interruption point. A call
+// inside a long C loop (a runaway regex, sum(itertools.count())) has none: when it is still running some seconds past its
+// limit (AGENTD_NPY_GRACE_S), the bridge kernel answers the call and then ends, which takes the host processes out of
+// their sleep to restart python3. Nothing on the host polls: the worker sleeps until the bridge kernel ends (an
+// interrupt), its supervisor until the worker says so.
+//
+// Two processes: the worker that owns the GPU context, and a supervisor (no CUDA) that ends a worker with a runaway
+// kernel and starts the next one. The other slots' requests are still in the bridge, so the new worker runs them again; a
+// call changes nothing outside its own overlay, so running it twice is safe.
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <errno.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -32,6 +37,7 @@
 #include "sbx_vfs.h"
 #include "../../vm/src/pyvm_abi.h"
 #include "../../vm/src/vm.h"
+#include "../../vm/native/npyvm_abi.h"
 
 static_assert(sizeof(rv::lx::WsVfs) == sizeof(SbxVfs), "WsVfs != SbxVfs");
 static_assert(sizeof(rv::lx::WsInode) == sizeof(SbxInode), "WsInode != SbxInode");
@@ -67,8 +73,12 @@ struct ProxySlot {
     uint32_t vfs_ino;
     uint64_t vfs_data;
     uint32_t k;
+    uint64_t grace_ns;  // how long past its limit a call may take to stop
+    uint64_t *deadline; // gcpu_serve's deadline of the running call (NCtlH.deadline)
+    uint32_t *quit;     // local VRAM, shared by the slots: the bridge kernel ends (a call cannot be interrupted)
 };
 
+__device__ __forceinline__ uint64_t now_ns() { uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
 __device__ __forceinline__ uint32_t ld_acq_sys(const uint32_t *p) {
     uint32_t v; asm volatile("ld.acquire.sys.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
 }
@@ -107,14 +117,23 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
     V->data = m;
     V->ino_cap = P.vfs_ino; V->hcap = hcap; V->paths_cap = pcap; V->data_cap = P.vfs_data;
 
+    auto time_up = [&]() {                    // answer the call: its time is up, no output, no files changed
+        bj->io.on[0] = bj->io.on[1] = 0; bj->end = PY_BUDGET; bj->exit_code = 137; bj->cause = bj->pc = 0; bj->icount = 0;
+        wr32(P.bov, 0);
+        __threadfence_system();
+        st_rel_sys(&bj->state, PJ_DONE);
+    };
     for (;;) {
         while (ld_acq_sys(&bj->state) != PJ_RUN) {
             if (ld_acq_sys(&bc->stop)) {
                 st_rel_gpu(&lc->stop, 1u);
                 return;
             }
+            if (ld_acq_gpu(P.quit)) return;
             __nanosleep(20000);
         }
+        const uint64_t end_by = bj->t_end;
+        if (end_by && now_ns() >= end_by) { time_up(); continue; }       // its caller has given up already
         bj->pad = 1;
         // 1. Copy request and stdin from shared pinned bridge into local VRAM
         const uint32_t rn = bj->io.req_n < lj->reqcap ? bj->io.req_n : lj->reqcap;
@@ -156,7 +175,13 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
         lj->io.merged = bj->io.merged;
         lj->io.ws = (const rv::lx::WsVfs *)V;
         lj->io.seed = bj->io.seed;
-        lj->budget = bj->budget;
+        const uint64_t t0 = now_ns();
+        uint64_t budget = bj->budget ? bj->budget : lc->budget;          // 6 "instructions" per us of GPU time
+        if (end_by) {
+            const uint64_t left = end_by > t0 ? (end_by - t0) / 1000ull * 6ull : 0ull;
+            if (left < budget) budget = left ? left : 1ull;
+        }
+        lj->budget = budget;
         lj->end = 0;
         lj->t_post = bj->t_post;
         __threadfence();
@@ -164,10 +189,26 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
 
         bj->pad = 4;
         // 4. Wait for local gcpu_serve to finish
+        uint64_t limit = t0 + budget * 1000ull / 6ull + P.grace_ns;
+        bool stopping = false;
         while (ld_acq_gpu(&lj->state) != PJ_DONE) {
-            if (ld_acq_sys(&bc->stop)) {
+            const uint64_t t = now_ns();
+            if (!stopping && ld_acq_sys(&bc->stop)) {                    // the watcher ends the call
+                stopping = true;
                 st_rel_gpu(&lc->stop, 1u);
-                break;
+                if (t + P.grace_ns < limit) limit = t + P.grace_ns;
+            }
+            const uint64_t e = *(volatile uint64_t *)&bj->t_end;          // the caller ends the call early (task cancelled)
+            if (e && e < t) {
+                *(volatile uint64_t *)P.deadline = 1;
+                if (e + P.grace_ns < limit) limit = e + P.grace_ns;
+            }
+            if (ld_acq_gpu(P.quit)) return;                              // (the next worker runs this call again)
+            if (t > limit) {                                             // nothing on the GPU can interrupt it
+                bc->NPY_MPS_ENDED = NPY_MPS_STUCK;
+                time_up();
+                st_rel_gpu(P.quit, 1u);
+                return;
             }
             __nanosleep(20000);
         }
@@ -208,9 +249,9 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
         }
         wr32(P.bov, on);
 
-        // Mirror stats into bridge PyCtl
-        bc->calls = lc->calls; bc->instr = lc->instr;
-        bc->run_ns = lc->run_ns; bc->wait_ns = lc->wait_ns;
+        // statistics (gcpu_serve's own leave out the calls that end in exit())
+        atomicAdd(&bc->calls, 1ull); atomicAdd(&bc->instr, (unsigned long long)lj->icount);
+        atomicAdd(&bc->run_ns, (unsigned long long)(lj->t_end - lj->t_start)); atomicAdd(&bc->wait_ns, (unsigned long long)(lj->t_start - lj->t_post));
 
         st_rel_gpu(&lj->state, PJ_FREE);
         __threadfence_system();
@@ -284,8 +325,12 @@ bool list_globals(const std::vector<char> &img, CUmodule m, std::vector<std::pai
     return true;
 }
 
-static volatile sig_atomic_t g_quit = 0;
-static void on_sig(int) { g_quit = 1; }
+static PyCtl *g_bridge;            // host view
+static int g_wake[2] = {-1, -1};   // supervisor: a signal arrived
+static void on_sig(int) {          // the system goes down: the GPU side sees `stop` and ends
+    if (g_bridge) __atomic_store_n(&g_bridge->stop, 1u, __ATOMIC_RELEASE);
+    if (g_wake[1] >= 0 && write(g_wake[1], "T", 1) < 0) {}
+}
 }  // namespace
 
 #define CK(x) do { CUresult e_ = (x); if (e_ != CUDA_SUCCESS) { const char *s_ = "?"; cuGetErrorString(e_, &s_); fprintf(stderr, "npyvm-mps: %s at %s:%d\n", s_, __FILE__, __LINE__); return 1; } } while (0)
@@ -320,83 +365,74 @@ static bool end_worker(pid_t w) {
 }
 static double now_s() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
-// The supervisor: returns the exit status of the sidecar.
-static int supervise(int argc, char **argv, int fd, uint8_t *hbase, uint32_t nslots, uint64_t budget) {
+// The supervisor: returns the exit status of the sidecar. It sleeps until the worker sends a byte ('R' ready, 'S' a call
+// cannot be interrupted) or ends (end of file), or until a signal arrives.
+static int supervise(int argc, char **argv, int fd, uint8_t *hbase, uint32_t nslots) {
     PyCtl *bc = (PyCtl *)hbase;
     PyJob *bj = (PyJob *)(hbase + NPY_MPS_JOBS_OFF);
-    auto state = [&](uint32_t k) { return __atomic_load_n(&bj[k].state, __ATOMIC_ACQUIRE); };
-    auto stopping = [&] { return g_quit || __atomic_load_n(&bc->stop, __ATOMIC_ACQUIRE); };
-    auto finish = [&](uint32_t k, uint32_t end) {          // answer a call for a worker that is gone
-        if (state(k) != PJ_RUN) return;
-        bj[k].io.on[0] = bj[k].io.on[1] = 0; bj[k].end = end; bj[k].exit_code = 137; bj[k].cause = bj[k].pc = 0; bj[k].icount = 0;
-        memset(hbase + npy_mps_ov_off(k), 0, 4);           // no files changed
-        __atomic_store_n(&bj[k].state, (uint32_t)PJ_DONE, __ATOMIC_RELEASE);
-    };
+    auto stopping = [&] { return __atomic_load_n(&bc->stop, __ATOMIC_ACQUIRE) != 0; };
+    int ev = -1;
     auto spawn = [&]() -> pid_t {
-        char sfd[16]; snprintf(sfd, sizeof sfd, "%d", fd);
+        int pf[2];
+        if (ev >= 0) close(ev);
+        if (pipe2(pf, O_CLOEXEC) != 0) { ev = -1; return -1; }
+        char sfd[16], sev[16]; snprintf(sfd, sizeof sfd, "%d", fd); snprintf(sev, sizeof sev, "%d", pf[1]);
         std::vector<char *> av(argv, argv + argc);
-        av.push_back((char *)"--worker-fd"); av.push_back(sfd); av.push_back(nullptr);
+        for (const char *a : {"--worker-fd", (const char *)sfd, "--event-fd", (const char *)sev}) av.push_back((char *)a);
+        av.push_back(nullptr);
         for (uint32_t k = 0; k < nslots; k++) bj[k].pad = 0;
+        bc->NPY_MPS_ENDED = 0;
         const pid_t p = fork();
-        if (p == 0) { prctl(PR_SET_PDEATHSIG, SIGTERM); execv("/proc/self/exe", av.data()); _exit(127); }
+        if (p == 0) { prctl(PR_SET_PDEATHSIG, SIGTERM); fcntl(pf[1], F_SETFD, 0); execv("/proc/self/exe", av.data()); _exit(127); }
+        close(pf[1]); ev = pf[0];
         return p;
     };
-    std::vector<bool> retired(nslots, false);              // slots lost to a call that could not be ended
-    const double grace = getenv("AGENTD_NPY_GRACE_S") ? atof(getenv("AGENTD_NPY_GRACE_S")) : 5.0;
-    std::vector<double> since(nslots, 0.0);                // when the worker started on the slot's call (0: idle)
-    std::vector<uint32_t> seq(nslots, 0);
+    auto down = [&](pid_t w) { if (w > 0 && !end_worker(w)) { kill(w, SIGKILL); waitpid(w, nullptr, 0); } };   // do not stay behind
     int early = 0;                                         // workers in a row that ended before they were ready
     bool ready = false;
+    double until = 0;                                      // the system goes down: when to stop waiting for the worker
     pid_t w = spawn();
-    while (!stopping()) {
-        usleep(50000);
-        int ws = 0;
-        const bool gone = w > 0 && waitpid(w, &ws, WNOHANG) == w;
-        ready = ready || __atomic_load_n(&bc->brk, __ATOMIC_ACQUIRE) == (uint32_t)w;      // set by the worker at READY
-        int stuck = -1;
-        const double t = now_s();
-        for (uint32_t k = 0; k < nslots; k++) {
-            uint32_t fr = PJ_FREE;
-            if (retired[k]) { __atomic_compare_exchange_n(&bj[k].state, &fr, (uint32_t)PJ_BUSY, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); continue; }
-            if (state(k) != PJ_RUN || __atomic_load_n(&bj[k].pad, __ATOMIC_ACQUIRE) < 4) { since[k] = 0; continue; }
-            if (since[k] == 0 || seq[k] != bj[k].io.seed) { since[k] = t; seq[k] = bj[k].io.seed; }
-            const uint64_t b = bj[k].budget ? bj[k].budget : budget;
-            if (t - since[k] > b / 6e6 + grace) stuck = (int)k;                           // 6 instructions per us
-        }
-        if (!gone && stuck < 0) continue;
-        if (!gone && !end_worker(w)) {
-            fprintf(stderr, "npyvm-mps: a call could not be interrupted and MPS cannot end it: python3 loses slot %d\n", stuck);
-            finish((uint32_t)stuck, PY_BUDGET); retired[stuck] = true;
-            continue;
-        }
-        if (gone && !ready && ++early >= 3) {              // it cannot start: never let an agent wait for it
-            fprintf(stderr, "npyvm-mps: the worker does not start: python3 stays unavailable\n");
-            if (early == 3 && !bc->calls) return 1;
-            while (!stopping()) { for (uint32_t k = 0; k < nslots; k++) finish(k, PY_STOPPED); usleep(50000); }
-            break;
-        }
-        for (uint32_t k = 0; k < nslots; k++) {
-            if (stuck >= 0 ? (since[k] > 0 && t - since[k] > (bj[k].budget ? bj[k].budget : budget) / 6e6 + grace) : since[k] > 0)
-                finish(k, stuck >= 0 ? PY_BUDGET : PY_FAULT);                              // a crash: do not run the suspects again
-            since[k] = 0;
-        }
-        if (ready) early = 0;
+    while (w > 0) {
+        if (stopping() && until == 0) until = now_s() + 8;
+        pollfd pf[2] = {{ev, POLLIN, 0}, {g_wake[0], POLLIN, 0}};
+        const double left = until - now_s();
+        const int n = poll(pf, 2, until == 0 ? -1 : left > 0 ? (int)(left * 1000) + 1 : 0);
+        if (n < 0 && errno == EINTR) continue;
+        char c = 0;
+        if (n > 0 && pf[1].revents && read(g_wake[0], &c, 1) < 0) {}
+        if (n == 0) { down(w); return 0; }
+        if (!pf[0].revents) continue;
+        c = 0;
+        const bool ended = read(ev, &c, 1) <= 0;
+        if (!ended && c == 'R') { ready = true; early = 0; continue; }
+        if (ended) {
+            waitpid(w, nullptr, 0); w = -1;
+            if (stopping()) return 0;
+            for (uint32_t k = 0; k < nslots; k++)          // a crash: do not run the calls it was at again
+                if (__atomic_load_n(&bj[k].state, __ATOMIC_ACQUIRE) == PJ_RUN && bj[k].pad) {
+                    bj[k].io.on[0] = bj[k].io.on[1] = 0; bj[k].end = PY_FAULT; bj[k].exit_code = 139; bj[k].cause = bj[k].pc = 0; bj[k].icount = 0;
+                    memset(hbase + npy_mps_ov_off(k), 0, 4);
+                    __atomic_store_n(&bj[k].state, (uint32_t)PJ_DONE, __ATOMIC_RELEASE);
+                }
+            if (!ready && ++early >= 3) { fprintf(stderr, "npyvm-mps: the worker does not start: python3 stays unavailable\n"); break; }
+        } else if (stopping()) { down(w); return 0; }
+        else if (!end_worker(w)) { fprintf(stderr, "npyvm-mps: a call cannot be interrupted and MPS cannot end it: python3 stays unavailable\n"); break; }
+        fprintf(stderr, "npyvm-mps: %s; starting a new worker\n", ended ? "the worker ended" : "a call could not be interrupted");
         ready = false;
-        fprintf(stderr, "npyvm-mps: %s; starting a new worker\n", stuck >= 0 ? "a call could not be interrupted" : "the worker ended");
         w = spawn();
     }
-    __atomic_store_n(&bc->stop, 1u, __ATOMIC_RELEASE);
-    for (int i = 0; i < 250; i++) { if (waitpid(w, nullptr, WNOHANG) != 0) return 0; usleep(20000); }
-    if (!end_worker(w)) { kill(w, SIGKILL); waitpid(w, nullptr, 0); }      // the system is going down: do not stay behind
-    return 0;
+    __atomic_store_n(&bc->NPY_MPS_GONE, 1u, __ATOMIC_RELEASE);         // never let an agent wait for it
+    while (w > 0 && !stopping()) { char c; if (read(g_wake[0], &c, 1) < 0 && errno != EINTR) break; }
+    down(w);
+    return 1;
 }
 
 int main(int argc, char **argv) {
     const char *shm = nullptr, *cub = nullptr, *usr = nullptr;
-    int wfd = -1;
+    int wfd = -1, evfd = -1;
     uint32_t nslots = 1, ram_mib = 256;
     uint64_t budget = 400000000ull;
-    size_t npy_stack = 65536;
+    size_t npy_stack = NPY_STACK;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--shm") && i + 1 < argc) shm = argv[++i];
         else if (!strcmp(argv[i], "--cubin") && i + 1 < argc) cub = argv[++i];
@@ -406,13 +442,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--budget") && i + 1 < argc) budget = (uint64_t)atoll(argv[++i]);
         else if (!strcmp(argv[i], "--stack") && i + 1 < argc) npy_stack = (size_t)atol(argv[++i]);
         else if (!strcmp(argv[i], "--worker-fd") && i + 1 < argc) wfd = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--event-fd") && i + 1 < argc) evfd = atoi(argv[++i]);
     }
     if (!shm || !cub || !usr || !nslots) {
         fprintf(stderr, "usage: npyvm-mps --shm NAME --cubin PATH --usr DIR --slots N [--ram-mib M] [--budget B]\n");
         return 2;
     }
 
-    signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGPIPE, SIG_IGN);
     char path[256];
     snprintf(path, sizeof path, "/dev/shm/%s", shm);
     int fd = wfd >= 0 ? wfd : open(path, O_RDWR);          // a restarted worker: the name is gone by then, the fd is not
@@ -420,9 +456,13 @@ int main(int argc, char **argv) {
     size_t bsize = npy_mps_total_bytes(nslots);
     uint8_t *hbase = (uint8_t *)mmap(nullptr, bsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (hbase == MAP_FAILED) { perror("npyvm-mps: mmap bridge"); return 1; }
-    if (wfd < 0) return supervise(argc, argv, fd, hbase, nslots, budget);
+    if (wfd < 0 && pipe2(g_wake, O_CLOEXEC) != 0) { perror("npyvm-mps: pipe"); return 1; }
+    g_bridge = (PyCtl *)hbase;
+    signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGPIPE, SIG_IGN);
+    if (wfd < 0) return supervise(argc, argv, fd, hbase, nslots);
     close(fd);
     CK(cuInit(0));
+    CK(cuDevicePrimaryCtxSetFlags(0, CU_CTX_SCHED_BLOCKING_SYNC));     // waits sleep until the GPU's interrupt
     cudaSetDevice(0);
     CK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, npy_stack));
     CK(cuMemHostRegister(hbase, bsize, CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_PORTABLE));
@@ -464,6 +504,7 @@ int main(int argc, char **argv) {
     for (uint32_t k = 0; k < nslots; k++) {
         Mod &M = mods[k];
         CK(cuModuleLoadData(&M.m, img.data()));
+        npy_set_stack(M.m, npy_stack);
         CK(cuModuleGetFunction(&M.entry, M.m, "gcpu_entry"));
         CK(cuModuleGetFunction(&M.serve, M.m, "gcpu_serve"));
         CK(cuFuncLoad(M.serve));
@@ -490,6 +531,9 @@ int main(int argc, char **argv) {
     CK(cuCtxSynchronize());
     fprintf(stderr, "npyvm-mps: INIT done, snapshotting globals...\n"); fflush(stderr);
 
+    uint32_t *quit = nullptr;
+    CK(cuMemAlloc((CUdeviceptr *)&quit, 4)); CK(cuMemsetD32((CUdeviceptr)quit, 0, 1));
+    const double grace = getenv("AGENTD_NPY_GRACE_S") ? atof(getenv("AGENTD_NPY_GRACE_S")) : 3.0;
     std::vector<ProxySlot> pslots(nslots);
     const uint32_t vfs_ino = 4096;
     const uint64_t vfs_data = NPY_MPS_WS_CAP;
@@ -546,6 +590,7 @@ int main(int argc, char **argv) {
         P.lctl  = dlctl; P.ljob = &dj[k];
         P.lvfs  = (SbxVfs *)vmem; P.lvfs_mem = vmem + vhdr;
         P.vfs_ino = vfs_ino; P.vfs_data = vfs_data; P.k = k;
+        P.grace_ns = (uint64_t)(grace * 1e9); P.quit = quit; P.deadline = (uint64_t *)(M.ctl + offsetof(NCtlH, deadline));
     }
     CK(cuMemcpyHtoD((CUdeviceptr)dlctl, &H, sizeof H));
     ProxySlot *dps = nullptr;
@@ -573,14 +618,13 @@ int main(int argc, char **argv) {
     printf("NPYVM_MPS_READY pid=%d slots=%u pct=%s sms=%d stack=%zu vram_used_mib=%.0f\n",
            (int)getpid(), nslots, pct ? pct : "default", sms, npy_stack, (tot - fr) / 1048576.0);
     fflush(stdout);
-    __atomic_store_n(&((PyCtl *)hbase)->brk, (uint32_t)getpid(), __ATOMIC_RELEASE);        // ready (read by the supervisor)
+    if (write(evfd, "R", 1) < 0) {}
 
-    volatile uint32_t *bstop = (volatile uint32_t *)(hbase + offsetof(PyCtl, stop));
-    while (!g_quit && !*bstop) usleep(20000);
-    *bstop = 1;
-    uint32_t one = 1;
-    cuMemcpyHtoDAsync((CUdeviceptr)dlctl + offsetof(PyCtl, stop), &one, 4, proxy_st);
-    cuStreamSynchronize(proxy_st);       // if a call cannot be interrupted, the supervisor ends this process
+    cuStreamSynchronize(proxy_st);       // sleeps until the bridge kernel ends: the system stops, or a call cannot be interrupted
+    if (g_bridge->NPY_MPS_ENDED == NPY_MPS_STUCK) {
+        if (write(evfd, "S", 1) < 0) {}
+        for (;;) pause();                // the supervisor ends this process (it must not exit with a kernel running: end_worker)
+    }
     for (auto s : serve_st) { cuStreamSynchronize(s); cuStreamDestroy(s); }
     cuStreamDestroy(proxy_st);
     cuMemHostUnregister(hbase);

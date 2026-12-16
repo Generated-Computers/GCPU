@@ -15,17 +15,10 @@
 #pragma once
 #include "cvm.h"
 
-__device__ rv::cvm::Ctl *g_cvm;
-// agentd's per-call wall-clock deadline (defined before the shell by agentd.cu); also bounds the cvm waits here
-#ifndef SBX_CALL_EXPIRED
-#define SBX_CALL_EXPIRED(S) false
-#endif
-#ifndef SBX_CALL_DEADLINE
-#define SBX_CALL_DEADLINE() 0ull                // the call's absolute deadline (globaltimer ns), 0: none
-#endif
+__device__ rv::cvm::Ctl *g_cvm;      // set by the host (cvm_prepare's result); null: no C toolchain
 #ifndef SBX_CC_WMON
 #define SBX_CC_WMON(slot) ((void)0)             // progress mark in agentd's worker mirror
-#endif      // set by the host (cvm_prepare's result); null: no C toolchain
+#endif
 
 #define CCVU32(x) (*(volatile uint32_t *)&(x))
 __device__ __forceinline__ uint32_t cc_ld_acq(const uint32_t *p) {
@@ -96,7 +89,8 @@ __device__ __noinline__ int cc_job(SbxSh *S, int sys, const uint8_t *elf, uint32
             if (CCVU32(c->jobs[k].state) == rv::cvm::CJ_FREE && cc_cas_acq(&c->jobs[k].state, rv::cvm::CJ_FREE, rv::cvm::CJ_SETUP) == rv::cvm::CJ_FREE) J = &c->jobs[k];
         if (J) break;
         SBX_CC_WMON(0xffffu);                    // waiting for a slot
-        if ((tmo && cc_ns() - t_enter > tmo) || SBX_CALL_EXPIRED(S)) {
+        if (sh_late(S)) return 137;
+        if (tmo && cc_ns() - t_enter > tmo) {
             c->wd.t = cc_ns(); c->wd.slot = 0xffffffffu; c->wd.where = 3; atomicAdd((unsigned long long *)&c->wd.count, 1ull);
             sb_s(io->err, name); sb_s(io->err, ": timed out: no GPU C job slot became free within ");
             sb_u(io->err, tmo / 1000000000ull); sb_s(io->err, " s (all slots busy)\n");
@@ -138,21 +132,21 @@ __device__ __noinline__ int cc_job(SbxSh *S, int sys, const uint8_t *elf, uint32
     J->seq = (uint32_t)atomicAdd(&c->calls, 0ull) + 1;
     J->budget = budget; J->end = 0; J->icount = 0;
     J->t_post = cc_ns();
-    {   // the job's deadline: the C toolchain's timeout, or the tool call's deadline if that comes first
+    {   // the job's deadline: the C toolchain's timeout, or the command's own if that comes first
         uint64_t d = tmo ? J->t_post + tmo : 0;
-        const uint64_t cd = SBX_CALL_DEADLINE();
-        if (cd && (!d || cd < d)) d = cd;
+        if (S->dl && (!d || S->dl < d)) d = S->dl;        // the tool call's, or a `timeout`'s
         J->deadline = d;
     } J->phase = rv::cvm::CP_IDLE; J->live_pc = 0; J->live_icount = 0; J->live_ns = 0;
     __threadfence();
     cc_st_rel(&J->state, rv::cvm::CJ_RUN);
-    // wait for the job; past its deadline (+10 s for the kernel's own check) the worker gives the slot up: the call
+    // wait for the job; past its deadline (+3 s for the kernel's own check) the worker gives the slot up: the call
     // ends now, the kernel frees the slot when it notices (cvm.cu)
     for (;;) {
         const uint32_t st0 = cc_ld_acq(&J->state);
         if (st0 == rv::cvm::CJ_DONE) break;
         SBX_CC_WMON((uint32_t)(J - c->jobs));
-        if ((J->deadline && cc_ns() > J->deadline + 10000000000ull) || SBX_CALL_EXPIRED(S)) {
+        if (sh_stopped(S) && (!J->deadline || J->deadline > cc_ns())) *(volatile uint64_t *)&J->deadline = cc_ns();   // cancelled: end it now
+        if (J->deadline && cc_ns() > J->deadline + 3000000000ull) {
             uint32_t from = rv::cvm::CJ_RUN;
             bool gave_up = cc_cas_acq(&J->state, from, rv::cvm::CJ_ABANDONED) == from;
             if (!gave_up) { from = rv::cvm::CJ_BUSY; gave_up = cc_cas_acq(&J->state, from, rv::cvm::CJ_ABANDONED) == from; }
@@ -183,6 +177,7 @@ __device__ __noinline__ int cc_job(SbxSh *S, int sys, const uint8_t *elf, uint32
         st = (int)(J->exit_code & 255);
         if (sys < 0 && st == 134) { sh_errpfx2(S, io->err); sb_s(io->err, "Aborted (core dumped)\n"); }
     } else if (end == rv::cvm::CE_BUDGET) { sb_s(io->err, name); sb_s(io->err, ": killed: the program used its whole GPU instruction budget\n"); st = 137; }
+    else if (end == rv::cvm::CE_TIMEOUT && sh_late(S)) st = 137;     // the shell tells (or `timeout` ended it)
     else if (end == rv::cvm::CE_TIMEOUT) {
         sb_s(io->err, name); sb_s(io->err, ": timed out after "); sb_u(io->err, tmo / 1000000000ull);
         sb_s(io->err, " s (GPU wall-clock limit; guest pc 0x"); sb_hex64(io->err, J->pc); sb_s(io->err, ", ");

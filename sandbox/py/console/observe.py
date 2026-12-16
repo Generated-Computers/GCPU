@@ -18,7 +18,7 @@ ROOT = os.path.dirname(SBX)
 
 CLIENT_OFF = 0xFFFFFFFFFFFFFFFF
 EV_KIND = {1: "TURN", 2: "CALL", 3: "RESULT", 4: "FINAL", 5: "ERROR", 6: "STATS", 7: "FILE", 8: "DELETED", 9: "WSDONE",
-           10: "ASK"}
+           10: "ASK", 11: "VERIFY"}
 PLACE = {0: "GPU", 1: "JAIL", 2: "NET", 3: "HOSTFS", 4: "DEVICE", 5: "INVALID"}
 VERDICT = {0: "ok", 1: "DENY", 2: "ASK"}
 CALL_RE = re.compile(r"<function=([\w.-]+)>\s*(?:<parameter=([\w.-]+)>\s*(.*?)\s*</parameter>)?", re.S)

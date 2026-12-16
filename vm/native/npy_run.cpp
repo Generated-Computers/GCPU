@@ -18,6 +18,7 @@
 #include <vector>
 #include "../src/linux.h"
 #include "../src/vm.h"
+#include "npyvm_abi.h"
 
 using namespace rv;
 
@@ -90,7 +91,7 @@ struct Seg { CUdeviceptr base; size_t size; CUdeviceptr save; };
 int main(int argc, char **argv) {
     std::string cubin, usr, wsdir, cwd = "/workspace", batch, save_snap, load_snap;
     uint32_t ram_mib = 256, reps = 1;
-    size_t stack = 64 << 10;
+    size_t stack = 256 << 10;
     std::vector<std::string> args;
     std::vector<std::string> env = {"LANG=C.UTF-8", "HOME=/workspace", "PATH=/usr/bin:/bin"};
     for (int i = 1; i < argc; i++) {
@@ -116,6 +117,7 @@ int main(int argc, char **argv) {
     std::vector<char> img = slurp(cubin);
     double tl = now();
     CUmodule mod; CK(cuModuleLoadData(&mod, img.data()));
+    npy_set_stack(mod, stack);
     CUfunction fn; CK(cuModuleGetFunction(&fn, mod, "gcpu_entry"));
     int regs = 0, lmem = 0; cuFuncGetAttribute(&regs, CU_FUNC_ATTRIBUTE_NUM_REGS, fn); cuFuncGetAttribute(&lmem, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn);
     size_t stk = 0; cuCtxGetLimit(&stk, CU_LIMIT_STACK_SIZE);

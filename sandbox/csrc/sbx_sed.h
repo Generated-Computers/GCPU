@@ -682,7 +682,8 @@ SBX_HD static SBX_NOINLINE int sbx_sed_main(SbxSh *S, int argc, SbxArg *av, SbxI
             bool tflag = false, deleted = false, autoprint = true, endcyc = false;
             int pc = 0, guard = 0;
             while (pc < X->nc && !endcyc) {
-                if (++guard > 4000000) { S->why = "sed: step budget"; return SBX_UNSUPPORTED; }
+                if (++guard > 4000000 && !(S->gpu_only && S->dl)) { S->why = "sed: step budget"; return SBX_UNSUPPORTED; }
+                if ((guard & 1023) == 0 && sh_late(S)) { S->late = true; return SBX_UNSUPPORTED; }
                 SdCmd &C = X->cmd[pc];
                 // address match
                 bool sel = true;

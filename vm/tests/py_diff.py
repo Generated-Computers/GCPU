@@ -17,7 +17,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 VM = os.path.dirname(HERE)
 TASKS = os.path.join(os.path.dirname(VM), "bench", "agentic", "tasks")
-PYRV = "/opt/gcpu-data/pyrv"
+PYRV = os.environ.get("PYRV", "/opt/gcpu-data/pyrv")
 SNAP = os.path.join(PYRV, "agentd", "python.snap")
 HOSTPY = os.path.join(PYRV, "build", "host-inst", "bin", "python3.12")
 RVVM = os.environ.get("RVVM") or os.path.join(VM, "build", "rvvm")
