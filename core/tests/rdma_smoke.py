@@ -32,7 +32,7 @@ prompts = ["What is a GPU warp?", "Write a haiku about rain.", "List three prime
            "Explain KV cache in one sentence.", "Name the largest planet.", "Translate 'good morning' to French."]
 reqs = []
 for i, q in enumerate(prompts):
-    ids = tok.apply_chat_template([{"role": "user", "content": q}], add_generation_prompt=True, enable_thinking=False)
+    ids = tok.apply_chat_template([{"role": "user", "content": q}], add_generation_prompt=True, return_dict=False, enable_thinking=False)
     reqs.append((i + 1, ids, 48, {"eos": [tok.eos_token_id]}))
 
 p, ready = boot(a.model, a.gpu, a.shm, ["--slots", "16", "--max-model-len", "2048"], os.path.join(logdir, f"{a.shm}_boot.log"))

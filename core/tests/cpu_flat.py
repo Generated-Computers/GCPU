@@ -80,7 +80,7 @@ def gcpu_worker(conn, wid, endpoint, model, max_new):
             nreq += 1
             rid = rid_base + nreq
             t0 = time.perf_counter()
-            ids = tok.apply_chat_template(messages(salt, rid), add_generation_prompt=True)   # client-side
+            ids = tok.apply_chat_template(messages(salt, rid), add_generation_prompt=True, return_dict=False)   # client-side
             c.submit(rid, ids, max_new, eos=[])
             live[rid] = dict(t0=t0, last=None, n=0, det=Detokenizer(tok))
 

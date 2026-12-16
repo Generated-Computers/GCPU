@@ -69,7 +69,7 @@ class TextClient:
         if not self.chat:
             return self.tok.encode(prompt)
         msgs = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
-        return self.tok.apply_chat_template(msgs, add_generation_prompt=True)
+        return self.tok.apply_chat_template(msgs, add_generation_prompt=True, return_dict=False)
 
     def stream(self, prompt, max_new=256, temperature=0.0, seed=0, poll_s=0.0002, timeout_s=600, **kw):
         """Yield text pieces as tokens arrive."""

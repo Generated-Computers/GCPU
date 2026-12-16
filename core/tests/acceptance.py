@@ -48,13 +48,14 @@ def proc_stat(pid):
 
 def build_requests(tok, eos, n, max_model_len, seed=0):
     rnd = random.Random(seed)
-    text = open(os.path.join(ROOT, "..", "REPORT.md")).read()
+    text = open(os.path.join(ROOT, "README.md")).read()           # any long text will do
     has_chat = getattr(tok, "chat_template", None) is not None
 
     def enc(msg):
         if has_chat:
             kw = {"enable_thinking": False} if "enable_thinking" in (tok.chat_template or "") else {}
-            return tok.apply_chat_template([{"role": "user", "content": msg}], add_generation_prompt=True, **kw)
+            ids = tok.apply_chat_template([{"role": "user", "content": msg}], add_generation_prompt=True, **kw)
+            return list(ids["input_ids"] if hasattr(ids, "keys") else ids)     # transformers >= 5 returns a dict
         return tok(msg).input_ids
 
     reqs = []

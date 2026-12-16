@@ -336,8 +336,15 @@ Qwen3-32B (dense, 64 layers, 8 KV heads; bf16 weights 65 GB), tensor parallel ov
 |---|---:|---|---|---:|
 | Qwen3-32B | 2 | bf16 | none | **64/64** |
 | Qwen3-32B | 2 | bf16 | EAGLE-3 k=3 (3,679 of 7,800 drafts accepted) | **64/64** |
+| Qwen3-32B | 4 | bf16 | none (vLLM 0.32) | **64/64** |
 | Qwen3-0.6B | 2 | fp32 | none / n-gram k=4 | 64/64 / 64/64 |
 | Qwen3-0.6B | 1 | bf16 | none / n-gram k=4 | 64/64 / 64/64 |
+
+**TP=4 needs a vLLM 0.32 reference.** Against vLLM 0.19 the same test gives 29/64, with every first difference at a
+near-tie (top-2 gap of 0.25 or less). gcpu sums the four ranks with vLLM's custom all-reduce: ranks 0, 1, 2, 3 in fp32,
+rounded once, at every message size. In batch-invariant mode vLLM 0.19 uses NCCL instead, which rounds to bf16 after every
+step in an order that depends on the message size. vLLM 0.32 keeps the custom all-reduce there. At TP=2 both methods give
+the same sum.
 
 Bugs found on the way:
 - vLLM keys its compile cache by `parallel_config.rank`, which the adapter left at 0, so a rank loaded another GPU's compiled code. The adapter now sets each rank's own.

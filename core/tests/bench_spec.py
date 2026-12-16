@@ -68,7 +68,7 @@ def build(tok, n_each, max_len):
 
     def enc(msg):
         kw = {"enable_thinking": False} if "enable_thinking" in (tok.chat_template or "") else {}
-        return tok.apply_chat_template([{"role": "user", "content": msg}], add_generation_prompt=True, **kw)
+        return tok.apply_chat_template([{"role": "user", "content": msg}], add_generation_prompt=True, return_dict=False, **kw)
 
     out = {"chat": [enc(q) for q in QUESTIONS[:n_each]],
            "summarize": [enc(f"Document:\n\n{d}\n\n{SUMMARIZE}") for d in docs[:n_each]],

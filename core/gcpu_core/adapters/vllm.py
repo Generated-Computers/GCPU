@@ -108,6 +108,12 @@ class VLLMAdapter:
                 self._load_draft(cfg)                              # before the KV spec: its layer needs KV too
             spec = get_kv_cache_spec(cfg)
             per_block = sum(s.page_size_bytes for s in spec.values())
+            new_api = hasattr(cfg.cache_config, "kv_cache_layout")     # vLLM >= 0.32
+            if new_api:                                        # the engine core resolves the KV layout; do the same
+                from vllm.distributed.kv_transfer.kv_connector.utils import get_current_attn_backends
+                from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts, resolve_kv_cache_layout
+                names = [x.name for x in get_supported_kv_cache_layouts(get_current_attn_backends(cfg))]
+                resolve_kv_cache_layout(cfg, [names], list(spec.values()))
             self.kv_config = get_kv_cache_configs(cfg, [spec], [per_block * self.nblocks])[0]
             groups = self.kv_config.kv_cache_groups
             if len(groups) != 1:
@@ -115,12 +121,22 @@ class VLLMAdapter:
             if groups[0].kv_cache_spec.block_size != self.block_size or self.kv_config.num_blocks != self.nblocks:
                 raise RuntimeError(f"vLLM chose block_size {groups[0].kv_cache_spec.block_size}, "
                                    f"{self.kv_config.num_blocks} blocks; gcpu expects {self.block_size}, {self.nblocks}")
-            self.attn_backends, self.attn_groups = init_attn_backend(self.kv_config, cfg, dev)
-            self.kv_caches = []
-            init_kv_cache(self.kv_caches, cfg.compilation_config.static_forward_context, self.kv_config,
-                          self.attn_backends, dev, cfg.cache_config.cache_dtype)
+            if new_api:
+                self.kv_config.kv_cache_layout = cfg.cache_config.kv_cache_layout
+                self.attn_groups, _, kbs = init_attn_backend(self.kv_config, cfg, dev)
+                if list(kbs) != [self.block_size]:
+                    raise NotImplementedError(f"kernel block sizes {kbs}; gcpu builds its tables for {self.block_size}")
+                self.kv_caches = list(init_kv_cache(cfg.compilation_config.static_forward_context, self.kv_config, dev,
+                                                    kbs, cfg, attn_groups=[g for gs in self.attn_groups for g in gs]).values())
+                backends = [g.backend for gs in self.attn_groups for g in gs]
+            else:
+                self.attn_backends, self.attn_groups = init_attn_backend(self.kv_config, cfg, dev)
+                self.kv_caches = []
+                init_kv_cache(self.kv_caches, cfg.compilation_config.static_forward_context, self.kv_config,
+                              self.attn_backends, dev, cfg.cache_config.cache_dtype)
+                backends = self.attn_backends.values()
         self.kv_bytes = sum(t.numel() * t.element_size() for t in {id(t): t for t in self.kv_caches}.values())
-        self.backend = sorted({b.get_name() for b in self.attn_backends.values()})
+        self.backend = sorted({b.get_name() for b in backends})
         self.vocab = cfg.model_config.get_vocab_size()
         if self.tp == 1:                                           # logits columns this rank holds and samples
             self.lg_off, self.lg_width, self.lg_stride = 0, self.vocab, self.vocab
@@ -207,8 +223,10 @@ class VLLMAdapter:
         need = (need + (1 << 20)) // (1 << 20) * (1 << 20)          # strictly below max_size, in MiB
         g = get_tp_group()
         dc = g.device_communicator
-        # Every collective of every step must take the custom path. vLLM turns it off in batch-invariant mode (it
-        # uses a deterministic NCCL tree there); at tp = 2 both compute x0 + x1 rounded once, so gcpu keeps it.
+        # Every collective of every step must take the custom path. It adds the ranks in a fixed order (0, 1, 2, 3) in
+        # fp32 and rounds once, at every message size. vLLM >= 0.32 uses it in batch-invariant mode too. Older vLLM
+        # switches to NCCL there, which rounds to bf16 after every step in an order that depends on the size: the same
+        # result at tp = 2, but not at tp = 4, so exactness tests at tp = 4 need a vLLM >= 0.32 reference.
         if dc.ca_comm is None or dc.ca_comm.disabled or dc.ca_comm.max_size <= need:
             if dc.ca_comm is not None:
                 dc.ca_comm.close()
