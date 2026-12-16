@@ -346,6 +346,19 @@ rounded once, at every message size. In batch-invariant mode vLLM 0.19 uses NCCL
 step in an order that depends on the message size. vLLM 0.32 keeps the custom all-reduce there. At TP=2 both methods give
 the same sum.
 
+**Both sides must be compiled the same way.** The reference and the engine compile the model separately. By default the
+PyTorch compiler times several matmul kernels and keeps the fastest, and the candidates round differently, so the tokens
+depend on which ones win. `acceptance.py` therefore chooses kernels without timing them (`TORCHINDUCTOR_DETERMINISTIC=1`,
+`VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE=0`) and uses its own compile cache. On A100, with the same prompts:
+
+| Compared (Qwen3-32B, TP=4, vLLM 0.32) | Identical requests |
+|---|---:|
+| reference and gcpu, two runs from empty caches, chosen without timing | 64/64 (all four) |
+| vLLM with timed kernels, compiled twice | 55/57 |
+| vLLM with timed kernels vs. chosen without timing | 34/64 |
+
+Every first difference is at a near-tie (top-2 gap of 0.25 or less).
+
 Bugs found on the way:
 - vLLM keys its compile cache by `parallel_config.rank`, which the adapter left at 0, so a rank loaded another GPU's compiled code. The adapter now sets each rank's own.
 - An unused conditional handle makes `cudaGraphInstantiate` fail.

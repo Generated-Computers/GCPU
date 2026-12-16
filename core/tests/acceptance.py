@@ -48,7 +48,8 @@ def proc_stat(pid):
 
 def build_requests(tok, eos, n, max_model_len, seed=0):
     rnd = random.Random(seed)
-    text = open(os.path.join(ROOT, "README.md")).read()           # any long text will do
+    # any long text will do, but one that is never edited: runs can only be compared if their prompts are the same
+    text = open(os.path.join(ROOT, "..", "LICENSE")).read()
     has_chat = getattr(tok, "chat_template", None) is not None
 
     def enc(msg):
@@ -115,7 +116,7 @@ def main():
     if a.max_prompt_tokens:
         reqs = [r for r in reqs if len(r["tokens"]) <= a.max_prompt_tokens]
     json.dump(reqs, open(P("reqs.json"), "w"))
-    key_parts = [a.model, a.dtype, reqs] + ([a.ref, a.batch_invariant, a.max_model_len, a.ref_max_num_seqs] if a.ref != "hf" else [])
+    key_parts = (["deterministic compile"] if a.batch_invariant else []) + [a.model, a.dtype, reqs] + ([a.ref, a.batch_invariant, a.max_model_len, a.ref_max_num_seqs] if a.ref != "hf" else [])
     if a.tp > 1:
         key_parts.append(["tp", a.tp])
     key = hashlib.sha1(json.dumps(key_parts).encode()).hexdigest()[:12]
@@ -123,6 +124,15 @@ def main():
     base_env = dict(os.environ, PYTHONPATH=ROOT)
     if a.batch_invariant:
         base_env["VLLM_BATCH_INVARIANT"] = "1"
+        # The reference and the engine compile the model separately. By default the compiler times several matmul kernels
+        # and keeps the fastest; those round differently, so two compilations can give different tokens, even for the same
+        # engine. Choose without timing, and keep these builds apart from caches that were tuned. (Not for older vLLM: its
+        # PyTorch raises an error in this mode.)
+        from importlib.metadata import version
+        if tuple(int(x) for x in version("vllm").split("+")[0].split(".")[:2] if x.isdigit()) >= (0, 32):
+            base_env.update(TORCHINDUCTOR_DETERMINISTIC="1", VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE="0")
+            for k in ("VLLM_CACHE_ROOT", "TORCHINDUCTOR_CACHE_DIR"):
+                base_env[k] = os.path.join(os.path.abspath(logs), "compile_cache", k.lower())
     env_ref = dict(base_env, CUDA_VISIBLE_DEVICES=a.ref_gpu or a.gpu)
     if not os.path.exists(ref_path):
         print(f"reference: {a.ref} generate ...", flush=True)
@@ -136,7 +146,7 @@ def main():
     ref = json.load(open(ref_path))
 
     shm = f"gcpu_{a.tag}"
-    os.environ.update({k: v for k, v in base_env.items() if k == "VLLM_BATCH_INVARIANT"})
+    os.environ.update({k: v for k, v in base_env.items() if k.startswith(("VLLM_", "TORCHINDUCTOR_"))})
     boot_proc, ready = boot(a.model, a.gpu, shm, ["--adapter", a.adapter, "--dtype", a.dtype, "--slots", str(a.slots),
                                                   "--max-model-len", str(a.max_model_len),
                                                   "--decode-buckets", a.decode_buckets,
