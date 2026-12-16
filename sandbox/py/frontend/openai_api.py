@@ -17,10 +17,6 @@ import uuid
 
 from gcpu_core import abi
 
-IM_END, ENDOFTEXT = 248046, 248044
-TOOL_CALL, TOOL_CALL_END = 248058, 248059
-THINK, THINK_END = 248068, 248069
-EOS = (IM_END, ENDOFTEXT)
 API_ID_BIT = 1 << 62            # API request ids: bit 62 set (agentd task ids stay below 2^55, subagents use bit 63)
 
 
@@ -44,7 +40,7 @@ class EngineLane:
     def new_id(self):
         return self._base | next(self._ids)
 
-    def submit(self, rid, ids, max_new, cb, temperature=0.0, seed=0, eos=EOS, ckpt=0, top_k=0, top_p=1.0):
+    def submit(self, rid, ids, max_new, cb, eos, temperature=0.0, seed=0, ckpt=0, top_k=0, top_p=1.0):
         with self._lock:
             self._subs[rid] = cb
         self.c.submit(rid, ids, max_new, temperature=temperature, seed=seed, eos=eos, ckpt=ckpt,
@@ -155,8 +151,18 @@ def _convert(val, schema):
 
 
 def parse_tool_call(text, tools_by_name):
-    """Body of one <tool_call>...</tool_call> (decoded) -> [{"name", "arguments": dict}] (empty if malformed)."""
+    """Body of one <tool_call>...</tool_call> (decoded) -> [{"name", "arguments": dict}] (empty if malformed).
+    Two formats: <function=NAME><parameter=...> (Qwen3-Coder, Qwen3.5, Qwen4) and {"name", "arguments"} (Qwen2.5, Qwen3)."""
     out = []
+    if text.lstrip().startswith("{"):
+        try:
+            c = json.loads(text)
+            args = c.get("arguments", {})
+            args = json.loads(args) if isinstance(args, str) else args
+        except ValueError:
+            return out
+        ok = isinstance(c.get("name"), str) and c["name"] and isinstance(args, dict)
+        return [dict(name=c["name"], arguments=args)] if ok else out
     for m in FUNC_RE.finditer(text):
         name = m.group(1).strip()
         props = (((tools_by_name.get(name) or {}).get("parameters") or {}).get("properties") or {})
@@ -170,10 +176,10 @@ def parse_tool_call(text, tools_by_name):
 
 class OutputParser:
     """Token ids of one completion -> reasoning / content / tool-call deltas. Tool calls are delimited by the
-    special ids <tool_call>/</tool_call> (text cannot forge them); the XML inside follows Qwen3-Coder."""
+    special ids <tool_call>/</tool_call> (text cannot forge them). ct: the model's ChatTokens."""
 
-    def __init__(self, tok, thinking, tools):
-        self.tok = tok
+    def __init__(self, tok, ct, thinking, tools):
+        self.tok, self.ct = tok, ct
         self.mode = "think" if thinking else "content"
         self.det = Detok(tok)
         self.tools = {}
@@ -205,10 +211,10 @@ class OutputParser:
     def push(self, t):
         out = []
         self.n += 1
-        if t in EOS:
+        if t in self.ct.eos:
             return out
         if self.mode == "tool":
-            if t == TOOL_CALL_END:
+            if t == self.ct.tool_end:
                 body = self.tok.decode(self.buf, skip_special_tokens=False)
                 calls = parse_tool_call(body, self.tools)
                 if calls:
@@ -223,15 +229,15 @@ class OutputParser:
             else:
                 self.buf.append(t)
             return out
-        if t == THINK_END and self.mode == "think":
+        if t == self.ct.think_end and self.mode == "think":
             self._text(self._flush(), out)
             self.mode = "content"
             return out
-        if t == THINK and self.mode == "content" and not self.content.strip():
+        if t == self.ct.think and self.mode == "content" and not self.content.strip():
             self._text(self._flush(), out)
             self.mode = "think"
             return out
-        if t == TOOL_CALL:
+        if t == self.ct.tool and self.ct.tools:
             self._text(self._flush(), out)
             self.mode, self.buf = "tool", []
             return out
@@ -328,9 +334,9 @@ EFFORT = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium":
 
 
 class ChatService:
-    def __init__(self, lane, tok_enc, tok_dec, enc_lock, model_name, max_model_len, slots, default_thinking=False,
+    def __init__(self, lane, tok_enc, tok_dec, ct, enc_lock, model_name, max_model_len, slots, default_thinking=False,
                  default_max_tokens=8192, default_temperature=0.0):
-        self.lane, self.tok_enc, self.tok_dec, self.enc_lock = lane, tok_enc, tok_dec, enc_lock
+        self.lane, self.tok_enc, self.tok_dec, self.ct, self.enc_lock = lane, tok_enc, tok_dec, ct, enc_lock
         self._pre = {}                     # (system messages, tools) -> their rendered prefix ids (prompt cache)
         self.model_name, self.max_model_len = model_name, max_model_len
         self.default_thinking, self.default_max_tokens = default_thinking, default_max_tokens
@@ -350,6 +356,8 @@ class ChatService:
             tools = None
         if tools is not None and not isinstance(tools, list):
             raise BadRequest("tools must be a list")
+        if tools and not self.ct.tools:
+            raise BadRequest("tool calls are not supported for this model: its tokenizer has no <tool_call> tokens")
         kw = dict(body.get("chat_template_kwargs") or {})
         effort = kw.pop("reasoning_effort", None) or body.get("reasoning_effort")
         think = kw.pop("enable_thinking", None)
@@ -399,7 +407,7 @@ class ChatService:
         seed = secrets.randbits(31) if seed is None else int(seed) & 0x7FFFFFFF
         return dict(ids=ids, ckpt=ckpt, max_new=min(mx, room), stop=stop[:8], temperature=max(0.0, temp),
                     top_k=top_k, top_p=top_p, seed=seed,
-                    thinking=bool(think), tools=tools or [],
+                    thinking=self.ct.opens_thinking(ids), tools=tools or [],
                     stream=bool(body.get("stream")),
                     include_usage=bool((body.get("stream_options") or {}).get("include_usage")))
 
@@ -433,13 +441,14 @@ class ChatService:
         import asyncio
         q = asyncio.Queue()
         rid = self.lane.new_id()
-        parser = OutputParser(self.tok_dec, p["thinking"], p["tools"])
+        parser = OutputParser(self.tok_dec, self.ct, p["thinking"], p["tools"])
         stops = p["stop"]
         hold = max((len(s) for s in stops), default=1) - 1
         sent = 0                               # content chars already released (stop-string hold-back)
         n_tok, finish, t_first = 0, None, None
         async with self.slots:
             self.lane.submit(rid, p["ids"], p["max_new"], lambda recs: loop.call_soon_threadsafe(q.put_nowait, recs),
+                             self.ct.eos,
                              temperature=p["temperature"], seed=p["seed"], ckpt=p.get("ckpt", 0),
                              top_k=p.get("top_k", 0), top_p=p.get("top_p", 1.0))
             self.stats["requests"] += 1

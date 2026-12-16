@@ -510,7 +510,10 @@ class AgentService:
         msgs = [{"role": "system", "content": tools_spec.SYSTEM}, {"role": "user", "content": prompt + note}]
         with self.enc_lock:
             ids = self._ids_of(msgs, True)
-            pre = self._ids_of(msgs[:1], False)
+            try:
+                pre = self._ids_of(msgs[:1], False)
+            except Exception:  # noqa: BLE001 - a template that needs a user turn (Qwen3.5): no shared-prefix checkpoint
+                pre = []
         prefix_len = len(pre) if ids[:len(pre)] == pre else 0
         t.prompt_tokens = len(ids)
         t.ids = ids

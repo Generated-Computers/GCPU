@@ -39,6 +39,7 @@ CORE = os.path.join(os.path.dirname(SBX), "core")
 for _p in (HERE, SBX_PY, CORE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+import model_tok  # noqa: E402
 
 
 def log(**kw):
@@ -73,11 +74,13 @@ def _pdeathsig(sig):
 def boot_args(a):
     adapter = a.adapter
     if adapter == "auto":
-        adapter = "vllm32" if "qwen4" in os.path.basename(a.model.rstrip("/")).lower() else "vllm"
-    spec = ["--spec-mtp", str(a.spec_mtp)] if (adapter == "vllm32" and a.spec_mtp > 0) else []
+        adapter = model_tok.adapter_for(a.model)
+    mtp = a.spec_mtp if a.spec_mtp is not None else 3 if "qwen4" in model_tok.model_type(a.model) else 0
+    spec = ["--spec-mtp", str(mtp)] if (adapter == "vllm32" and mtp > 0) else []
     return ["--adapter", adapter, "--dtype", "bfloat16", "--slots", str(a.agents + a.api_slots),
             "--max-model-len", str(a.max_model_len), "--decode-buckets", a.decode_buckets, "--gpu-mem", str(a.gpu_mem),
             "--agentd", str(a.agents)] + spec + (["--agentd-gpu-only"] if a.gpu_only else []) + \
+        (["--agentd-tok", a.agent_tok] if a.agents and a.agent_tok else []) + \
         (["--agentd-python", a.python] if a.python else []) + (["--agentd-py-cubin", a.py_cubin] if a.py_cubin else []) + \
         shlex.split(a.boot_extra)
 
@@ -101,6 +104,31 @@ def boot_engine(a, shm, log_dir, keep=False, timeout_s=1800):
         time.sleep(1)
     p.kill()
     raise RuntimeError("boot timed out")
+
+
+def plan_agents(a):
+    """Decide before loading the model whether agents can run. Returns the reason if not (a.agents becomes 0)."""
+    a.agent_tok, why = None, None
+    if a.attach:                                       # what the running engine was booted with
+        try:
+            with open("/dev/shm/%s.info.json" % a.attach) as f:
+                why = None if json.load(f).get("agentd") else "the attached engine was booted without them"
+        except (OSError, ValueError):
+            pass
+    elif not a.agents:
+        why = "it was started with --agents 0"
+    if why is None:
+        try:
+            if a.attach:
+                model_tok.check_agents(a.model)
+            else:
+                a.agent_tok = model_tok.agent_table(a.model, log=lambda m: log(event="tokenizer_tables", msg=m))
+        except model_tok.Unsupported as ex:
+            why = "the GPU agent runtime does not support this model (%s)" % ex
+            log(event="warn", msg="agents are off, serving the chat API only: " + why)
+    if why:
+        a.agents = 0
+    return why
 
 
 def find_boot_pid(shm):
@@ -131,6 +159,7 @@ class Runtime:
         self.t_ready = None
         self.lane = None
         self.agents = None
+        self.agents_off = None           # why there are no agents (None: there are)
         self.jail_restarts = 0
         self._down = False
 
@@ -159,7 +188,7 @@ class Runtime:
             time.sleep(0.2)
         self.t_ready = time.time()
         self.cpu0["boot"] = cpu_s(self.boot_pid)
-        if not a.no_jail_worker and not a.gpu_only:     # GPU-only: there is no host jail at all
+        if a.agents and not a.no_jail_worker and not a.gpu_only:     # GPU-only: there is no host jail at all
             self._spawn_jail()
             threading.Thread(target=self._supervise_jail, name="jail-supervisor", daemon=True).start()
 
@@ -309,6 +338,9 @@ def create_app(rt, chat, agents, model_name, auth=None):
     def err(code, msg, etype="invalid_request_error"):
         return JSONResponse({"error": {"message": msg, "type": etype, "code": code}}, status_code=code)
 
+    def no_agents():
+        return err(501, "agents are not available on this server: " + rt.agents_off, "agents_unavailable")
+
     def who(req: Request):
         return auth.authenticate(req.headers.get("authorization"), req.headers.get("x-api-key"))
 
@@ -321,7 +353,7 @@ def create_app(rt, chat, agents, model_name, auth=None):
 
     @app.get("/health")
     async def health():
-        return {"ok": True, "auth_enabled": auth.enabled}
+        return {"ok": True, "auth_enabled": auth.enabled, "agents": agents is not None}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):
@@ -354,6 +386,8 @@ def create_app(rt, chat, agents, model_name, auth=None):
         p = who(request)
         if p is None:
             return err(401, "missing or invalid API key", "authentication_error")
+        if agents is None:
+            return no_agents()
         loop = asyncio.get_running_loop()
         try:
             body = await request.json()
@@ -382,11 +416,11 @@ def create_app(rt, chat, agents, model_name, auth=None):
         p = who(request)
         if p is None:
             return err(401, "missing or invalid API key", "authentication_error")
-        return {"data": [t.summary(full=False) for t in agents.tasks.values() if auth.check_owner(p, t.owner)]}
+        return {"data": [t.summary(full=False) for t in (agents.tasks.values() if agents else ()) if auth.check_owner(p, t.owner)]}
 
     def get_task(tid, principal):
         try:
-            t = agents.tasks.get(int(tid))
+            t = agents.tasks.get(int(tid)) if agents else None
         except ValueError:
             return None
         if t is None or not auth.check_owner(principal, t.owner):
@@ -477,27 +511,29 @@ def create_app(rt, chat, agents, model_name, auth=None):
     async def gstats(request: Request):
         if who(request) is None:
             return err(401, "missing or invalid API key", "authentication_error")
-        return dict(cpu=rt.cpu(), engine=chat.lane.c.stats(), agentd=agents.cl.r.stats(), api=chat.stats,
-                    api_active=chat.lane.active(), tasks=len(agents.tasks))
+        return dict(cpu=rt.cpu(), engine=chat.lane.c.stats(), agentd=agents.cl.r.stats() if agents else None,
+                    agents_off=rt.agents_off, api=chat.stats, api_active=chat.lane.active(),
+                    tasks=len(agents.tasks) if agents else 0)
 
     return app
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", required=True, help="model directory (FP8 view); its tokenizer-compat/ is used")
+    ap.add_argument("--model", required=True, help="model directory: a Qwen4 FP8 view or a standard Hugging Face model. "
+                    "Agents need the Qwen3.5/Qwen4 tokens and tool-call format; other models serve the chat API only")
     ap.add_argument("--gpu", default="0")
     ap.add_argument("--port", type=int, default=8811)
-    ap.add_argument("--agents", type=int, default=8, help="agentd agent slots")
+    ap.add_argument("--agents", type=int, default=8, help="agentd agent slots (0: chat API only)")
     ap.add_argument("--api-slots", type=int, default=4, help="engine slots for the OpenAI API (on top of --agents)")
     ap.add_argument("--max-model-len", type=int, default=32768)
     ap.add_argument("--decode-buckets", default="1,2,4,8")
     ap.add_argument("--gpu-mem", type=float, default=0.80)
     ap.add_argument("--adapter", default="auto", choices=["auto", "vllm", "vllm32"],
-                    help="engine adapter: auto (vllm32 for qwen4, vllm for standard HF models like Qwen3/Llama)")
+                    help="engine adapter: auto (vllm32 for Qwen3.5 and Qwen4, vllm for standard HF models like Qwen3/Llama)")
     ap.add_argument("--api-keys", default=os.environ.get("GCPU_API_KEYS"),
                     help="enable Bearer API key auth & per-tenant isolation ('tenant:key,...' or JSON file)")
-    ap.add_argument("--spec-mtp", type=int, default=3)
+    ap.add_argument("--spec-mtp", type=int, default=None, help="MTP speculation depth (default: 3 for Qwen4, else 0)")
     ap.add_argument("--boot-extra", default="", help="more gcpu_core.boot arguments")
     ap.add_argument("--shm", default=None, help="engine region name (default gcpu_fe_<port>); agentd: <shm>-agentd")
     ap.add_argument("--attach", default=None, metavar="SHM", help="use an engine already booted with --shm SHM")
@@ -535,6 +571,7 @@ def main(argv=None):
     a.log_dir = a.log_dir or os.path.join(tempfile.gettempdir(), "gcpu_serve-" + tag)
     a.work_dir = a.work_dir or os.path.join(a.log_dir, "work")
 
+    agents_off = plan_agents(a)
     if a.boot_only:
         os.makedirs(a.log_dir, exist_ok=True)
         p, ready = boot_engine(a, tag, a.log_dir, keep=True)
@@ -547,35 +584,37 @@ def main(argv=None):
     # so the cleanup below always runs
     signal.signal(signal.SIGTERM, _exit)
     rt = Runtime(a)
+    rt.agents_off = agents_off
     server = None
     try:
         rt.start()
         from transformers import AutoTokenizer
         from openai_api import ChatService, EngineLane
         from agent_api import AgentService
-        tokdir = os.path.join(a.model, "tokenizer-compat")
+        tokdir = model_tok.tokenizer_dir(a.model)
         tok_dec = AutoTokenizer.from_pretrained(tokdir)
         tok_enc = None
         if a.encoder == "official":
-            # the model's own Qwen4 chat encoder: message text is encoded with allow_special=False, so text can never
+            # the model's own chat encoder. For Qwen4, message text is encoded with allow_special=False, so text can never
             # become a control token (the Jinja template in tokenizer-compat has no such protection); same ids otherwise
             try:
                 tok_enc = AutoTokenizer.from_pretrained(a.model, trust_remote_code=True)
             except Exception as ex:  # noqa: BLE001
-                log(event="warn", msg="official Qwen4 encoder unavailable (%r); using the tokenizer-compat template" % ex)
+                log(event="warn", msg="the model's own encoder is unavailable (%r); using %s" % (ex, tokdir))
         if tok_enc is None:
             tok_enc = AutoTokenizer.from_pretrained(tokdir)
         log(event="tokenizer", encoder=type(tok_enc).__name__, decoder=type(tok_dec).__name__)
         enc_lock = threading.Lock()
         rt.lane = EngineLane(rt.shm)
-        rt.agents = AgentService(rt.agd, tok_enc, enc_lock, rt.lane, a.work_dir, max_new=a.agent_max_new, profile=a.profile)
+        if rt.agents_off is None:
+            rt.agents = AgentService(rt.agd, tok_enc, enc_lock, rt.lane, a.work_dir, max_new=a.agent_max_new, profile=a.profile)
         name = a.served_model_name or os.path.basename(a.model.rstrip("/"))
         import uvicorn
 
         async def _serve():
             from auth import AuthRegistry
             auth = AuthRegistry(a.api_keys)
-            chat = ChatService(rt.lane, tok_enc, tok_dec, enc_lock, name, a.max_model_len, asyncio.Semaphore(a.api_slots),
+            chat = ChatService(rt.lane, tok_enc, tok_dec, model_tok.ChatTokens(tok_dec, tokdir), enc_lock, name, a.max_model_len, asyncio.Semaphore(a.api_slots),
                                default_thinking=a.thinking, default_max_tokens=a.default_max_tokens)
             app = create_app(rt, chat, rt.agents, name, auth=auth)
             url = "http://127.0.0.1:%d" % a.port
@@ -595,7 +634,8 @@ def main(argv=None):
                                                    timeout_keep_alive=30, timeout_graceful_shutdown=5))
             rt.mark_serving()
             log(event="serving", url="http://127.0.0.1:%d" % a.port, model=name, shm=rt.shm, agentd=rt.agd,
-                lane=rt.lane.c.lane, agentd_lane=rt.agents.cl.r.g32("lane"))
+                lane=rt.lane.c.lane, agentd_lane=rt.agents.cl.r.g32("lane") if rt.agents else None,
+                agents_off=rt.agents_off)
             await server.serve()
         asyncio.run(_serve())
     finally:

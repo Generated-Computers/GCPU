@@ -17,6 +17,7 @@ Output (one binary file, little-endian):
   byte_id u32[256]          byte -> base token id
 """
 import json
+import os
 import struct
 import sys
 
@@ -37,7 +38,7 @@ def bytes_to_unicode():
     return dict(zip(bs, map(chr, cs)))
 
 
-def probe_classes(tk):
+def probe_classes(tk, cps=range(0x110000)):
     pre = tk.pre_tokenizer
     cls = np.full(0x110000, OTHER, np.uint8)
     b2u = bytes_to_unicode()
@@ -46,7 +47,7 @@ def probe_classes(tk):
     def pt(s):   # pieces as text (undo the byte-level mapping)
         return [bytes(u2b[ch] for ch in p).decode("utf-8") for p, _ in pre.pre_tokenize_str(s)]
 
-    for cp in range(0x110000):
+    for cp in cps:
         if 0xD800 <= cp <= 0xDFFF:
             continue
         c = chr(cp)
@@ -86,23 +87,58 @@ def mix64(k):
     return k
 
 
+def token_bytes(j):
+    """tokenizer.json -> the raw bytes of every token id."""
+    u2b = {v: k for k, v in bytes_to_unicode().items()}
+    vocab = j["model"]["vocab"]
+    tokb = [b""] * (max([max(vocab.values())] + [a["id"] for a in j["added_tokens"]]) + 1)
+    for s, i in vocab.items():
+        tokb[i] = bytes(u2b[ch] for ch in s)
+    for a in j["added_tokens"]:
+        tokb[a["id"]] = a["content"].encode()
+    return tokb
+
+
+def matches(table, tok_json):
+    """Were these tables built from this tokenizer? Compares every token's bytes, the merges and a sample of the
+    character classes."""
+    from tokenizers import Tokenizer
+    j = json.load(open(tok_json, encoding="utf-8"))
+    b = np.memmap(table, np.uint8, "r")
+    if len(b) < 32:
+        return False
+    magic, ver, V, nm, cap, vcap, nbytes, _ = struct.unpack("<8I", b[:32].tobytes())
+    at = 32 + 0x110000 + 4 * (V + 1)
+    tail = at + nbytes + (-(at + nbytes)) % 8
+    if magic != 0x54584253 or ver != 1 or len(b) != tail + 16 * (cap + vcap) + 4 * 256:
+        return False
+    tokb, merges, vocab = token_bytes(j), j["model"]["merges"], j["model"]["vocab"]
+    off = np.zeros(len(tokb) + 1, np.uint32)
+    np.cumsum([len(x) for x in tokb], out=off[1:])
+    if V != len(tokb) or nm != len(merges) or b[at - 4 * (V + 1):at].tobytes() != off.tobytes() \
+            or b[at:at + nbytes].tobytes() != b"".join(tokb):
+        return False
+    mh = np.frombuffer(b[tail:tail + 16 * cap].tobytes(), dtype=[("k", "<u8"), ("rank", "<u4"), ("id", "<u4")])
+    mh = np.sort(mh[mh["k"] != 0], order="rank")
+    pairs = [mg.split(" ") if isinstance(mg, str) else mg for mg in merges]
+    keys = np.array([((vocab[x] << 32) | vocab[y]) + 1 for x, y in pairs], np.uint64)
+    if len(mh) != nm or not np.array_equal(mh["k"], keys):
+        return False
+    cps = [c for c in list(range(0x500)) + list(range(0x500, 0x110000, 601)) if not 0xD800 <= c <= 0xDFFF]
+    got = probe_classes(Tokenizer.from_file(tok_json), cps)
+    return bool(np.array_equal(b[32:32 + 0x110000][cps], got[cps]))
+
+
 def main(tok_json, out):
     from tokenizers import Tokenizer
     tk = Tokenizer.from_file(tok_json)
-    j = json.load(open(tok_json))
+    j = json.load(open(tok_json, encoding="utf-8"))
     m = j["model"]
     assert m["type"] == "BPE" and m.get("ignore_merges") in (True, False)
     b2u = bytes_to_unicode()
-    u2b = {v: k for k, v in b2u.items()}
     vocab = m["vocab"]
-    V = max(vocab.values()) + 1
-    for a in j["added_tokens"]:
-        V = max(V, a["id"] + 1)
-    tokb = [b""] * V
-    for s, i in vocab.items():
-        tokb[i] = bytes(u2b[ch] for ch in s)
-    for a in j["added_tokens"]:   # special tokens: bytes for detokenization only (never produced by encode)
-        tokb[a["id"]] = a["content"].encode()
+    tokb = token_bytes(j)         # special tokens: bytes for detokenization only (never produced by encode)
+    V = len(tokb)
     off = np.zeros(V + 1, np.uint32)
     for i, b in enumerate(tokb):
         off[i + 1] = off[i] + len(b)
@@ -136,7 +172,8 @@ def main(tok_json, out):
     print("probing character classes ...", flush=True)
     cls = probe_classes(tk)
     print("classes:", np.bincount(cls, minlength=5).tolist(), "(LM, N, WS, NL, OTHER)")
-    with open(out, "wb") as f:
+    tmp = "%s.%d.tmp" % (out, os.getpid())
+    with open(tmp, "wb") as f:
         f.write(struct.pack("<8I", 0x54584253, 1, V, nm, cap, vcap, len(allb), 5))
         f.write(cls.tobytes())
         f.write(off.tobytes())
@@ -146,6 +183,7 @@ def main(tok_json, out):
         f.write(mh.tobytes())
         f.write(vh.tobytes())
         f.write(byte_id.tobytes())
+    os.replace(tmp, out)
     print("wrote", out, "vocab", V, "merges", nm, "ignore_merges", m.get("ignore_merges"))
 
 

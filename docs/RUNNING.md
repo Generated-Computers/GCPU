@@ -24,6 +24,10 @@ Options worth knowing:
   - The 120-agent demo used `--agents 128 --spec-mtp 0 --gpu-mem 0.75 --decode-buckets 1,2,4,8,16,32,64` with
     that `--boot-extra`.
 - `--spec-mtp 3`: on by default (faster single-agent decoding). Turn it off with 0 for 100+ agents.
+- Other models: `--model` takes a directory or a Hugging Face name. The GPU agents work on the model's token ids, so they
+  need the tokens and tool-call format of Qwen3.5 and Qwen4; the server builds and checks their tokenizer tables at the
+  first start. With any other model it serves the chat API only: it logs why, `/health` shows `"agents": false`, and
+  `POST /v1/agent/tasks` returns 501.
 - Stop with Ctrl-C, or `kill <pid of gcpu_serve.py>`. It shuts the engine down and removes its /dev/shm files.
 
 ## 2. Watch it: the console

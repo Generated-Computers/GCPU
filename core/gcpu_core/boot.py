@@ -101,7 +101,7 @@ def main(argv=None):
                     help="agentd: launch its kernel on its own stream after the engine, instead of making it a node of the "
                          "engine's resident graph (the default: one launch starts the whole system)")
     ap.add_argument("--agentd-fold", action="store_true", help=argparse.SUPPRESS)   # the default now; kept for old scripts
-    ap.add_argument("--agentd-tok", default=None, help="agentd: tokenizer tables (sandbox/data/qwen4.sbxt)")
+    ap.add_argument("--agentd-tok", default=None, help="agentd: GPU tokenizer tables (default: found or built for the model in sandbox/data)")
     ap.add_argument("--agentd-workers", type=int, default=0,
                     help="agentd: worker blocks that run agents in parallel (default: AGENTD_WORKERS or 4)")
     ap.add_argument("--agentd-data-mib", type=int, default=64, help="agentd: VRAM file data per agent (MiB)")
@@ -140,6 +140,14 @@ def main(argv=None):
         raise SystemExit("choose one: --spec-ngram, --spec-draft or --spec-mtp")
     if a.spec_mtp and a.adapter != "vllm32":
         raise SystemExit("--spec-mtp needs the vllm32 adapter")
+    agent_tok = None
+    if a.agentd and a.rank == 0:            # before the weights: agents on another model's tokenizer would read garbage
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "sandbox", "py"))
+        import model_tok
+        try:
+            agent_tok = model_tok.agent_table(a.model, a.agentd_tok, log=lambda m: print(m, file=sys.stderr, flush=True))
+        except model_tok.Unsupported as ex:
+            raise SystemExit("--agentd: the GPU agent runtime does not support this model: %s" % ex)
 
     t0 = time.time()
     followers = []
@@ -246,7 +254,7 @@ def main(argv=None):
         eng.L.gcpu_engine_shm.argtypes = [_ct.c_void_p]
         eng.L.gcpu_engine_dshm.restype = _ct.c_void_p
         eng.L.gcpu_engine_dshm.argtypes = [_ct.c_void_p]
-        tokp = a.agentd_tok or os.path.join(os.path.dirname(sbx), "data", "qwen4.sbxt")
+        tokp = agent_tok
         # allocations and copies first: once the resident loop runs, they would wait for an idle device
         if a.agentd_workers:
             os.environ["AGENTD_WORKERS"] = str(a.agentd_workers)

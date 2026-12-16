@@ -184,8 +184,13 @@ with GcpuSandbox("http://127.0.0.1:8820", api_key="sk-acme", encrypted=True) as 
 ## Run the whole computer
 
 To run the model and the agent OS together on the GPU, see [docs/QWEN4_SETUP.md](docs/QWEN4_SETUP.md) and
-[docs/RUNNING.md](docs/RUNNING.md). Standard Hugging Face models (`Qwen/Qwen3-8B`, `meta-llama/Llama-3.1-8B-Instruct`, …)
-work with `--adapter auto`, which is the default.
+[docs/RUNNING.md](docs/RUNNING.md). The server picks the engine settings for the
+model (`--adapter auto`, the default):
+
+| Model | Chat API | GPU agents |
+|---|---|---|
+| Qwen4, Qwen3.5 (tested: Qwen4-35B-A3B FP8, Qwen3.5-4B) | yes | yes |
+| Standard Hugging Face models with a chat template (tested: `Qwen/Qwen3-8B`, `Qwen/Qwen2.5-7B-Instruct`) | yes | not yet: the server starts without them |
 
 ```bash
 make -j4 && make tokenizer MODEL=~/qwen4-fp8-view

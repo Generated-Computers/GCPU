@@ -10,6 +10,8 @@ echo "== PowerShell subset, unit cases"
 $PY sandbox/tests/ps_test.py
 echo "== Agent API K-way GPU branching + verify_cmd"
 $PY sandbox/tests/test_branch_api_unit.py
+echo "== chat tokens, tool-call formats"
+$PY sandbox/tests/test_model_tok.py
 if [ -f core/gcpu_core/libgcpu_core.so ]; then
   echo "== engine ABI layout (C vs Python mirror)"
   $PY core/tests/test_abi.py
