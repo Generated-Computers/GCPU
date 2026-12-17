@@ -8,6 +8,7 @@ The adapter contract (boot time only):
     mixed_rows                     rows a MIXED graph can take (1: the library cannot pack several sequences)
 """
 import ctypes
+import os
 
 import torch
 
@@ -116,6 +117,19 @@ class ABIBuffers:
         return p
 
 
+_MEMCPY_FIX = None
+if os.environ.get("GCPU_MEMCPY_KERNEL_ONLY"):
+    # WDDS/WSL drivers segfault in cudaGraphInstantiate when captured graphs embedded under a conditional
+    # graph node contain MEMCPY nodes; rewrite them as equivalent copy-kernel nodes (kernel-only children).
+    try:
+        _MEMCPY_FIX = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "memcpy_fix.so"))
+        # Require the signed return convention. A cached v1 binary reports failures as successes.
+        _MEMCPY_FIX.convert_memcpy_nodes_v2.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        _MEMCPY_FIX.convert_memcpy_nodes_v2.restype = ctypes.c_int
+    except (OSError, AttributeError) as e:
+        raise RuntimeError(f"Rebuild memcpy_fix.so with make blackwell-memcpy ({e})") from e
+
+
 def capture_raw(step, stream, pool, keep):
     """Run step() once (warm-up), then capture it and return the raw cudaGraph_t as an int.
 
@@ -136,6 +150,12 @@ def capture_raw(step, stream, pool, keep):
     torch.cuda.synchronize()
     if rc1 or rc2 or not raw.value:
         raise RuntimeError(f"capture handoff failed: {rc1}, {rc2}")
+    if _MEMCPY_FIX is not None:
+        rc = _MEMCPY_FIX.convert_memcpy_nodes_v2(raw, 0)
+        if rc < 0:
+            # A failed rewrite can leave missing edges. Never instantiate or replay that graph.
+            cleanup = _cu().cuGraphDestroy(raw)
+            raise RuntimeError(f"memcpy conversion failed (rc={rc}, graph destroy rc={cleanup})")
     keep.append(g)                                              # keeps the graph's private memory alive
     return raw.value
 
