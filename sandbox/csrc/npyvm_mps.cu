@@ -200,7 +200,7 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
             }
             const uint64_t e = *(volatile uint64_t *)&bj->t_end;          // the caller ends the call early (task cancelled)
             if (e && e < t) {
-                *(volatile uint64_t *)P.deadline = 1;
+                asm volatile("st.release.gpu.u64 [%0], %1;" :: "l"(P.deadline), "l"(1ull) : "memory");
                 if (e + P.grace_ns < limit) limit = e + P.grace_ns;
             }
             if (ld_acq_gpu(P.quit)) return;                              // (the next worker runs this call again)
@@ -521,8 +521,13 @@ int main(int argc, char **argv) {
     mps_proxy_kernel<<<1, nslots, 0, (cudaStream_t)proxy_st>>>(dps, nslots);
     if (cudaGetLastError() != cudaSuccess) { fprintf(stderr, "npyvm-mps: proxy launch failed\n"); return 1; }
     // Every call that ends abnormally (a crash, os._exit(), the time limit) uses up one of gcpu_serve's threads. When they are
-    // used up, the kernel ends and is started again; a thread per slot sleeps until then.
-    const uint32_t kThreads = 64;
+    // used up, the kernel ends and is started again; a thread per slot sleeps until then. Pick the largest block size that still
+    // leaves room for all slots plus the proxy kernel on our SMs (more threads -> faster snapshot restore and more retries).
+    int sms = 0, maxt = 64;
+    cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 0);
+    cuFuncGetAttribute(&maxt, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, mods[0].serve);
+    uint32_t kThreads = (nslots + 1 <= (uint32_t)sms) ? 256u : (nslots + 1 <= (uint32_t)sms * 2u) ? 128u : 64u;
+    if (maxt > 0 && kThreads > (uint32_t)maxt) kThreads = (uint32_t)maxt;
     auto launch = [&](uint32_t k) {
         void *args[] = {&mods[k].slot};
         return cuLaunchKernel(mods[k].serve, 1, 1, 1, kThreads, 1, 1, 0, serve_st[k], args, nullptr);
@@ -546,11 +551,10 @@ int main(int argc, char **argv) {
             }
         });
 
-    int sms = 0; cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 0);
     size_t fr = 0, tot = 0; cuMemGetInfo(&fr, &tot);
     const char *pct = getenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE");
-    printf("NPYVM_MPS_READY pid=%d slots=%u pct=%s sms=%d stack=%zu vram_used_mib=%.0f\n",
-           (int)getpid(), nslots, pct ? pct : "default", sms, npy_stack, (tot - fr) / 1048576.0);
+    printf("NPYVM_MPS_READY pid=%d slots=%u pct=%s sms=%d threads=%u stack=%zu vram_used_mib=%.0f\n",
+           (int)getpid(), nslots, pct ? pct : "default", sms, kThreads, npy_stack, (tot - fr) / 1048576.0);
     fflush(stdout);
     if (write(evfd, "R", 1) < 0) {}
 

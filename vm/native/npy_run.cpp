@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
     std::vector<char> img = slurp(cubin);
     double tl = now();
     CUmodule mod; CK(cuModuleLoadData(&mod, img.data()));
-    const uint32_t ram_size = ram_mib << 20;
+    const uint32_t ram_size = ((ram_mib + 1) & ~1u) << 20;
     CUdeviceptr ram; CK(npy_window(&ram, ram_size, dev));
     if (!npy_set_limits(mod, stack, ram)) { fprintf(stderr, "npy_run: the cubin is of another version\n"); return 3; }
     CUfunction fn; CK(cuModuleGetFunction(&fn, mod, "gcpu_entry"));

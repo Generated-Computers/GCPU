@@ -496,7 +496,8 @@
 +static inline int
 +bc_put(void *p)
 +{
-+    if (!bc_pool[((uintptr_t)p >> POOL_BITS) & (sizeof bc_pool - 1)] || !bc_on) {
++    const unsigned int off = (unsigned int)(uintptr_t)p;
++    if (off >= (1u << 29) || !bc_pool[off >> POOL_BITS] || !bc_on) {
 +        return 0;
 +    }
 +    const unsigned int i = POOL_ADDR(p)->szidx & (NB_SMALL_SIZE_CLASSES - 1), n = bc_n[i];
@@ -512,9 +513,12 @@
 +bc_mark(OMState *state, struct arena_object *ao, int used)
 +{
 +    if (state == &_PyInterpreterState_Main()->obmalloc) {
-+        const uintptr_t a = (uintptr_t)_Py_ALIGN_UP(ao->address, POOL_SIZE);
++        const unsigned int a = (unsigned int)(uintptr_t)_Py_ALIGN_UP(ao->address, POOL_SIZE);
 +        for (uint i = 0; i < ao->ntotalpools; i++) {
-+            bc_pool[((a >> POOL_BITS) + i) & (sizeof bc_pool - 1)] = (unsigned char)used;
++            const unsigned int pi = (a >> POOL_BITS) + i;
++            if (pi < sizeof bc_pool) {
++                bc_pool[pi] = (unsigned char)used;
++            }
 +        }
 +    }
 +}

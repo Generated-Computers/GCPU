@@ -236,7 +236,7 @@ extern "C" long __gcpu_syscall(long n, long a, long b_, long c, long d, long e, 
         break;
     }
     case lx::NR_munmap: {
-        if ((uintptr_t)a < (uintptr_t)h.ram || (uintptr_t)a >= (uintptr_t)h.ram + h.ram_size) { r = -22; break; }
+        if ((uintptr_t)a < (uintptr_t)h.ram || (uintptr_t)a >= (uintptr_t)h.ram + h.ram_size || (unsigned long)b_ > 0xfffffffful) { r = -22; break; }
         r = lx_call(h, N, (uint32_t)((uintptr_t)a - (uintptr_t)h.ram), (uint32_t)b_);
         break;
     }
@@ -310,8 +310,8 @@ static void stop_call(NCtl &c) {
 static void watch_entry() {
     NCtl &c = gcpu_ctl;
     while (!__atomic_load_n(&c.left, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gcpu_fault, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gcpu_stack_over, __ATOMIC_ACQUIRE)) {
-        if (gt_ns() > c.deadline) stop_call(c);
-        asm volatile("nanosleep.u32 %0;" :: "r"(100000));
+        if (gt_ns() > __atomic_load_n(&c.deadline, __ATOMIC_ACQUIRE)) stop_call(c);
+        asm volatile("nanosleep.u32 %0;" :: "r"(100000) : "memory");
     }
 }
 extern "C" [[clang::nvptx_kernel]] void gcpu_entry() {
@@ -321,7 +321,7 @@ extern "C" [[clang::nvptx_kernel]] void gcpu_entry() {
     uint32_t sp; asm volatile("stacksave.u32 %0;" : "=r"(sp));
     if (sp > GCPU_STACK_TOP || sp < GCPU_STACK_TOP - 4096) { c.state = 5; c.left = 1; return; }      // another layout: the guards would not work
     if ((uint32_t)(uint64_t)c.ram || (uint32_t)((uint64_t)c.ram >> 32) != win_hi()) { c.state = 6; c.left = 1; return; }   // no window
-    c.state = 0; c.nsys = 0; c.sys_ns = 0; c.killed = 0; gcpu_fault = 0;
+    c.state = 0; c.nsys = 0; c.sys_ns = 0; c.killed = 0; gcpu_fault = 0; gcpu_stack_over = 0;
     if (c.op == 1) {
         load_image();
         dispatch(D_INIT_LIBC);
@@ -381,7 +381,7 @@ static void left(const char *m) {
     __atomic_store_n(&gcpu_ctl.exec_dead, 1u, __ATOMIC_RELEASE);
 }
 
-static inline void nsleep(uint32_t ns) { asm volatile("nanosleep.u32 %0;" :: "r"(ns)); }
+static inline void nsleep(uint32_t ns) { asm volatile("nanosleep.u32 %0;" :: "r"(ns) : "memory"); }
 static inline uint32_t ld_acq(const uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void st_rel(uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 static inline bool stopping(const PyCtl *c) {
@@ -413,19 +413,23 @@ extern "C" [[clang::nvptx_kernel]] void gcpu_serve(NSlot *S) {
                 if (stopping(c)) { st_rel(&S->stop_all, 1); st_rel(&S->go, r); return; }
                 nsleep(5000);
             }
-            S->arrived = 0; S->dead = 0; g.exec_dead = 0; gcpu_fault = 0;
+            S->arrived = 0; S->dead = 0; g.exec_dead = 0; gcpu_fault = 0; gcpu_stack_over = 0;
             st_rel(&S->go, r);
         } else {
             while (ld_acq(&S->go) < r) nsleep(20000);
             if (ld_acq(&S->stop_all)) return;
         }
-        // ---- restore the snapshot (threads ex .. nt-1), all of the RAM: a broken program can have written anywhere in it
+        // ---- restore the snapshot (threads ex .. nt-1), all of the RAM and the window's aliased margins: a broken program can have written anywhere in them
         const uint32_t me = t - ex, nw = nt - ex;
         const uint64_t tr = gt_ns();
         for (uint32_t i = me; i < lx::KSIZE / 16; i += nw) ((uint4v *)J->kmem)[i] = ((const uint4v *)S->snap_kmem)[i];
         for (uint32_t i = me; i < S->lo_end / 16; i += nw) ((uint4v *)J->ram)[i] = ((const uint4v *)S->snap_ram)[i];
         for (uint32_t i = S->lo_end / 16 + me; i < S->hi_start / 16; i += nw) ((uint4v *)J->ram)[i] = uint4v{0, 0, 0, 0};
         for (uint32_t i = S->hi_start / 16 + me; i < c->ram_size / 16; i += nw) ((uint4v *)J->ram)[i] = ((const uint4v *)S->snap_ram)[i];
+        uint4v *mar = (uint4v *)(J->ram - NPY_WIN_MARGIN);
+        for (uint32_t i = me; i < (uint32_t)(NPY_WIN_MARGIN / 16); i += nw) mar[i] = uint4v{0, 0, 0, 0};
+        uint4v *big = (uint4v *)(J->ram + (NPY_WIN_BYTES - NPY_WIN_BIG));
+        for (uint32_t i = me; i < (uint32_t)(NPY_WIN_BIG / 16); i += nw) big[i] = uint4v{0, 0, 0, 0};
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         __atomic_fetch_add(&S->arrived, 1u, __ATOMIC_ACQ_REL);
         if (t == ex) {
@@ -459,11 +463,12 @@ extern "C" [[clang::nvptx_kernel]] void gcpu_serve(NSlot *S) {
         while (ld_acq(&S->done) < r) {
             if (ld_acq(&g.exec_dead) == 1) {                  // the executor exited inside the call (exit / crash / kill)
                 if (t == ex + 1) { S->dead = 1; st_rel(&S->nexec, ex + 1); st_rel(&S->done, r); }
+                else nsleep(5000);
                 continue;
             }
             if (t == ex + 1 && ld_acq(&gcpu_stack_over)) { left("python3: killed: stack overflow (a recursion is too deep for this GPU system)\n"); continue; }
             if (t == ex + 1 && ld_acq(&gcpu_fault)) { left("Segmentation fault (python3 touched memory that is not its own)\n"); continue; }
-            if (t == ex + 1 && g.job && (gt_ns() > g.deadline || stopping(c))) {
+            if (t == ex + 1 && __atomic_load_n(&g.job, __ATOMIC_ACQUIRE) && (gt_ns() > __atomic_load_n(&g.deadline, __ATOMIC_ACQUIRE) || stopping(c))) {
                 stop_call(g);
             }
             nsleep(t == ex + 1 ? 100000 : 400000);

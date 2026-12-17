@@ -19,6 +19,7 @@ static constexpr uint32_t npy_stack_soft(uint32_t bytes) { return GCPU_STACK_TOP
 //         NPY_DATA_OFF   the program's variables; the heap (brk) starts behind them
 #define NPY_WIN_BYTES (1ull << 32)
 #define NPY_WIN_MARGIN (2ll << 20)
+#define NPY_WIN_BIG (8ull << 20)
 #define NPY_ENV_OFF 0x1000u
 #define NPY_USTACK_LO 0x10000u
 #define NPY_USTACK_SOFT 0x80000u       // below it: RecursionError (CPython: pyport.h)
@@ -37,7 +38,7 @@ static inline CUresult npy_window(CUdeviceptr *out, size_t ram, CUdevice dev) {
     pr.type = CU_MEM_ALLOCATION_TYPE_PINNED; pr.location.type = CU_MEM_LOCATION_TYPE_DEVICE; pr.location.id = dev;
     size_t gran = 0;
     NPY_TRY(cuMemGetAllocationGranularity(&gran, &pr, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
-    const size_t big = 32ull << 20, mar = (size_t)NPY_WIN_MARGIN;      // (a block can be mapped many times, but only as a whole)
+    const size_t big = (size_t)NPY_WIN_BIG, mar = (size_t)NPY_WIN_MARGIN;      // (a block can be mapped many times, but only as a whole)
     if (ram % mar || mar % gran || ram > NPY_WIN_BYTES) return CUDA_ERROR_INVALID_VALUE;
     CUdeviceptr va;
     NPY_TRY(cuMemAddressReserve(&va, 2 * NPY_WIN_BYTES + 2 * mar, 0, 0, 0));

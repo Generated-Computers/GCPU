@@ -100,13 +100,14 @@ struct Sandbox : PassInfoMixin<Sandbox> {
     unsigned nAccess = 0, nSafe = 0, nCheck = 0, nAlign = 0, nReuse = 0, nAlloca = 0, nUnsafe = 0, nLocal = 0, nFrames = 0, nSites = 0, nCopies = 0, nReports = 0;
     uint64_t maxFrame = 0; std::string maxFrameFn;
 
+    struct FrameInfo { uint64_t size; unsigned align; };
     struct FnState {
         Function *F;
         Value *hi32 = nullptr, *hi64 = nullptr;         // of the window, loaded at the function's entry
         BasicBlock *fault = nullptr, *full = nullptr;   // blocks that end the program: wrong address, second stack used up
         AllocaInst *wrong = nullptr;                    // not 0: an address was wrong (becomes a register)
         unsigned id;
-        std::map<Value *, uint64_t> frames;             // pointers known to be good: base -> size
+        std::map<Value *, FrameInfo> frames;            // pointers known to be good: base -> (size, align)
     };
 
     Constant *fnValue(Function *F) {
@@ -118,46 +119,49 @@ struct Sandbox : PassInfoMixin<Sandbox> {
 
     // ---------------------------------------------------------------- facts that hold whatever the program does
     // the largest value of an index, from its operations alone (no flags, attributes or metadata)
-    bool maxIndex(Value *V, uint64_t &mx) {
+    bool maxIndex(Value *V, uint64_t &mx, unsigned *tz = nullptr) {
         SimplifyQuery Q(*DL, /*TLI=*/nullptr, /*DT=*/nullptr, /*AC=*/nullptr, /*CXTI=*/nullptr, /*UseInstrInfo=*/false);
         KnownBits K = computeKnownBits(V, Q);
         if (K.isUnknown() || !K.isNonNegative()) return false;
         mx = K.getMaxValue().getLimitedValue();
+        if (tz) *tz = K.countMinTrailingZeros();
         return mx < (1ull << 31);
     }
-    // ptr = base + [lo, hi] with constants only, as far as the base is another value
-    bool gepRange(GEPOperator *G, int64_t &lo, int64_t &hi, bool constOnly) {
+    // ptr = base + [lo, hi] with constants only, as far as the base is another value; also tracks guaranteed offset alignment `al`
+    bool gepRange(GEPOperator *G, int64_t &lo, int64_t &hi, unsigned &al, bool constOnly) {
         for (gep_type_iterator T = gep_type_begin(G), E = gep_type_end(G); T != E; ++T) {
             Value *Idx = T.getOperand();
             if (StructType *S = T.getStructTypeOrNull()) {
                 int64_t o = DL->getStructLayout(S)->getElementOffset(cast<ConstantInt>(Idx)->getZExtValue());
-                lo += o; hi += o; continue;
+                lo += o; hi += o; al = std::min(al, lowBit(o)); continue;
             }
             int64_t sz = (int64_t)T.getSequentialElementStride(*DL).getFixedValue();
             if (auto *CI = dyn_cast<ConstantInt>(Idx)) {
                 if (CI->getValue().getSignificantBits() > 40 || sz > (1 << 24)) return false;
-                int64_t o = CI->getSExtValue() * sz; lo += o; hi += o; continue;
+                int64_t o = CI->getSExtValue() * sz; lo += o; hi += o; al = std::min(al, lowBit(o)); continue;
             }
-            uint64_t mx;
-            if (constOnly || !maxIndex(Idx, mx) || sz > (1 << 24)) return false;
+            uint64_t mx; unsigned tz = 0;
+            if (constOnly || !maxIndex(Idx, mx, &tz) || sz > (1 << 24)) return false;
             hi += (int64_t)mx * sz;
+            uint64_t step = tz < 4 ? ((uint64_t)sz << tz) : 16;
+            al = std::min(al, lowBit((int64_t)step));
         }
         return std::abs(lo) < (1ll << 40) && std::abs(hi) < (1ll << 40);
     }
     Value *stripConst(Value *P, int64_t &off) {
         off = 0;
         while (auto *G = dyn_cast<GEPOperator>(P)) {
-            int64_t lo = off, hi = off;
-            if (!gepRange(G, lo, hi, true)) break;
+            int64_t lo = off, hi = off; unsigned al = 16;
+            if (!gepRange(G, lo, hi, al, true)) break;
             off = lo; P = G->getPointerOperand();
         }
         return P;
     }
-    // an object of the program that P points into, for every value P can have; with the range of offsets
-    Value *object(Value *P, int64_t &lo, int64_t &hi) {
-        lo = hi = 0;
+    // an object of the program that P points into, for every value P can have; with the range of offsets and guaranteed offset alignment
+    Value *object(Value *P, int64_t &lo, int64_t &hi, unsigned &al) {
+        lo = hi = 0; al = 16;
         while (auto *G = dyn_cast<GEPOperator>(P)) {
-            if (!gepRange(G, lo, hi, false)) return nullptr;
+            if (!gepRange(G, lo, hi, al, false)) return nullptr;
             P = G->getPointerOperand();
         }
         return P;
@@ -207,48 +211,55 @@ struct Sandbox : PassInfoMixin<Sandbox> {
     }
 
     // How many bytes from P on do the uses of P touch, if they are nothing but direct accesses (also in functions that get P as
-    // an argument)? False: something else happens to the address. P is an object's address plus [lo, hi].
+    // an argument)? False: something else happens to the address. P is an object's address plus [lo, hi] with alignment `al`.
     using Calls = SmallVector<std::pair<CallBase *, unsigned>, 8>;
     static constexpr uint64_t NO = ~0ull;
-    bool direct(Value *P, int64_t lo, int64_t hi, uint64_t &need, Calls *calls) {
+    struct Need { uint64_t bytes = NO; unsigned align = 1; };
+    bool direct(Value *P, int64_t lo, int64_t hi, unsigned al, Need &need, Calls *calls) {
         for (Use &U : P->uses()) {
             auto *I = cast<Instruction>(U.getUser());
             if (auto *G = dyn_cast<GetElementPtrInst>(I)) {
-                int64_t l = lo, h = hi;
-                if (U.getOperandNo() != G->getPointerOperandIndex() || !gepRange(cast<GEPOperator>(G), l, h, false) || !direct(G, l, h, need, calls)) return false;
+                int64_t l = lo, h = hi; unsigned a2 = al;
+                if (U.getOperandNo() != G->getPointerOperandIndex() || !gepRange(cast<GEPOperator>(G), l, h, a2, false) || !direct(G, l, h, a2, need, calls)) return false;
                 continue;
             }
             if (auto *II = dyn_cast<IntrinsicInst>(I); II && II->isLifetimeStartOrEnd()) continue;
             if (isa<ICmpInst>(I)) continue;
             uint64_t n = NO;
+            unsigned reqA = 1;
             SmallVector<Acc, 4> as;
             accesses(I, as);
-            for (Acc &a : as) if (a.op == U.getOperandNo() && !a.len) n = a.size;
+            for (Acc &a : as) if (a.op == U.getOperandNo() && !a.len) { n = a.size; reqA = std::max(reqA, a.align); }
             if (auto *CB = dyn_cast<CallBase>(I); CB && n == NO && !isa<IntrinsicInst>(CB)) {
                 auto *G = dyn_cast<Function>(CB->getCalledOperand());
                 if (!G || !CB->isArgOperand(&U) || G->getFunctionType() != CB->getFunctionType()) return false;
-                n = paramNeed(G, CB->getArgOperandNo(&U));
+                Need pn = paramNeed(G, CB->getArgOperandNo(&U));
+                n = pn.bytes; reqA = pn.align;
                 if (n != NO && calls) calls->push_back({CB, CB->getArgOperandNo(&U)});
             }
-            if (n == NO || lo < 0) return false;
-            need = std::max(need, (uint64_t)hi + n);
+            if (n == NO || lo < 0 || al < reqA) return false;
+            need.bytes = std::max(need.bytes, (uint64_t)hi + n);
+            need.align = std::max(need.align, reqA);
         }
         return true;
     }
-    std::map<std::pair<Function *, unsigned>, uint64_t> needs;
-    uint64_t paramNeed(Function *G, unsigned k) {
-        if (G->isDeclaration() || isKernel(*G) || G->isVarArg() || G->getArg(k)->hasByValAttr() || G->getInstructionCount() > 3000) return NO;
+    std::map<std::pair<Function *, unsigned>, Need> needs;
+    Need paramNeed(Function *G, unsigned k) {
+        if (G->isDeclaration() || isKernel(*G) || G->isVarArg() || G->getArg(k)->hasByValAttr() || G->getInstructionCount() > 3000) return {NO, 1};
         auto it = needs.find({G, k});
         if (it != needs.end()) return it->second;
-        needs[{G, k}] = NO;                             // (recursion: no)
-        uint64_t n = 0;
-        if (direct(G->getArg(k), 0, 0, n, nullptr)) needs[{G, k}] = n;
+        needs[{G, k}] = {NO, 1};                        // (recursion: no)
+        Need n{0, 1};
+        if (direct(G->getArg(k), 0, 0, 16, n, nullptr)) needs[{G, k}] = n;
         return needs[{G, k}];
     }
-    bool isPrivate(Value *P, uint64_t size, Calls *calls = nullptr) { uint64_t n = 0; return direct(P, 0, 0, n, calls) && n <= size; }
+    bool isPrivate(Value *P, uint64_t size, unsigned align, Calls *calls = nullptr) {
+        Need n{0, 1};
+        return direct(P, 0, 0, align, n, calls) && n.bytes <= size && align >= n.align;
+    }
     // A function that gets the address of a private variable works with the thread's stack there, not with the window: such calls
     // go to a copy of the function.
-    std::map<Function *, std::map<unsigned, uint64_t>> privateArgs;            // of the copies: argument -> bytes
+    std::map<Function *, std::map<unsigned, FrameInfo>> privateArgs;           // of the copies: argument -> (bytes, align)
     std::set<Value *> stays;                                                   // variables that stay on the thread's stack
     void copies() {
         std::map<std::pair<Function *, std::vector<unsigned>>, Function *> made;
@@ -256,16 +267,16 @@ struct Sandbox : PassInfoMixin<Sandbox> {
         for (size_t f = 0; f < user.size(); f++) {                             // (the copies are added to `user`)
             Function *F = user[f];
             std::map<CallBase *, std::set<unsigned>> want;
-            auto take = [&](Value *P, uint64_t size) {
+            auto take = [&](Value *P, uint64_t size, unsigned align) {
                 Calls cs;
-                if (!isPrivate(P, size, &cs)) return;
+                if (!isPrivate(P, size, align, &cs)) return;
                 stays.insert(P);
                 for (auto &[CB, k] : cs) want[CB].insert(k);
             };
             for (Instruction &I : instructions(*F))
-                if (auto *A = dyn_cast<AllocaInst>(&I); A && A->isStaticAlloca()) take(A, A->getAllocationSize(*DL)->getFixedValue());
-            for (Argument &A : F->args()) if (A.hasByValAttr()) take(&A, DL->getTypeStoreSize(A.getParamByValType()).getFixedValue());
-            if (auto it = privateArgs.find(F); it != privateArgs.end()) for (auto &[k, n] : it->second) take(F->getArg(k), n);
+                if (auto *A = dyn_cast<AllocaInst>(&I); A && A->isStaticAlloca()) take(A, A->getAllocationSize(*DL)->getFixedValue(), lim(A->getAlign()));
+            for (Argument &A : F->args()) if (A.hasByValAttr()) take(&A, DL->getTypeStoreSize(A.getParamByValType()).getFixedValue(), lim(A.getParamAlign().valueOrOne()));
+            if (auto it = privateArgs.find(F); it != privateArgs.end()) for (auto &[k, fi] : it->second) take(F->getArg(k), fi.size, fi.align);
             for (auto &[CB, ks] : want) {
                 Function *G = CB->getCalledFunction();
                 Function *&N = made[{G, std::vector<unsigned>(ks.begin(), ks.end())}];
@@ -274,7 +285,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
                     N = CloneFunction(G, VM);
                     N->setName(G->getName() + ".private");
                     N->setLinkage(GlobalValue::InternalLinkage);
-                    for (unsigned k : ks) privateArgs[N][k] = paramNeed(G, k);
+                    for (unsigned k : ks) { Need pn = paramNeed(G, k); privateArgs[N][k] = {pn.bytes, pn.align}; }
                     user.push_back(N);
                 }
                 redirect.push_back({CB, N});
@@ -370,7 +381,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             if (!A.hasByValAttr()) continue;
             Type *T = A.getParamByValType();
             const uint64_t size = DL->getTypeStoreSize(T).getFixedValue();
-            S.frames[&A] = size;
+            S.frames[&A] = {size, lim(A.getParamAlign().valueOrOne())};
             if (stays.count(&A)) continue;
             IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
             AllocaInst *N = B.CreateAlloca(T, nullptr, A.getName() + ".copy");
@@ -379,7 +390,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             B.SetInsertPoint(cast<Instruction>(S.hi64)->getNextNode());
             B.CreateMemCpy(N, N->getAlign(), &A, A.getParamAlign().valueOrOne(), size);
         }
-        if (auto it = privateArgs.find(&F); it != privateArgs.end()) for (auto &[k, n] : it->second) S.frames[F.getArg(k)] = n;
+        if (auto it = privateArgs.find(&F); it != privateArgs.end()) for (auto &[k, fi] : it->second) S.frames[F.getArg(k)] = fi;
         SmallVector<AllocaInst *, 16> whole;            // variables of the whole function
         std::map<BasicBlock *, SmallVector<Local, 4>> local;      // of a part of one block
         for (Instruction &I : instructions(F)) {
@@ -389,7 +400,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             if (A->getAlign().value() > 16) die("alignment of a stack variable", A);
             nAlloca++;
             const uint64_t size = A->getAllocationSize(*DL)->getFixedValue();
-            if (stays.count(A)) { S.frames[A] = size; continue; }
+            if (stays.count(A)) { S.frames[A] = {size, lim(A->getAlign())}; continue; }
             nUnsafe++;
             Local L{A, nullptr, nullptr};
             if (inOneBlock(A, L)) { local[L.from->getParent()].push_back(L); nLocal++; } else whole.push_back(A);
@@ -458,7 +469,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
         Value *over = B.CreateICmpULT(old, ConstantInt::get(I32, NPY_USTACK_LO + total));
         splits.push_back({cast<Instruction>(B.CreateStore(nw, Usp)), over, true});
         Value *base = winPtr(S, B, nw);
-        S.frames[base] = total;
+        S.frames[base] = {total, 16};
         for (size_t k = 0; k < as.size(); k++) {
             as[k]->replaceAllUsesWith(offs[k] ? B.CreateConstGEP1_64(I8, base, offs[k]) : base);
             as[k]->eraseFromParent();
@@ -483,14 +494,15 @@ struct Sandbox : PassInfoMixin<Sandbox> {
         Value *P = a.I->getOperand(a.op);
         const unsigned as = P->getType()->getPointerAddressSpace();
         if (P == Usp || P == S.wrong) return;
-        int64_t lo, hi;
-        Value *O = object(P, lo, hi);
+        int64_t lo, hi; unsigned al = 16;
+        Value *O = object(P, lo, hi, al);
         if (as == 4 && O && isa<GlobalVariable>(O)) { nSafe++; return; }             // constant memory: reads of any offset are harmless
         IRBuilder<> B(a.I);
         if (as == 3) {                                                // shared memory: variables of fixed size, indexed (obmalloc.c)
             auto *G = dyn_cast<GlobalVariable>(getUnderlyingObject(P));
             const uint64_t size = G ? DL->getTypeAllocSize(G->getValueType()).getFixedValue() : 0;
-            if (O == G && G && lo >= 0 && (uint64_t)hi + a.size <= size) { nSafe++; return; }
+            const unsigned baseAl = G ? lim(G->getAlign().valueOrOne()) : 1;
+            if (O == G && G && lo >= 0 && (uint64_t)hi + a.size <= size && std::min(al, baseAl) >= a.align) { nSafe++; return; }
             if (!isPowerOf2_64(size) || a.len) die("an access to shared memory", a.I);
             Value *o = B.CreateAnd(B.CreateSub(B.CreatePtrToInt(P, I64), B.CreatePtrToInt(G, I64)), (size - 1) & ~(uint64_t)(a.size - 1));
             if (!isPowerOf2_64(a.size)) die("an access to shared memory", a.I);
@@ -499,10 +511,14 @@ struct Sandbox : PassInfoMixin<Sandbox> {
         }
         if (as != 0) die("an access to another address space", a.I);
         if (O && !a.len && lo >= 0) {
-            uint64_t size = 0;
-            if (auto *G = dyn_cast<GlobalVariable>(O)) size = DL->getTypeAllocSize(G->getValueType()).getFixedValue();
-            else if (auto it = S.frames.find(O); it != S.frames.end()) size = it->second;
-            if ((uint64_t)hi + a.size <= size) {
+            uint64_t size = 0; unsigned baseAl = 1;
+            if (auto *G = dyn_cast<GlobalVariable>(O)) {
+                size = DL->getTypeAllocSize(G->getValueType()).getFixedValue();
+                baseAl = (unsigned)std::min<uint64_t>(std::max<uint64_t>(DL->getPreferredAlign(G).value(), 8), 16);
+            } else if (auto it = S.frames.find(O); it != S.frames.end()) {
+                size = it->second.size; baseAl = it->second.align;
+            }
+            if ((uint64_t)hi + a.size <= size && std::min(al, baseAl) >= a.align) {
                 nSafe++;
                 if (!isa<AllocaInst, Argument>(O) && !isa<MemIntrinsic, CallBase>(a.I)) setAddr(a, P, B.CreateAddrSpaceCast(P, PointerType::get(*C, 1)), 0, B);
                 return;
@@ -632,18 +648,20 @@ struct Sandbox : PassInfoMixin<Sandbox> {
     // with CPython's 100,000 sites that takes hours and hundreds of GB.)
     struct Tramp { Function *F; FunctionType *T; AttributeList A; };
     std::vector<Tramp> tramps;
-    AttributeList abiAttrs(CallBase *CB) {
+    AttributeList abiAttrs(AttributeList L, unsigned nargs) {
         auto keep = [&](AttributeSet s) {
             AttrBuilder b(*C);
             for (auto k : {Attribute::SExt, Attribute::ZExt}) if (s.hasAttribute(k)) b.addAttribute(k);
             if (s.hasAttribute(Attribute::ByVal)) { b.addAttribute(s.getAttribute(Attribute::ByVal)); if (s.hasAttribute(Attribute::Alignment)) b.addAttribute(s.getAttribute(Attribute::Alignment)); }
+            if (s.hasAttribute(Attribute::StructRet)) b.addAttribute(s.getAttribute(Attribute::StructRet));
             return AttributeSet::get(*C, b);
         };
-        AttributeList L = CB->getAttributes();
         SmallVector<AttributeSet, 8> ps;
-        for (unsigned k = 0; k < CB->arg_size(); k++) ps.push_back(keep(L.getParamAttrs(k)));
+        for (unsigned k = 0; k < nargs; k++) ps.push_back(keep(L.getParamAttrs(k)));
         return AttributeList::get(*C, AttributeSet(), keep(L.getRetAttrs()), ps);
     }
+    AttributeList abiAttrs(CallBase *CB) { return abiAttrs(CB->getAttributes(), CB->arg_size()); }
+    AttributeList abiAttrs(Function *F) { return abiAttrs(F->getAttributes(), F->arg_size()); }
     void indirect(Function &F) {
         for (Instruction &I : make_early_inc_range(instructions(F))) {
             auto *CB = dyn_cast<CallBase>(&I);
@@ -676,15 +694,23 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             nSites++;
         }
     }
-    void trampolineBodies(GlobalVariable *Tab) {
-        for (auto &t : tramps) {
-            auto *E = BasicBlock::Create(*C, "", t.F), *Bad = BasicBlock::Create(*C, "bad", t.F), *Ok = BasicBlock::Create(*C, "ok", t.F);
+    void trampolineBodies(GlobalVariable *Tab, GlobalVariable *KindTab, unsigned kindBytes) {
+        Type *KT = kindBytes == 1 ? I8 : Type::getInt16Ty(*C);
+        for (size_t ti = 0; ti < tramps.size(); ti++) {
+            auto &t = tramps[ti];
+            auto *E = BasicBlock::Create(*C, "", t.F), *Chk = BasicBlock::Create(*C, "chk", t.F),
+                 *Bad = BasicBlock::Create(*C, "bad", t.F), *Ok = BasicBlock::Create(*C, "ok", t.F);
             IRBuilder<> B(E);
             Value *X = B.CreatePtrToInt(t.F->getArg(0), I64), *lo = B.CreateTrunc(X, I32);
             Value *bad = B.CreateICmpNE(B.CreateTrunc(B.CreateLShr(X, 32), I32), ConstantInt::get(I32, NPY_FN_HI));
             bad = B.CreateOr(bad, B.CreateICmpUGE(lo, ConstantInt::get(I32, fns.size() * 8)));
             bad = B.CreateOr(bad, B.CreateICmpNE(B.CreateAnd(lo, 7), ConstantInt::get(I32, 0)));
-            B.CreateCondBr(bad, Bad, Ok, MDBuilder(*C).createBranchWeights(1, 1u << 20));
+            B.CreateCondBr(bad, Bad, Chk, MDBuilder(*C).createBranchWeights(1, 1u << 20));
+            B.SetInsertPoint(Chk);
+            Value *idx = B.CreateZExt(B.CreateLShr(lo, 3), I64);
+            Value *offK = kindBytes == 1 ? idx : B.CreateShl(idx, 1);
+            Value *k = B.CreateAlignedLoad(KT, B.CreatePtrAdd(KindTab, offK), Align(kindBytes));
+            B.CreateCondBr(B.CreateICmpNE(k, ConstantInt::get(KT, ti)), Bad, Ok, MDBuilder(*C).createBranchWeights(1, 1u << 20));
             B.SetInsertPoint(Bad); faultCall(B, 1); B.CreateUnreachable();
             B.SetInsertPoint(Ok);
             Value *f = B.CreateAlignedLoad(Ptr, B.CreatePtrAdd(Tab, B.CreateZExt(lo, I64)), Align(8));
@@ -919,9 +945,26 @@ struct Sandbox : PassInfoMixin<Sandbox> {
         define("gcpu_rel_n", ConstantInt::get(I32, rel.size()));
         define("gcpu_data_end", ConstantInt::get(I32, dataEnd));
         std::vector<Constant *> fp(fns.begin(), fns.end());
-        if (fp.size() * 8 > 60000) die("too many functions for a table in constant memory");
+        const unsigned kindBytes = tramps.size() < 255 ? 1u : 2u;
+        if (tramps.size() >= 65535) die("too many indirect call signatures");
+        if (fp.size() * (8 + kindBytes) > 60000) die("too many functions for a table in constant memory");
         define("gcpu_fntab", ConstantArray::get(ArrayType::get(Ptr, fp.size()), fp), 8, 4);
-        trampolineBodies(M->getGlobalVariable("gcpu_fntab", true));
+        auto findKind = [&](Function *F) -> uint16_t {
+            FunctionType *T = F->getFunctionType();
+            AttributeList A = abiAttrs(F);
+            for (size_t ti = 0; ti < tramps.size(); ti++) if (tramps[ti].T == T && tramps[ti].A == A) return (uint16_t)ti;
+            return kindBytes == 1 ? 0xffu : 0xffffu;
+        };
+        if (kindBytes == 1) {
+            std::vector<uint8_t> fk; fk.reserve(fns.size());
+            for (Function *F : fns) fk.push_back((uint8_t)findKind(F));
+            define("gcpu_fnkind", ConstantDataArray::get(*C, ArrayRef<uint8_t>(fk)), 1, 4);
+        } else {
+            std::vector<uint16_t> fk; fk.reserve(fns.size());
+            for (Function *F : fns) fk.push_back(findKind(F));
+            define("gcpu_fnkind", ConstantDataArray::get(*C, ArrayRef<uint16_t>(fk)), 2, 4);
+        }
+        trampolineBodies(M->getGlobalVariable("gcpu_fntab", true), M->getGlobalVariable("gcpu_fnkind", true), kindBytes);
         for (Function *F : user) F->removeDeadConstantUsers();
         if (!MapFile.empty()) {
             std::error_code ec; raw_fd_ostream o(MapFile, ec);
