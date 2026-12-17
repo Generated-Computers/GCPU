@@ -127,7 +127,7 @@ if os.environ.get("GCPU_MEMCPY_KERNEL_ONLY"):
         _MEMCPY_FIX.convert_memcpy_nodes_v2.argtypes = [ctypes.c_void_p, ctypes.c_int]
         _MEMCPY_FIX.convert_memcpy_nodes_v2.restype = ctypes.c_int
     except (OSError, AttributeError) as e:
-        raise RuntimeError(f"Rebuild memcpy_fix.so with make blackwell-memcpy ({e})") from e
+        raise RuntimeError(f"Rebuild memcpy_fix.so with `make memcpy-fix ARCH=sm_120` ({e})") from e
 
 
 def capture_raw(step, stream, pool, keep):
