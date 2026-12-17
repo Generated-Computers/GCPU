@@ -22,13 +22,14 @@
 
 typedef int (*conv_t)(void *, int);
 static conv_t CONV = nullptr;
-static int fails = 0, passes = 0;
+static int fails = 0, passes = 0, skips = 0;
 
 static void row(const char *test, const char *verdict, long long extra) {
     printf("{\"test\":\"%s\",\"verdict\":\"%s\",\"rc\":%lld}\n", test, verdict, extra);
     fflush(stdout);
     if (!strcmp(verdict, "PASS")) passes++;
-    else if (strcmp(verdict, "SKIP")) fails++;
+    else if (!strcmp(verdict, "SKIP")) skips++;
+    else fails++;
 }
 
 static const size_t N = 1u << 20;
@@ -173,6 +174,10 @@ int main(int argc, char **argv) {
             int rc = CONV((void *)g, 0);
             if (rc != 1) { row("P3_convert_count", "FAIL", rc); cudaGraphDestroy(g); }
             else {
+                // Poison the copy destination OUTSIDE the capture before replay:
+                // without this, the byte-parity check below can pass vacuously
+                // (P1 already leaves dB == dS2, so a no-op memcpy would go unnoticed).
+                cudaMemset(dB, 0x5A, N);
                 cudaError_t e = replay(g);
                 unsigned char hb[4096];
                 bool ok = (e == cudaSuccess);
@@ -283,6 +288,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("CONVERT_REGRESS %d/%d PASS\n", passes, passes + fails);
-    return fails ? 1 : 0;
+    printf("CONVERT_REGRESS %d/%d PASS, %d skipped\n", passes, passes + fails + skips, skips);
+    // Every check in this battery is required (the SKIP arms are construction
+    // failures on N1/N3/N4, not optional platforms): a skipped check means the
+    // qualification battery did not actually exercise that rejection, so exit
+    // nonzero rather than report a clean pass.
+    return (fails || skips) ? 1 : 0;
 }

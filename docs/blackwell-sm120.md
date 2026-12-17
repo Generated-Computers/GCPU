@@ -33,8 +33,13 @@ The engine side needs one compatibility shim (`GCPU_GRAPH_ADD_NODE` in
 make memcpy-fix ARCH=sm_120     # requires CUDA 13.x nvcc
 ```
 
-This builds `core/gcpu_core/adapters/memcpy_fix.so`; `adapters/common.py`
-loads it only when the driver lacks the v1 graph symbols.
+This builds `core/gcpu_core/adapters/memcpy_fix.so`. Loading it is a
+**runtime opt-in**: `adapters/common.py` loads and applies the converter only
+when `GCPU_MEMCPY_KERNEL_ONLY=1` is set in the environment; without that
+variable the engine runs exactly as before (no conversion). Set it on WSL2
+drivers where captured graphs with MEMCPY nodes under conditional graphs
+break instantiation and the v1 graph entry points are absent (our test hosts:
+driver 621.47, CUDA 13.1).
 
 ## What was tested
 
