@@ -96,7 +96,7 @@ tokenizer:
 
 # vm/native/package.py makes the archive. FILE=PATH installs a local copy instead of downloading it.
 PY_PKG = gcpu-python-3.12-sm80.tar.gz
-PY_URL ?= https://github.com/Generated-Computers/GCPU/releases/download/python-3.12-sm80/$(PY_PKG)
+PY_URL ?= https://github.com/Generated-Computers/GCPU/releases/download/python-3.12-sm80-2/$(PY_PKG)
 python:
 	@mkdir -p sandbox/data && cd sandbox/data && set -e; \
 	if [ -n "$(FILE)" ]; then cp "$(FILE)" $(PY_PKG); else curl -fL --retry 3 -o $(PY_PKG) $(PY_URL); fi; \

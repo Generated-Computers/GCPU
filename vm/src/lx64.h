@@ -65,6 +65,7 @@ template <class H> RV_HD void statx_to_stat(H& h, uint32_t s, uint32_t d) {
     lx::wr64(h, d + 104, rd64(h, s + 96)); lx::wr64(h, d + 112, lx::rd32(h, s + 104)); // ctime
 }
 
+template <class H> RV_HD int fail(H& h, int32_t e) { h.x(10) = (uint64_t)(int64_t)-e; h.pc += 4; return 0; }
 // One ecall. Same results as lx::linux_syscall: 0 continue, 1 exit (or park), 2 block.
 template <class H>
 RV_NOINL int linux_syscall64(H& h) {
@@ -120,10 +121,23 @@ RV_NOINL int linux_syscall64(H& h) {
     case N_lseek:   // (fd, off, whence) -> llseek(fd, hi, lo, &result, whence)
         h.x(11) = s11 >> 32; h.x(12) = (uint32_t)s11; h.x(13) = scr; h.x(14) = s12;
         break;
-    case N_mmap: h.x(15) = s15 >> 12; break;   // byte offset -> pages (mmap2)
+    // linux.h looks at the lower halves of the registers only: what does not fit must not look like something smaller
+    case N_mmap:
+        if (s11 >> 32) return fail(h, lx::XENOMEM);
+        h.x(15) = s15 >> 12; break;            // byte offset -> pages (mmap2)
+    case lx::NR_munmap: if (s10 >> 32 || s11 >> 32) return fail(h, lx::XEINVAL); break;
+    case lx::NR_brk: if (s10 >> 32) h.x(10) = 0; break;
+    case lx::NR_read: case lx::NR_write: case lx::NR_getrandom: case lx::NR_getdents64:
+        if ((n == lx::NR_getrandom ? s10 : s11) >> 32 || (n == lx::NR_getrandom ? s11 : s12) >> 32) return fail(h, lx::XEFAULT);
+        break;
+    case lx::NR_pread64: case lx::NR_pwrite64:
+        if (s11 >> 32 || s12 >> 32) return fail(h, lx::XEFAULT);
+        h.x(14) = s13 >> 32; break;            // the offset in halves
+    case lx::NR_ftruncate64: h.x(12) = s11 >> 32; break;
     case N_readv: case N_writev: {             // 16-byte iovecs -> 8-byte ones in the scratch page
         uint32_t cnt = (uint32_t)s12;
         if (cnt > SCRATCH / 8) cnt = SCRATCH / 8;
+        if (s11 >> 32) return fail(h, lx::XEFAULT);
         if (!lx::urange(h, (uint32_t)s11, cnt * 16)) { h.x(10) = (uint64_t)(int64_t)-lx::XEFAULT; h.pc += 4; return 0; }
         for (uint32_t i = 0; i < cnt; i++) {
             lx::wr32(h, scr + 8 * i, (uint32_t)rd64(h, (uint32_t)s11 + 16 * i));

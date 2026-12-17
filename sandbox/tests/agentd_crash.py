@@ -1,4 +1,5 @@
-"""Programs that could crash GPU python3 (deep C recursion, memory exhaustion): each must end as an error of that call.
+"""Programs that could crash GPU python3 (deep C recursion, memory exhaustion, wild memory accesses): each must end as an
+error of that call.
 
 A GPU fault is worse than a failed call: every process that shares the GPU through MPS gets it, the model server included.
 So after each program agentd must still be alive and python3 must work. Same setup and usage as agentd_stuck.py.
@@ -63,9 +64,37 @@ CASES = {
     "decimal": "from decimal import *\ngetcontext().prec = 20000\nprint(len(str(Decimal(2).sqrt())))",
     "int_str": "import sys\nsys.set_int_max_str_digits(0)\nprint(len(str(3 ** 100000)))",
 }
-# Known to fault the GPU: hand-made bytecode makes CPython read wild memory (it crashes the normal CPython too). The server
-# restarts itself after a fault (gcpu_serve.Runtime.watch). Run it with --only bad_bytecode.
-FAULTS = {"bad_bytecode": "c = (lambda: 0).__code__\nexec(c.replace(co_code=bytes([100, 255] * 4), co_consts=()))"}
+# Programs that read or write memory that is not theirs: damaged bytecode, and ordinary Python that gets CPython to do it. (They
+# crash the normal CPython too.) The memory protection (vm/native/sandbox_pass.cpp) ends them with "Segmentation fault";
+# vm/native/npy_fuzz.py tests it with thousands of random ones.
+CODE = """import types, opcode
+O = opcode.opmap
+def run(ops, consts=(None,), names=(), varnames=(), stack=8, exc=b''):
+    bc = b''.join(bytes([O[o], x]) + b'\\0\\0' * opcode._inline_cache_entries[O[o]] for o, x in [('RESUME', 0)] + ops)
+    c = types.CodeType(0, 0, 0, len(varnames), stack, 3, bc, consts, names, varnames, 'x', 'x', 'x', 1, b'', exc, (), ())
+    print('returned', type(types.FunctionType(c, {})()))
+"""
+WILD = {
+    "bytecode_consts": "c = (lambda: 0).__code__\nexec(c.replace(co_code=bytes([100, 255] * 4), co_consts=()))",
+    "bytecode_names": CODE + "run([('LOAD_GLOBAL', 200), ('RETURN_VALUE', 0)])",
+    "bytecode_local": CODE + "run([('LOAD_FAST', 250), ('RETURN_VALUE', 0)])",
+    "bytecode_unset": CODE + "run([('LOAD_FAST', 0), ('RETURN_VALUE', 0)], varnames=('a',))",
+    "bytecode_jump": CODE + "run([('EXTENDED_ARG', 255), ('EXTENDED_ARG', 255), ('JUMP_FORWARD', 255)])",
+    "bytecode_no_end": CODE + "run([('NOP', 0)])",
+    "bytecode_null": CODE + "run([('PUSH_NULL', 0), ('LOAD_ATTR', 0), ('RETURN_VALUE', 0)], names=('x',))",
+    "bytecode_types": CODE + "run([('LOAD_CONST', 0), ('LOAD_CONST', 0), ('LIST_APPEND', 1), ('RETURN_VALUE', 0)], consts=(5,))",
+    "bytecode_call": CODE + "run([('LOAD_CONST', 0), ('LOAD_CONST', 0), ('BINARY_OP', 255), ('RETURN_VALUE', 0)], consts=(5,))",
+    "bytecode_iter": CODE + "run([('LOAD_CONST', 0), ('FOR_ITER', 1), ('RETURN_VALUE', 0), ('RETURN_VALUE', 0)], consts=(5,))",
+    "bytecode_pops": CODE + "run([('POP_TOP', 0)] * 200 + [('LOAD_CONST', 0), ('RETURN_VALUE', 0)])",
+    "bytecode_pushes": CODE + "run([('LOAD_CONST', 0)] * 60000 + [('RETURN_VALUE', 0)], stack=1)",
+    "bytecode_pyc": CODE + "import marshal\nb = marshal.dumps((lambda: 12345).__code__)\ni = b.index(bytes([O['RETURN_CONST'], 1]))\nexec(marshal.loads(b[:i + 1] + b'\\xff' + b[i + 2:]))",
+    "gc_referrers": "import gc\ndef g():\n    m = object()\n    yield m\n    [t] = [x for x in gc.get_referrers(m) if type(x) is tuple]\n    print(t[1])\ntuple(g())",
+    "read_null": "import faulthandler\nfaulthandler._read_null()",
+    "dir_fd": "import os\ntry: os.stat('x', dir_fd=99999999)\nexcept OSError as e: print(e)",
+    "truncate": "f = open('/tmp/f', 'wb')\nfor n in (2 ** 31 - 5, 2 ** 32 - 10, 2 ** 40):\n    try: f.truncate(n)\n    except OSError as e: print(e)\nprint(f.seek(0, 2))",
+    "pwrite": "import os\nf = os.open('/tmp/f', os.O_RDWR | os.O_CREAT)\nfor n in (2 ** 32 - 10, 2 ** 40):\n    try: os.pwrite(f, b'x', n)\n    except OSError as e: print(e)\nprint(os.fstat(f).st_size)",
+}
+CASES.update(WILD)
 
 
 def main():
@@ -73,6 +102,7 @@ def main():
     ap.add_argument("tokdir")
     ap.add_argument("--gpu", default="0")
     ap.add_argument("--only")
+    ap.add_argument("--repeat", type=int, default=70, help="crashes in a row: more than gcpu_serve has threads")
     a = ap.parse_args()
     os.environ.update(CUDA_VISIBLE_DEVICES=a.gpu, AGENTD_GPU_ONLY="1", AGENTD_NPY_MPS="1", AGENTD_PY_SLOTS="1", AGENTD_CALL_DEADLINE_S="60")
     import agentd_host
@@ -80,9 +110,10 @@ def main():
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.tokdir)
     ids = lambda t: list(tok(t, add_special_tokens=False)["input_ids"])  # noqa: E731
-    if a.only:
-        CASES.update(FAULTS)
     names = [n for n in CASES if not a.only or n in a.only.split(",")]
+    for k in range(a.repeat if not a.only or "again" in a.only else 0):
+        names.append("bytecode_again%d" % k)
+        CASES[names[-1]] = WILD["bytecode_consts"]
     cmds = [("ok", "python3 -c 'print(6*7)'")]
     for n in names:
         cmds += [(n, "python3 - <<'EOF' 2>&1 | tail -c 300\n%s\nEOF" % CASES[n]), ("ok", "python3 -c 'print(6*7)'")]
@@ -117,9 +148,11 @@ def main():
             dead = time.time() - t_hb > 5
             time.sleep(0.001)
         ok = not dead and body is not None and (body == "42" if name == "ok" else "crashed" not in body)
+        if name.startswith(("bytecode", "gc_", "read_")):
+            ok = ok and "Segmentation fault" in (body or "")
         if not ok:
             bad.append(name if name != "ok" else "after " + cmds[n - 2][0])
-        if name != "ok" or not ok:
+        if (name != "ok" and "again" not in name) or not ok:
             print("%s %-17s %5.1f s  %s" % ("PASS" if ok else "FAIL", name, time.time() - t0,
                                            "THE GPU FAULTED: agentd is dead" if dead else (body or "")[-170:].replace("\n", " | ")), flush=True)
         if dead:

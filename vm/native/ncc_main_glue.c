@@ -8,12 +8,6 @@
 
 extern int main(int argc, char **argv);
 
-// Stub so gcpu_rt.bc links cleanly for non-Python native C programs.
-int Py_AddPendingCall(int (*func)(void *), void *arg) {
-    (void)func; (void)arg;
-    return 0;
-}
-
 int gcpu_main_init(void) {
     return 0;
 }

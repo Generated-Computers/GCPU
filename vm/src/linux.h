@@ -70,7 +70,7 @@ enum : uint32_t { WS_ROOT_INO = 0xfffffffeu };   // (as int32: -2; -1 means "not
 
 enum : int32_t {
     XEPERM = 1, XENOENT = 2, XESRCH = 3, XEINTR = 4, XEIO = 5, XEBADF = 9, XECHILD = 10, XEAGAIN = 11, XENOMEM = 12, XEACCES = 13,
-    XEFAULT = 14, XEEXIST = 17, XEXDEV = 18, XENOTDIR = 20, XEISDIR = 21, XEINVAL = 22, XEMFILE = 24, XENOTTY = 25, XENOSPC = 28,
+    XEFAULT = 14, XEEXIST = 17, XEXDEV = 18, XENOTDIR = 20, XEISDIR = 21, XEINVAL = 22, XEMFILE = 24, XENOTTY = 25, XEFBIG = 27, XENOSPC = 28,
     XESPIPE = 29, XEROFS = 30, XERANGE = 34, XENAMETOOLONG = 36, XENOSYS = 38, XENOTEMPTY = 39, XENOTSUP = 95, XEAFNOSUPPORT = 97,
 };
 enum : uint32_t { LS_IFDIR = 0040000, LS_IFREG = 0100000, LS_IFCHR = 0020000 };
@@ -342,6 +342,7 @@ template <class H> RV_HD int32_t fd_alloc(H& h, uint32_t from) {
     return -XEMFILE;
 }
 template <class H> RV_HD uint32_t fdk(H& h, uint32_t fd) { return fd < NFD ? kr(h, K_FD + 16 * fd) : FD_FREE; }
+template <class H> RV_HD uint32_t fd_ino(H& h, uint32_t fd) { return fd < NFD ? kr(h, K_FD + 16 * fd + 4) : 0; }
 
 // Resolve (dirfd, guest path) into an absolute normalized path in out. Returns length or -errno.
 template <class H> RV_HD int32_t resolve(H& h, int32_t dirfd, uint32_t upath, char* out, uint32_t cap, bool empty_ok = false) {
@@ -356,7 +357,7 @@ template <class H> RV_HD int32_t resolve(H& h, int32_t dirfd, uint32_t upath, ch
         nb = kr(h, K_CWDLEN);
         for (uint32_t k = 0; k < nb; k++) base[k] = (char)h.kmem[K_CWD + k];
     } else {
-        uint32_t k = fdk(h, (uint32_t)dirfd), ino = kr(h, K_FD + 16 * (uint32_t)dirfd + 4);
+        uint32_t k = fdk(h, (uint32_t)dirfd), ino = fd_ino(h, (uint32_t)dirfd);
         if (k == FD_IMGDIR) {
             nb = ent(h.fs, ino, E_PLEN);
             if (nb >= sizeof base) return -XENAMETOOLONG;
@@ -437,6 +438,7 @@ template <class H> RV_HD bool parent_ok(H& h, const char* p, uint32_t n) {
 template <class H> RV_HD bool ov_reserve(H& h, uint32_t e, uint32_t need) {
     uint32_t cap = kr(h, e + OF_CAP);
     if (need <= cap) return true;
+    if (need > h.ram_size) return false;
     uint32_t ncap = cap ? cap : PG;
     while (ncap < need) ncap *= 2;
     uint32_t na = pg_alloc(h, ncap / PG);
@@ -627,7 +629,7 @@ template <class H> RV_HD int32_t do_statx(H& h, int32_t dirfd, uint32_t upath, u
     if (empty) {  // the fd itself
         if (dirfd == -100) { upath = 0; }
         else {
-            uint32_t k = fdk(h, (uint32_t)dirfd), ino = kr(h, K_FD + 16 * (uint32_t)dirfd + 4);
+            uint32_t k = fdk(h, (uint32_t)dirfd), ino = fd_ino(h, (uint32_t)dirfd);
             switch (k) {
             case FD_STDIN: case FD_OUT: case FD_NULL: case FD_REQ:
                 put_statx(h, buf, LS_IFCHR | 0620, 0, 1000000 + (uint32_t)dirfd, 0); return 0;
@@ -679,7 +681,8 @@ template <class H> RV_HD int32_t do_getdents(H& h, uint32_t fd, uint32_t buf, ui
     if (k == FD_IMGDIR) {
         dn = ent(h.fs, ino, E_PLEN);
         const uint8_t* q = ent_path(h.fs, ino);
-        for (uint32_t j = 0; j < dn && j < 255; j++) dp[j] = (char)q[j];
+        if (dn > 255) dn = 255;
+        for (uint32_t j = 0; j < dn; j++) dp[j] = (char)q[j];
         cs = ent(h.fs, ino, E_CHILD); cc = ent(h.fs, ino, E_NCHILD);
     } else if (k == FD_WSDIR) {
         dn = ws_guest_path(h, ino, dp);
@@ -707,7 +710,7 @@ template <class H> RV_HD int32_t do_getdents(H& h, uint32_t fd, uint32_t buf, ui
                 uint32_t pl = ent(h.fs, c, E_PLEN), no = ent(h.fs, c, E_NAME);
                 const uint8_t* q = ent_path(h.fs, c);
                 for (uint32_t j = 0; j < pl && j < 255; j++) cp[j] = (char)q[j];
-                cpn = pl; name = q + no; nl = pl - no; isd = (ent(h.fs, c, E_MODE) & 0170000) == LS_IFDIR; dino = c + 2;
+                cpn = pl < 255 ? pl : 255; name = q + no; nl = pl - no; isd = (ent(h.fs, c, E_MODE) & 0170000) == LS_IFDIR; dino = c + 2;
             } else {
                 uint32_t i = pos - 2, s = ws_child(V, i, drel, (uint32_t)dreln);
                 if (s) {
@@ -784,7 +787,8 @@ RV_NOINL int linux_syscall(H& h) {
         }
         r = fd_read(h, a0, a1, a2, false, 0);
         break;
-    case NR_pread64: r = fd_read(h, a0, a1, a2, true, a3); break;
+    // file offsets come in two halves (low, high); files end below 2 GiB
+    case NR_pread64: r = a4 >> 31 ? -XEINVAL : fd_read(h, a0, a1, a2, true, a4 || a3 >> 31 ? 0xffffffffu : a3); break;
     case NR_write: case NR_pwrite64: {
         if (fdk(h, a0) == FD_OUT) {  // stdout/stderr: completes in full, parking on a full ring
             if (!urange(h, a1, a2)) { r = -XEFAULT; break; }
@@ -793,10 +797,12 @@ RV_NOINL int linux_syscall(H& h) {
             if (done < a2) { h.wpos = done; return 2; }
             h.wpos = 0;
             r = (int32_t)a2;
-        } else r = fd_write(h, a0, a1, a2, n == NR_pwrite64, a3);
+        } else if (n == NR_pwrite64 && (a4 || a3 >> 31)) r = a4 >> 31 ? -XEINVAL : -XEFBIG;
+        else r = fd_write(h, a0, a1, a2, n == NR_pwrite64, a3);
         break;
     }
     case NR_readv: case NR_writev: {
+        if (a2 > 1024) { r = -XEINVAL; break; }
         if (!urange(h, a1, a2 * 8)) { r = -XEFAULT; break; }
         int32_t tot = 0;
         for (uint32_t i = 0; i < a2; i++) {
@@ -865,9 +871,9 @@ RV_NOINL int linux_syscall(H& h) {
         int32_t m;
         if (n == NR_chdir) m = resolve(h, -100, a0, p, sizeof p);
         else {
-            uint32_t k = fdk(h, a0), ino = kr(h, K_FD + 16 * a0 + 4);
+            uint32_t k = fdk(h, a0), ino = fd_ino(h, a0);
             if (k == FD_WSDIR) m = (int32_t)ws_guest_path(h, ino, p);
-            else if (k == FD_IMGDIR) { m = (int32_t)ent(h.fs, ino, E_PLEN); for (int32_t j = 0; j < m && j < 255; j++) p[j] = (char)ent_path(h.fs, ino)[j]; }
+            else if (k == FD_IMGDIR) { m = (int32_t)ent(h.fs, ino, E_PLEN); if (m > 255) m = -XENAMETOOLONG; for (int32_t j = 0; j < m; j++) p[j] = (char)ent_path(h.fs, ino)[j]; }
             else if (k == FD_OVLDIR) { m = (int32_t)kr(h, ov(ino) + OF_PLEN); for (int32_t j = 0; j < m; j++) p[j] = (char)h.kmem[ov(ino) + OF_PATH + j]; }
             else { r = k == FD_FREE ? -XEBADF : -XENOTDIR; break; }
         }
@@ -970,6 +976,7 @@ RV_NOINL int linux_syscall(H& h) {
     case NR_ftruncate64: {
         uint32_t k = fdk(h, a0);
         if (k != FD_OVL) { r = k == FD_FREE ? -XEBADF : -XEINVAL; break; }
+        if (a2 || a1 >> 31) { r = a2 >> 31 ? -XEINVAL : -XEFBIG; break; }
         uint32_t e = ov(kr(h, K_FD + 16 * a0 + 4)), sz = kr(h, e + OF_SIZE);
         if (a1 > sz) { if (!ov_reserve(h, e, a1)) { r = -XENOSPC; break; } uzero(h, kr(h, e + OF_ADDR) + sz, a1 - sz); }
         kw(h, e + OF_SIZE, a1);
@@ -1007,7 +1014,7 @@ RV_NOINL int linux_syscall(H& h) {
         if (!len) { r = -XEINVAL; break; }
         uint32_t addr = 0;
         if (fl & 0x10) {  // MAP_FIXED: only inside the mmap region
-            if ((a0 & (PG - 1)) || a0 < ((h.brk + PG - 1) & ~(PG - 1)) || a0 + len > kr(h, K_MTOP)) { r = -XENOMEM; break; }
+            if ((a0 & (PG - 1)) || a0 < ((h.brk + PG - 1) & ~(PG - 1)) || len > kr(h, K_MTOP) || a0 > kr(h, K_MTOP) - len) { r = -XENOMEM; break; }
             addr = a0;
             for (uint32_t q = a0 / PG; q < (a0 + len) / PG; q++) {
                 pg_set(h, K_USED, q, true);

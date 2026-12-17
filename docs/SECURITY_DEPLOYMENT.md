@@ -36,8 +36,12 @@ What GCPU isolates in software, inside one GPU and one CUDA context:
     does not change that: it isolates memory, but a fault in the python3 process ends the engine's process too.
   - Before the fixes, a single bash call such as `mkdir -p a/a/.../a && tree` (more than about 16 levels) or `grep -E '((((((...a))))))'` did this.
   - The fixes bound every recursion the fuzzer found, but the risk class remains.
-  - GPU python3 checks its stack in every function (2026-12-16; `sandbox/tests/agentd_crash.py`). Before that, printing a deeply
-    nested list was enough. A program that builds its own bytecode can still make CPython read wild memory and fault the GPU.
+  - GPU python3 has memory protection of its own (2026-12-17; `vm/native/sandbox_pass.cpp`). Every memory access, indirect call
+    and stack frame of the compiled interpreter stays inside that process's memory. A program that breaks CPython, for example
+    with damaged bytecode, ends with "Segmentation fault" and nothing else on the GPU notices. Every process starts from a clean
+    copy of that memory. Tests: `sandbox/tests/agentd_crash.py` and the fuzzers `vm/native/npy_fuzz.py` and
+    `vm/tests/fuzz_syscalls.cpp`.
+  - That protection covers python3. The GPU's own shell and tools are separate code, where the first point above applies.
   - `gcpu_serve.py` restarts itself after a fault (about two minutes with a 35B model). That limits the damage; it does not stop a
     tenant from doing it again. Tenants who do not trust each other need separate GPUs or MIG slices.
 - **Time is shared.**

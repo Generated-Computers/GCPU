@@ -4,7 +4,7 @@ and execute it on NVIDIA GPU SMs with ZERO RISC-V CPU emulation (no rvvm) and ZE
 
 Pipeline:
   prog.c + ncc_main_glue.c --(clang --target=nvptx64)--> bitcode
-  --(llvm-link + gcpu_rt.bc + musl libc.bc)--> opt -O2 --> break_cycles.py --> llc --> ptxas --> prog.cubin
+  --(llvm-link + gcpu_rt.bc + musl libc.bc)--> opt -O2 --> sandbox_pass.cpp --> ir_finish.py --> llc --> ptxas --> prog.cubin
   --> executed natively on GPU SMs via npy_run.
 
 Usage:
@@ -39,6 +39,7 @@ def compile_c_to_cubin(c_files: list[str], out_cubin: str, npy_root: str, cuda_d
             bcs.append(bc)
         prog_bc = os.path.join(td, "prog.bc")
         linked_bc = os.path.join(td, "linked.bc")
+        o2_bc = os.path.join(td, "o2.bc")
         opt_bc = os.path.join(td, "opt.bc")
         opt_ll = os.path.join(td, "opt.ll")
         nc_ll = os.path.join(td, "nc.ll")
@@ -47,19 +48,14 @@ def compile_c_to_cubin(c_files: list[str], out_cubin: str, npy_root: str, cuda_d
 
         subprocess.run([os.path.join(llvm_bin, "llvm-link"), "-o", prog_bc] + bcs + [rt_bc], check=True)
         subprocess.run([os.path.join(llvm_bin, "llvm-link"), "-o", linked_bc, prog_bc, "--only-needed", libc_bc], check=True)
-        subprocess.run([
-            os.path.join(llvm_bin, "opt"),
-            "-internalize-public-api-list=gcpu_entry",
-            "-internalize-public-api-list=gcpu_serve",
-            "-internalize-public-api-list=gcpu_dispatch",
-            "-internalize-public-api-list=gcpu_ctl",
-            "-internalize-public-api-list=gcpu_anchor_data",
-            "-internalize-public-api-list=gcpu_anchor_bss",
-            f"-passes=internalize,globaldce,default<{opt_level}>",
-            "-o", opt_bc, linked_bc,
-        ], check=True)
+        api = ["-internalize-public-api-list=gcpu_" + s for s in
+               "entry serve dispatch ctl fault win_hi stack_over stack_end stack_soft usp image rel image_bytes rel_n data_end".split()]
+        subprocess.run([os.path.join(llvm_bin, "opt"), *api, "-expand-variadics-override=lowering",
+                        f"-passes=internalize,globaldce,default<{opt_level}>,expand-variadics", "-o", o2_bc, linked_bc], check=True)
+        subprocess.run([os.path.join(llvm_bin, "opt"), "-load-pass-plugin=" + os.path.join(npy_root, "bin", "gcpu_sandbox.so"),
+                        "-passes=gcpu-sandbox,globaldce", "-o", opt_bc, o2_bc], check=True)
         subprocess.run([os.path.join(llvm_bin, "llvm-dis"), "-o", opt_ll, opt_bc], check=True)
-        subprocess.run([sys.executable, "-I", os.path.join(HERE, "break_cycles.py"), opt_ll, nc_ll, "--rename-dots", "--tramp"], check=True)
+        subprocess.run([sys.executable, "-I", os.path.join(HERE, "ir_finish.py"), opt_ll, nc_ll], check=True)
         subprocess.run([os.path.join(llvm_bin, "llvm-as"), "-o", nc_bc, nc_ll], check=True)
         subprocess.run([
             os.path.join(llvm_bin, "llc"), f"-{opt_level}", "-mtriple=nvptx64-nvidia-cuda",

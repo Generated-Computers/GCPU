@@ -51,10 +51,16 @@ remains next.
     native `sm_80` `.cubin` running in **16.0 ms** kernel / **0.2 ms** snapshot restore, bit-exact with `gcc -O2`.
   - CUDA MPS isolated sidecar (`npyvm-mps`, 4% SMs) gives python3 its own GPU address space, and a 256 KiB stack per thread for
     2 GiB of VRAM (in agentd's context: 54 GiB). `test_npyvm_mps.py`: **7/7 PASS**.
-  - **No ordinary program can fault the GPU (2026-12-16).** A fault ends every process on the GPU, the model server included, and
-    deep recursion used to cause one. CPython now checks the real stack pointer (`RecursionError`), and a guard in every function
-    ends the call if the stack still runs out. `agentd_crash.py`: **48/48** recursion and memory-exhaustion programs end as an error
-    of that call. What is left is hand-made bytecode that makes CPython read wild memory.
+  - **No known Python program can fault the GPU (2026-12-17).** A fault ends every process on the GPU, the model server included, and the
+    GPU has no page protection that a program could rely on. So the compiler adds it (`vm/native/sandbox_pass.cpp`): every access
+    of CPython, SQLite and musl is confined to a 4 GiB window of addresses that belongs to that one process, indirect calls go
+    through a checked table, and return addresses are out of the program's reach. A program that uses a wrong pointer ends with
+    "Segmentation fault" (exit 139). Damaged bytecode, `gc.get_referrers()` tricks and deep recursion are all just errors of
+    that call. The speed cost is about 12% on micro-benchmarks and 13% on the benchmark repos' test suites (median 0.43 s -> 0.48 s).
+    - `agentd_crash.py`: **66/66** programs, then 70 crashes in a row; python3 works after each of them.
+    - `npy_fuzz.py`: about **25,000** runs with random damage to the process memory or to bytecode, no GPU fault.
+    - `fuzz_syscalls.cpp`: 24 million random system calls under AddressSanitizer, no bad access. It found bugs that plain Python
+      could reach (`os.stat(..., dir_fd=...)`, `truncate()` near 4 GB); they are fixed.
   - **The server survives a GPU fault:** `gcpu_serve.py` notices it within 20 s, fails the open requests with HTTP 503 and restarts
     itself (serving again after 138 s with Qwen4-35B).
   - **Time limits are enforced by the GPU** for every tool call and `timeout` (shell, awk, jq, sed, C, python3); cancelling a task

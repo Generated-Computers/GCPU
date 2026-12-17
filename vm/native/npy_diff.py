@@ -48,7 +48,7 @@ def main():
         for n in names:
             bf.write("%s\t/workspace\t%s\n" % (os.path.join(TASKS, n, "repo"), "\x1f".join(ARGV)))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=a.gpu)
-    r = subprocess.run([NPY + "/bin/npy_run", "--cubin", a.cubin, "--usr", a.usr, "--stack", a.stack, "--ram", a.ram,
+    r = subprocess.run([os.environ.get("NPY_RUN", NPY + "/bin/npy_run"), "--cubin", a.cubin, "--usr", a.usr, "--stack", a.stack, "--ram", a.ram,
                         "--batch", bf.name], capture_output=True, env=env, timeout=7200)
     os.unlink(bf.name)
     sys.stderr.write(r.stderr.decode(errors="replace")[-3000:])

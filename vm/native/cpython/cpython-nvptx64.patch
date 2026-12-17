@@ -11,24 +11,29 @@
  #      define _Py_thread_local thread_local
  #    elif __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
  #      define _Py_thread_local _Thread_local
-@@ -779,4 +781,22 @@
+@@ -779,4 +781,27 @@
  #   define ALIGNOF_MAX_ALIGN_T _Alignof(long double)
  #endif
  
 +/* GCPU: a GPU thread's C stack has a fixed size, and running over its end is a GPU fault, which ends every process that
 +   shares the GPU. So recursion is limited by the stack pointer, not by a count: true when the stack is nearly used up
-+   (gcpu_rt.cpp: gcpu_stack_soft). break_cycles.py --stack-guard is the safety net below that. */
++   (gcpu_rt.cpp: gcpu_stack_soft). The guards of ir_finish.py are the safety net below that. */
 +#ifdef __NVPTX__
 +extern const __attribute__((address_space(4))) unsigned int gcpu_stack_soft;
++extern __attribute__((address_space(3))) unsigned int gcpu_usp;  /* the second stack, for variables whose address is taken (sandbox_pass.cpp) */
 +static inline int _gcpu_stack_left_below(unsigned int more) {     /* less than `more` bytes above the limit */
 +    unsigned int sp, lim;
 +    __asm__ volatile("stacksave.u32 %0;\n\tld.const.u32 %1, [%2];" : "=r"(sp), "=r"(lim) : "l"(&gcpu_stack_soft));
-+    return sp < lim + more;
++    return sp < lim + more || gcpu_usp < 0x80000 /* NPY_USTACK_SOFT */;
 +}
 +#  define _gcpu_stack_low() _gcpu_stack_left_below(0)
 +/* for the parser and compiler: they raise an exception right there, and creating one must not hit the limit itself */
 +#  define _gcpu_stack_low_compiler() _gcpu_stack_left_below(12u << 10)
++/* GCPU: ends the program here if its time is up (gcpu_rt.cpp). Called wherever CPython would handle a signal. */
++extern void __gcpu_poll(void);
++#  define _gcpu_poll() __gcpu_poll()
 +#else
++#  define _gcpu_poll() ((void)0)
 +#  define _gcpu_stack_low() 0
 +#  define _gcpu_stack_low_compiler() 0
 +#endif
@@ -382,3 +387,209 @@
  
  
  /* Bignum: The transpose functions are used for very large transforms
+--- Python-3.12.16/Python/ceval_gil.c
++++ Python-3.12.16/Python/ceval_gil.c
+@@ -1020,6 +1020,7 @@
+ int
+ _Py_HandlePending(PyThreadState *tstate)
+ {
++    _gcpu_poll();
+     _PyRuntimeState * const runtime = &_PyRuntime;
+     struct _ceval_runtime_state *ceval = &runtime->ceval;
+     struct _ceval_state *interp_ceval_state = &tstate->interp->ceval;
+--- Python-3.12.16/Python/pystate.c
++++ Python-3.12.16/Python/pystate.c
+@@ -720,6 +720,10 @@
+ PyInterpreterState *
+ PyInterpreterState_New(void)
+ {
++#ifdef __NVPTX__  /* GCPU: obmalloc.c */
++    extern void _PyObject_BlockCache(int);
++    if (_PyRuntime.interpreters.main != NULL) _PyObject_BlockCache(0);
++#endif
+     PyInterpreterState *interp;
+     _PyRuntimeState *runtime = &_PyRuntime;
+     PyThreadState *tstate = current_fast_get(runtime);
+--- Python-3.12.16/Modules/signalmodule.c
++++ Python-3.12.16/Modules/signalmodule.c
+@@ -1759,6 +1759,7 @@
+ int
+ PyErr_CheckSignals(void)
+ {
++    _gcpu_poll();
+     PyThreadState *tstate = _PyThreadState_GET();
+ 
+     /* Opportunistically check if the GC is scheduled to run and run it
+--- Python-3.12.16/Objects/obmalloc.c
++++ Python-3.12.16/Objects/obmalloc.c
+@@ -700,6 +700,9 @@
+     OBJECT_STAT_INC_COND(allocations4k, size >= 512 && size < 4094);
+     OBJECT_STAT_INC_COND(allocations_big, size >= 4094);
+     OBJECT_STAT_INC(allocations);
++#ifdef __NVPTX__
++    if (_PyMem.malloc == _PyObject_Malloc) return _PyObject_Malloc(NULL, size);
++#endif
+     return _PyMem.malloc(_PyMem.ctx, size);
+ }
+ 
+@@ -729,6 +732,9 @@
+ PyMem_Free(void *ptr)
+ {
+     OBJECT_STAT_INC(frees);
++#ifdef __NVPTX__
++    if (_PyMem.free == _PyObject_Free) { _PyObject_Free(NULL, ptr); return; }
++#endif
+     _PyMem.free(_PyMem.ctx, ptr);
+ }
+ 
+@@ -798,6 +804,9 @@
+     OBJECT_STAT_INC_COND(allocations4k, size >= 512 && size < 4094);
+     OBJECT_STAT_INC_COND(allocations_big, size >= 4094);
+     OBJECT_STAT_INC(allocations);
++#ifdef __NVPTX__  /* GCPU: no indirect call for the usual allocator */
++    if (_PyObject.malloc == _PyObject_Malloc) return _PyObject_Malloc(NULL, size);
++#endif
+     return _PyObject.malloc(_PyObject.ctx, size);
+ }
+ 
+@@ -827,6 +836,9 @@
+ PyObject_Free(void *ptr)
+ {
+     OBJECT_STAT_INC(frees);
++#ifdef __NVPTX__
++    if (_PyObject.free == _PyObject_Free) { _PyObject_Free(NULL, ptr); return; }
++#endif
+     _PyObject.free(_PyObject.ctx, ptr);
+ }
+ 
+@@ -882,6 +894,75 @@
+ #define narenas_highwater (state->mgmt.narenas_highwater)
+ #define raw_allocated_blocks (state->mgmt.raw_allocated_blocks)
+ 
++#ifdef __NVPTX__
++/* GCPU: a cache of blocks that were freed a moment ago, by size class, in the memory on the GPU's chip ("shared memory").
++   Reading what was just written to the GPU's main memory takes about 0.3 us, and the lists of free blocks are chains of such
++   reads. Most objects die young, so most blocks come from this cache. Their pools count them as allocated.
++
++   Shared memory is gone when the kernel ends, so the cache is emptied before the interpreter's snapshot is taken, and starts
++   empty in every run (npy_glue.c). It only holds blocks of the main interpreter: it is switched off when another one is made. */
++#define BC_DEPTH 16                                        /* blocks per size class; a power of 2 (sandbox_pass.cpp) */
++static void *__attribute__((address_space(3))) bc_blocks[NB_SMALL_SIZE_CLASSES][BC_DEPTH];
++static __attribute__((address_space(3))) unsigned int bc_n[NB_SMALL_SIZE_CLASSES];
++static __attribute__((address_space(3))) unsigned int bc_on;
++static unsigned char bc_pool[1 << (29 - POOL_BITS)];       /* 1: a pool of the main interpreter (the process has 512 MiB at most) */
++
++static inline void *
++bc_get(size_t nbytes)
++{
++    if (nbytes - 1 >= SMALL_REQUEST_THRESHOLD) {           /* (also 0) */
++        return NULL;
++    }
++    const unsigned int i = (unsigned int)(nbytes - 1) >> ALIGNMENT_SHIFT, n = bc_n[i];
++    if (n == 0) {
++        return NULL;
++    }
++    bc_n[i] = n - 1;
++    return bc_blocks[i][n - 1];
++}
++
++static inline int
++bc_put(void *p)
++{
++    if (!bc_pool[((uintptr_t)p >> POOL_BITS) & (sizeof bc_pool - 1)] || !bc_on) {
++        return 0;
++    }
++    const unsigned int i = POOL_ADDR(p)->szidx & (NB_SMALL_SIZE_CLASSES - 1), n = bc_n[i];
++    if (n >= BC_DEPTH) {
++        return 0;
++    }
++    bc_blocks[i][n] = p;
++    bc_n[i] = n + 1;
++    return 1;
++}
++
++static void
++bc_mark(OMState *state, struct arena_object *ao, int used)
++{
++    if (state == &_PyInterpreterState_Main()->obmalloc) {
++        const uintptr_t a = (uintptr_t)_Py_ALIGN_UP(ao->address, POOL_SIZE);
++        for (uint i = 0; i < ao->ntotalpools; i++) {
++            bc_pool[((a >> POOL_BITS) + i) & (sizeof bc_pool - 1)] = (unsigned char)used;
++        }
++    }
++}
++
++void
++_PyObject_BlockCache(int on)
++{
++    if (on) {
++        for (int i = 0; i < NB_SMALL_SIZE_CLASSES; i++) bc_n[i] = 0;
++        bc_on = 1;
++    }
++    else {
++        bc_on = 0;
++        for (int i = 0; i < NB_SMALL_SIZE_CLASSES; i++) {
++            while (bc_n[i]) { const unsigned int n = --bc_n[i]; _PyObject_Free(NULL, bc_blocks[i][n]); }
++        }
++    }
++}
++#endif
++
+ Py_ssize_t
+ _PyInterpreterState_GetAllocatedBlocks(PyInterpreterState *interp)
+ {
+@@ -912,6 +993,9 @@
+             n += p->ref.count;
+         }
+     }
++#ifdef __NVPTX__
++    for (int i = 0; i < NB_SMALL_SIZE_CLASSES; i++) n -= bc_n[i];
++#endif
+     return n;
+ }
+ 
+@@ -1238,6 +1322,9 @@
+         arenaobj->pool_address += POOL_SIZE - excess;
+     }
+     arenaobj->ntotalpools = arenaobj->nfreepools;
++#ifdef __NVPTX__
++    bc_mark(state, arenaobj, 1);
++#endif
+ 
+     return arenaobj;
+ }
+@@ -1560,6 +1647,12 @@
+ void *
+ _PyObject_Malloc(void *ctx, size_t nbytes)
+ {
++#ifdef __NVPTX__
++    void *bp = bc_get(nbytes);
++    if (LIKELY(bp != NULL)) {
++        return bp;
++    }
++#endif
+     OMState *state = get_state();
+     void* ptr = pymalloc_alloc(state, ctx, nbytes);
+     if (LIKELY(ptr != NULL)) {
+@@ -1697,6 +1790,9 @@
+         /* mark arena region as not under control of obmalloc */
+         arena_map_mark_used(state, ao->address, 0);
+ #endif
++#ifdef __NVPTX__
++        bc_mark(state, ao, 0);
++#endif
+ 
+         /* Free the entire arena. */
+         _PyObject_Arena.free(_PyObject_Arena.ctx,
+@@ -1847,6 +1943,11 @@
+         return;
+     }
+ 
++#ifdef __NVPTX__
++    if (LIKELY(bc_put(p))) {
++        return;
++    }
++#endif
+     OMState *state = get_state();
+     if (UNLIKELY(!pymalloc_free(state, ctx, p))) {
+         /* pymalloc didn't allocate this address */

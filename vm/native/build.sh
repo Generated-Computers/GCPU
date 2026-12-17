@@ -8,15 +8,14 @@
 #   vm/native/build.sh cpython     configure + compile CPython to bitcode (ncc.py) -> $NPY/out/py.bc (+ npy_glue)
 #   vm/native/build.sh sqlite      add SQLite and the _sqlite3 module -> $NPY/out/py_sql.bc
 #   vm/native/build.sh usr         /usr tree: the rv32 stdlib (hard links) + _gcpu_zygote_n.py + _sysconfigdata
+#   vm/native/build.sh pass        the memory protection: LLVM plugin sandbox_pass.cpp -> $NPY/bin/gcpu_sandbox.so
 #   vm/native/build.sh rt          device runtime -> $NPY/obj/gcpu_rt.bc
-#   vm/native/build.sh cubin [PROG.bc OUT]   link + internalize + O2 + break_cycles + llc + ptxas (default: python)
+#   vm/native/build.sh cubin [PROG.bc OUT]   link + O2 + sandbox_pass + ir_finish + llc + ptxas (default: python)
 #   vm/native/build.sh harness     host test harness -> $NPY/bin/npy_run
-# The python3 that GCPU ships: cpython, sqlite, rt, then  build.sh cubin $NPY/out/py_sql.bc $NPY/out/python_sql ,
+# The python3 that GCPU ships: cpython, sqlite, pass, rt, then  build.sh cubin $NPY/out/py_sql.bc $NPY/out/python_sql ,
 # and vm/native/package.py.
 # Toolchain notes: llvm-link's --only-needed applies to every input but the first (link the program first, then
-# libc); musl's libc.a has duplicate member names (merge obj/ instead); NVPTX rejects cyclic global initializers
-# (break_cycles.py); libm calls must stay calls (-fmath-errno: NVPTX cannot lower llvm.pow & co.); llc needs a big
-# host stack (ulimit -s unlimited) for CPython's global initializer chains.
+# libc); musl's libc.a has duplicate member names (merge obj/ instead); libm calls must stay calls (-fmath-errno: NVPTX cannot lower llvm.pow & co.).
 set -e
 NPY=${NPY:-/opt/gcpu-data/npy}
 PYRV=${PYRV:-/opt/gcpu-data/pyrv}
@@ -27,6 +26,8 @@ mkdir -p $NPY/obj $NPY/bin $NPY/out $NPY/src $NPY/build
 case $1 in
 toolchain)
   MAMBA_ROOT_PREFIX=$NPY/mamba ~/bin/micromamba create -y -p $NPY/llvm -c conda-forge 'clang>=20' llvm-tools lld
+  # headers of the same LLVM, for sandbox_pass.cpp
+  MAMBA_ROOT_PREFIX=$NPY/mamba ~/bin/micromamba create -y -p $NPY/llvmdev -c conda-forge "llvmdev=$($L/opt --version | sed -n 's/.*LLVM version //p')"
   cp $HERE/ncc.py $NPY/bin/ncc.py && chmod +x $NPY/bin/ncc.py
   printf '#!/bin/sh\nexec %s/clang --target=nvptx64-nvidia-cuda -march=sm_80 -nogpulib -emit-llvm "$@"\n' $L > $NPY/bin/ncc
   chmod +x $NPY/bin/ncc ;;
@@ -78,7 +79,7 @@ cpython)
     --build=x86_64-pc-linux-gnu --with-build-python=$PYRV/build/host-inst/bin/python3.12 --prefix=/usr --disable-shared \
     --disable-ipv6 --without-ensurepip --disable-test-modules --without-computed-gotos
   make -j48 libpython3.12.a
-  $NPY/bin/ncc.py -O2 -I. -I$P/Include -c -o npy_glue.bc $HERE/npy_glue.c
+  $NPY/bin/ncc.py -O2 -I. -I$P/Include -I$P/Include/internal -c -o npy_glue.bc $HERE/npy_glue.c
   $L/llvm-link -o $NPY/out/cpy.bc $(find . -name '*.o' -not -path './Programs/*' | sort)
   $L/llvm-link -o $NPY/out/py.bc npy_glue.bc $NPY/out/cpy.bc ;;
 sqlite)
@@ -104,24 +105,34 @@ usr)
   cp $NPY/build/cpython/build/lib.linux-riscv64-3.12/_sysconfigdata__linux_.py $NPY/fsroot/usr/lib/python3.12/
   rm -f $NPY/fsroot/usr/lib/python3.12/_gcpu_zygote_n.py
   python3 -I $HERE/mk_zygote.py $HERE/../guests/python/_gcpu_zygote.py $NPY/fsroot/usr/lib/python3.12/_gcpu_zygote_n.py ;;
+pass)
+  g++ -O2 -fPIC -shared -fno-rtti -Wall -Wno-unused-parameter $($NPY/llvmdev/bin/llvm-config --cxxflags) -I$HERE \
+    -o $NPY/bin/gcpu_sandbox.so.tmp $HERE/sandbox_pass.cpp && mv -f $NPY/bin/gcpu_sandbox.so.tmp $NPY/bin/gcpu_sandbox.so ;;
 rt)
   $L/clang -x c++ --target=nvptx64-nvidia-cuda -march=sm_80 -nogpulib -ffreestanding -fno-exceptions -fno-rtti -std=c++17 \
-    -O2 -emit-llvm -c -o $NPY/obj/gcpu_rt.bc $HERE/gcpu_rt.cpp ;;
+    -O2 -emit-llvm -c -o $NPY/obj/gcpu_rt.0.bc $HERE/gcpu_rt.cpp
+  $L/opt -load-pass-plugin=$NPY/bin/gcpu_sandbox.so -passes=gcpu-mark -o $NPY/obj/gcpu_rt.bc $NPY/obj/gcpu_rt.0.bc ;;
 cubin)
   PROG=${2:-$NPY/out/py.bc} OUT=${3:-$NPY/out/python}
-  if [ -z "$SKIP_OPT" ]; then   # SKIP_OPT=1: reuse $OUT.opt.bc
+  if [ -z "$SKIP_OPT" ]; then   # SKIP_OPT=1: reuse $OUT.o2.bc
   $L/llvm-link -o $OUT.prog.bc $PROG $NPY/obj/gcpu_rt.bc
   $L/llvm-link -o $OUT.linked.bc $OUT.prog.bc --only-needed $NPY/sysroot/bc/libc.bc
-  $L/opt -internalize-public-api-list=gcpu_entry -internalize-public-api-list=gcpu_serve -internalize-public-api-list=gcpu_dispatch -internalize-public-api-list=gcpu_ctl -internalize-public-api-list=gcpu_stack_over -internalize-public-api-list=gcpu_stack_end -internalize-public-api-list=gcpu_stack_soft \
-    -internalize-public-api-list=gcpu_anchor_data -internalize-public-api-list=gcpu_anchor_bss \
-    -passes="internalize,globaldce,${OPTPIPE:-default<O2>}" -o $OUT.opt.bc $OUT.linked.bc
+  API=
+  for s in entry serve dispatch ctl fault win_hi stack_over stack_end stack_soft usp image rel image_bytes rel_n data_end; do
+    API="$API -internalize-public-api-list=gcpu_$s"
+  done
+  $L/opt $API -expand-variadics-override=lowering -passes="internalize,globaldce,${OPTPIPE:-default<O2>},expand-variadics" \
+    -o $OUT.o2.bc $OUT.linked.bc
   fi
+  # the sandbox comes last: nothing may optimize its checks away
+  $L/opt -load-pass-plugin=$NPY/bin/gcpu_sandbox.so -gcpu-map=$OUT.functions $SANDBOX_OPT -passes=gcpu-sandbox,globaldce \
+    -o $OUT.opt.bc $OUT.o2.bc
   $L/llvm-dis -o $OUT.opt.ll $OUT.opt.bc
   # parallel code generation: split into $NSPLIT modules (llvm-split), llc + ptxas -c each, nvlink (a monolithic
   # ptxas of the 276 MB PTX takes far longer). --rename-dots: split externalizes privates such as .str.5
   SD=$OUT.split; NSPLIT=${NSPLIT:-48}
   mkdir -p $SD && find $SD -maxdepth 1 -name 'part*' -delete
-  python3 -I $HERE/break_cycles.py $OUT.opt.ll $SD/nc.ll --rename-dots --tramp --stack-guard
+  python3 -I $HERE/ir_finish.py $OUT.opt.ll $SD/nc.ll
   rm -f $OUT.opt.ll
   $L/llvm-as -o $SD/nc.bc $SD/nc.ll && rm -f $SD/nc.ll
   $L/llvm-split -j $NSPLIT -o $SD/part $SD/nc.bc

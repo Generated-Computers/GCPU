@@ -49,10 +49,11 @@ runs the model, the scheduler and the agents by itself.
 CPython 3.12 with SQLite and pytest, compiled to GPU code. On a GPU of compute capability 8.x (A100, A30, A40, ...):
 
 ```bash
-make python        # a 44 MB download into sandbox/data, checked against vm/native/python.sha256
+make python        # a 54 MB download into sandbox/data, checked against vm/native/python.sha256
 ```
 
-Then restart the server; `/health` shows `"python": true`. Other GPUs need their own build: run `vm/native/build.sh` (a long
+Run it again after you update GCPU: the server and this package must be of the same version, and the server says so if they are
+not. Then restart the server; `/health` shows `"python": true`. Other GPUs need their own build: run `vm/native/build.sh` (a long
 build with its own LLVM; see the comments in the script), pack it with `vm/native/package.py`, and install the archive with
 `make python FILE=...`. Without python3 everything else works: the server says so at startup, and agents are told not to try.
 

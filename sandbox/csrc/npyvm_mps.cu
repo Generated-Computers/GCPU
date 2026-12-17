@@ -16,7 +16,6 @@
 // call changes nothing outside its own overlay, so running it twice is safe.
 #include <cuda.h>
 #include <cuda_runtime.h>
-#include <elf.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <errno.h>
@@ -31,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "npyvm_mps.h"
@@ -54,11 +54,11 @@ struct NCtlH {
     CUdeviceptr job; uint64_t deadline; uint32_t exec_dead, killed;
 };
 struct NSlotH {
-    CUdeviceptr c; uint32_t k, ntab;
-    CUdeviceptr tab, snap_ram, snap_kmem;
+    CUdeviceptr c; uint32_t k, again;
+    CUdeviceptr snap_ram, snap_kmem;
     uint32_t lo_end, hi_start, snap_brk, nexec;
     uint64_t calls, restore_ns;
-    uint32_t go, arrived, done, stop_all, call_brk, dead;
+    uint32_t go, arrived, done, stop_all, pad2, dead;
 };
 struct Mod { CUmodule m; CUfunction entry, serve; CUdeviceptr ctl, slot; };
 
@@ -259,72 +259,6 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
     }
 }
 
-// Fast GPU snapshot kernel: copies all ntab global entries [dst, src, len] -> src (slab) in one launch.
-__global__ void snapshot_globals_kernel(const uint64_t *tab, uint32_t ntab) {
-    for (uint32_t e = blockIdx.x * blockDim.x + threadIdx.x; e < ntab; e += gridDim.x * blockDim.x) {
-        const uint8_t *src = (const uint8_t *)tab[3 * e];
-        uint8_t *dst = (uint8_t *)tab[3 * e + 1];
-        const uint64_t n = tab[3 * e + 2];
-        if (!((uintptr_t)dst & 7) && !((uintptr_t)src & 7) && !(n & 7)) {
-            uint64_t *d64 = (uint64_t *)dst; const uint64_t *s64 = (const uint64_t *)src;
-            for (uint64_t b = 0; b < n / 8; b++) d64[b] = s64[b];
-        } else {
-            for (uint64_t b = 0; b < n; b++) dst[b] = src[b];
-        }
-    }
-}
-
-bool list_globals(const std::vector<char> &img, CUmodule m, std::vector<std::pair<CUdeviceptr, size_t>> &out) {
-    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)img.data();
-    const Elf64_Shdr *sh = (const Elf64_Shdr *)(img.data() + eh->e_shoff);
-    const char *shstr = img.data() + sh[eh->e_shstrndx].sh_offset;
-    struct SymInfo { const char *name; uint64_t val, size; uint16_t shndx; };
-    std::vector<SymInfo> syms;
-    std::vector<CUdeviceptr> sec_base(eh->e_shnum, 0);
-    std::vector<bool> sec_linear(eh->e_shnum, false);
-    std::vector<int> sec_first(eh->e_shnum, -1), sec_last(eh->e_shnum, -1);
-
-    for (int i = 0; i < eh->e_shnum; i++) {
-        if (sh[i].sh_type != SHT_SYMTAB) continue;
-        const Elf64_Sym *sy = (const Elf64_Sym *)(img.data() + sh[i].sh_offset);
-        const char *str = img.data() + sh[sh[i].sh_link].sh_offset;
-        for (size_t k = 0; k < sh[i].sh_size / sizeof(Elf64_Sym); k++) {
-            if (ELF64_ST_TYPE(sy[k].st_info) != STT_OBJECT || sy[k].st_shndx == 0 || sy[k].st_shndx >= eh->e_shnum) continue;
-            std::string sn = shstr + sh[sy[k].st_shndx].sh_name;
-            if (sn != ".nv.global" && sn != ".nv.global.init") continue;
-            const char *nm = str + sy[k].st_name;
-            if (!strcmp(nm, "gcpu_ctl")) continue;
-            int idx = (int)syms.size();
-            syms.push_back({nm, sy[k].st_value, sy[k].st_size, sy[k].st_shndx});
-            if (sec_first[sy[k].st_shndx] < 0) sec_first[sy[k].st_shndx] = idx;
-            sec_last[sy[k].st_shndx] = idx;
-        }
-    }
-    // Verify section linearity via 2 cuModuleGetGlobal calls per section (avoids 23k MPS IPC round trips)
-    for (int s = 0; s < eh->e_shnum; s++) {
-        int a = sec_first[s], b = sec_last[s];
-        if (a < 0) continue;
-        CUdeviceptr pa = 0, pb = 0; size_t na = 0, nb = 0;
-        if (cuModuleGetGlobal(&pa, &na, m, syms[a].name) == CUDA_SUCCESS &&
-            cuModuleGetGlobal(&pb, &nb, m, syms[b].name) == CUDA_SUCCESS &&
-            (pb - pa) == (syms[b].val - syms[a].val)) {
-            sec_base[s] = pa - syms[a].val;
-            sec_linear[s] = true;
-        }
-    }
-    out.reserve(syms.size());
-    for (const auto &s : syms) {
-        if (sec_linear[s.shndx]) {
-            out.push_back({sec_base[s.shndx] + s.val, (size_t)s.size});
-        } else {
-            CUdeviceptr p; size_t n;
-            if (cuModuleGetGlobal(&p, &n, m, s.name) != CUDA_SUCCESS) return false;
-            out.push_back({p, n});
-        }
-    }
-    return true;
-}
-
 static PyCtl *g_bridge;            // host view
 static int g_wake[2] = {-1, -1};   // supervisor: a signal arrived
 static void on_sig(int) {          // the system goes down: the GPU side sees `stop` and ends
@@ -461,7 +395,11 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGPIPE, SIG_IGN);
     if (wfd < 0) return supervise(argc, argv, fd, hbase, nslots);
     close(fd);
+    // A hardware queue for every kernel that runs for long (the bridge, and one per slot) and some more: with the few that an MPS
+    // client has by default, a kernel that is started later can wait behind one that never ends.
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", std::to_string(nslots < 12 ? 16 : nslots + 4 < 32 ? nslots + 4 : 32).c_str(), 1);
     CK(cuInit(0));
+    CUdevice dev; CK(cuDeviceGet(&dev, 0));
     CK(cuDevicePrimaryCtxSetFlags(0, CU_CTX_SCHED_BLOCKING_SYNC));     // waits sleep until the GPU's interrupt
     cudaSetDevice(0);
     CK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, npy_stack));
@@ -478,21 +416,13 @@ int main(int argc, char **argv) {
     fclose(f);
 
     PyCtl H; memset(&H, 0, sizeof H);
-    H.magic = PY_MAGIC; H.nslots = nslots; H.ram_size = ram_mib << 20;
+    H.magic = PY_MAGIC; H.nslots = nslots; H.ram_size = ((ram_mib + 1) & ~1u) << 20;
     H.ksize = rv::lx::KSIZE; H.budget = budget; H.ocap = NPY_MPS_OUT_CAP;
     std::vector<uint8_t> fsimg = rv::build_fs({{"/usr", usr}}, "/", false);
     CUdeviceptr dfs; CK(cuMemAlloc(&dfs, fsimg.size())); CK(cuMemcpyHtoD(dfs, fsimg.data(), fsimg.size()));
     H.fs = (const uint8_t *)dfs;
 
-    const char *env[] = {"LANG=C.UTF-8", "HOME=/workspace", "PATH=/usr/bin:/bin"};
-    std::string blob; std::vector<size_t> offs;
-    for (const char *e : env) { offs.push_back(blob.size()); blob += e; blob.push_back(0); }
-    const size_t a0 = blob.size(); blob += "/usr/bin/python3"; blob.push_back(0);
-    CUdeviceptr dstr; CK(cuMemAlloc(&dstr, blob.size())); CK(cuMemcpyHtoD(dstr, blob.data(), blob.size()));
-    std::vector<uint64_t> ep; for (size_t o : offs) ep.push_back(dstr + o);
-    ep.push_back(0); ep.push_back(6); ep.push_back(4096); ep.push_back(0); ep.push_back(0);
-    CUdeviceptr denv; CK(cuMemAlloc(&denv, ep.size() * 8)); CK(cuMemcpyHtoD(denv, ep.data(), ep.size() * 8));
-
+    const std::vector<std::string> env = {"LANG=C.UTF-8", "HOME=/workspace", "PATH=/usr/bin:/bin"};    // of INIT
     std::vector<PyJob> jobs(nslots);
     memset(jobs.data(), 0, sizeof(PyJob) * nslots);
     std::vector<Mod> mods(nslots);
@@ -504,13 +434,13 @@ int main(int argc, char **argv) {
     for (uint32_t k = 0; k < nslots; k++) {
         Mod &M = mods[k];
         CK(cuModuleLoadData(&M.m, img.data()));
-        npy_set_stack(M.m, npy_stack);
         CK(cuModuleGetFunction(&M.entry, M.m, "gcpu_entry"));
         CK(cuModuleGetFunction(&M.serve, M.m, "gcpu_serve"));
         CK(cuFuncLoad(M.serve));
         size_t n; CK(cuModuleGetGlobal(&M.ctl, &n, M.m, "gcpu_ctl"));
         PyJob &J = jobs[k];
-        CK(cuMemAlloc((CUdeviceptr *)&J.ram, H.ram_size)); CK(cuMemsetD8((CUdeviceptr)J.ram, 0, H.ram_size));
+        CK(npy_window((CUdeviceptr *)&J.ram, H.ram_size, dev));
+        if (!npy_set_limits(M.m, npy_stack, (CUdeviceptr)J.ram)) { fprintf(stderr, "npyvm-mps: %s is of another version of GCPU (get the current one: make python)\n", cub); return 1; }
         CK(cuMemAlloc((CUdeviceptr *)&J.kmem, H.ksize)); CK(cuMemsetD8((CUdeviceptr)J.kmem, 0, H.ksize));
         J.reqcap = NPY_MPS_REQ_CAP; J.incap = NPY_MPS_IN_CAP;
         CK(cuMemAlloc((CUdeviceptr *)&J.reqbuf, J.reqcap)); CK(cuMemAlloc((CUdeviceptr *)&J.inbuf, J.incap));
@@ -518,8 +448,9 @@ int main(int argc, char **argv) {
         J.io.out[0] = J.obuf[0]; J.io.out[1] = J.obuf[1]; J.io.ocap = H.ocap;
         NCtlH c; memset(&c, 0, sizeof c);
         c.magic = 0x5654414e55504347ull; c.ram = (CUdeviceptr)J.ram; c.kmem = (CUdeviceptr)J.kmem; c.fs = dfs;
-        c.io = (CUdeviceptr)&dj[k].io; c.ram_size = H.ram_size; c.op = 1; c.brk_lo = c.brk = 1u << 20;
-        c.brk_hi = H.ram_size - (64u << 10); c.hart = k; c.envp = denv; c.argv0 = dstr + a0;
+        c.io = (CUdeviceptr)&dj[k].io; c.ram_size = H.ram_size; c.op = 1;      // (the program sets brk_lo and brk: behind its variables)
+        c.brk_hi = H.ram_size - (64u << 10); c.hart = k;
+        CK(npy_env((CUdeviceptr)J.ram, env, "/usr/bin/python3", &c.envp, &c.argv0));
         CK(cuMemcpyHtoD(M.ctl, &c, sizeof c));
     }
     CK(cuMemcpyHtoD((CUdeviceptr)dj, jobs.data(), sizeof(PyJob) * nslots));
@@ -529,7 +460,7 @@ int main(int argc, char **argv) {
         CK(cuLaunchKernel(mods[k].entry, 1, 1, 1, 1, 1, 1, 0, st[k], nullptr, nullptr));
     }
     CK(cuCtxSynchronize());
-    fprintf(stderr, "npyvm-mps: INIT done, snapshotting globals...\n"); fflush(stderr);
+    fprintf(stderr, "npyvm-mps: INIT done\n"); fflush(stderr);
 
     uint32_t *quit = nullptr;
     CK(cuMemAlloc((CUdeviceptr *)&quit, 4)); CK(cuMemsetD32((CUdeviceptr)quit, 0, 1));
@@ -548,24 +479,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "npyvm-mps: slot %u INIT failed (state=%u ret=%d)\n", k, c.state, c.ret);
             return 1;
         }
-        std::vector<std::pair<CUdeviceptr, size_t>> gl;
-        if (!list_globals(img, M.m, gl)) return 1;
-        size_t slab_bytes = 0;
-        for (auto &[p, n] : gl) slab_bytes += (n + 7) & ~size_t(7);
-        CUdeviceptr slab = 0;
-        CK(cuMemAlloc(&slab, slab_bytes ? slab_bytes : 8));
-        std::vector<uint64_t> tab; tab.reserve(gl.size() * 3);
-        size_t off = 0;
-        for (auto &[p, n] : gl) {
-            CUdeviceptr s = slab + off;
-            tab.push_back(p); tab.push_back(s); tab.push_back(n);
-            off += (n + 7) & ~size_t(7);
-        }
         NSlotH S; memset(&S, 0, sizeof S);
-        S.c = (CUdeviceptr)dlctl; S.k = k; S.ntab = (uint32_t)gl.size();
-        CK(cuMemAlloc(&S.tab, tab.size() * 8)); CK(cuMemcpyHtoDAsync(S.tab, tab.data(), tab.size() * 8, st[k]));
-        snapshot_globals_kernel<<<64, 256, 0, (cudaStream_t)st[k]>>>((const uint64_t *)S.tab, S.ntab);
-        CK(cuStreamSynchronize(st[k]));
+        S.c = (CUdeviceptr)dlctl; S.k = k; S.again = 1;
         CK(cuMemAlloc(&S.snap_ram, H.ram_size)); CK(cuMemcpyDtoD(S.snap_ram, (CUdeviceptr)J.ram, H.ram_size));
         CK(cuMemAlloc(&S.snap_kmem, H.ksize)); CK(cuMemcpyDtoD(S.snap_kmem, (CUdeviceptr)J.kmem, H.ksize));
         uint32_t mlow = 0; CK(cuMemcpyDtoH(&mlow, (CUdeviceptr)J.kmem + rv::lx::K_MLOW, 4));
@@ -605,12 +520,31 @@ int main(int argc, char **argv) {
     CK(cuStreamCreate(&proxy_st, CU_STREAM_NON_BLOCKING));
     mps_proxy_kernel<<<1, nslots, 0, (cudaStream_t)proxy_st>>>(dps, nslots);
     if (cudaGetLastError() != cudaSuccess) { fprintf(stderr, "npyvm-mps: proxy launch failed\n"); return 1; }
+    // Every call that ends abnormally (a crash, os._exit(), the time limit) uses up one of gcpu_serve's threads. When they are
+    // used up, the kernel ends and is started again; a thread per slot sleeps until then.
+    const uint32_t kThreads = 64;
+    auto launch = [&](uint32_t k) {
+        void *args[] = {&mods[k].slot};
+        return cuLaunchKernel(mods[k].serve, 1, 1, 1, kThreads, 1, 1, 0, serve_st[k], args, nullptr);
+    };
     for (uint32_t k = 0; k < nslots; k++) {
         CK(cuStreamCreate(&serve_st[k], CU_STREAM_NON_BLOCKING));
-        void *args[] = {&mods[k].slot};
-        CK(cuLaunchKernel(mods[k].serve, 1, 1, 1, 64, 1, 1, 0, serve_st[k], args, nullptr));
+        CK(launch(k));
     }
     for (auto s : st) cuStreamDestroy(s);
+    CUcontext ctx; CK(cuCtxGetCurrent(&ctx));
+    std::vector<std::thread> keep;
+    for (uint32_t k = 0; k < nslots; k++)
+        keep.emplace_back([&, k] {
+            NSlotH S;
+            cuCtxSetCurrent(ctx);
+            while (cuStreamSynchronize(serve_st[k]) == CUDA_SUCCESS && cuMemcpyDtoH(&S, mods[k].slot, sizeof S) == CUDA_SUCCESS &&
+                   S.nexec + 1 >= kThreads && !__atomic_load_n(&g_bridge->stop, __ATOMIC_ACQUIRE)) {
+                S.nexec = S.go = S.arrived = S.done = S.stop_all = S.dead = 0;
+                fprintf(stderr, "npyvm-mps: slot %u: %u calls ended abnormally: starting its GPU kernel again\n", k, kThreads - 1);
+                if (cuMemcpyHtoD(mods[k].slot, &S, sizeof S) != CUDA_SUCCESS || launch(k) != CUDA_SUCCESS) break;
+            }
+        });
 
     int sms = 0; cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 0);
     size_t fr = 0, tot = 0; cuMemGetInfo(&fr, &tot);
@@ -625,6 +559,7 @@ int main(int argc, char **argv) {
         if (write(evfd, "S", 1) < 0) {}
         for (;;) pause();                // the supervisor ends this process (it must not exit with a kernel running: end_worker)
     }
+    for (auto &t : keep) t.join();
     for (auto s : serve_st) { cuStreamSynchronize(s); cuStreamDestroy(s); }
     cuStreamDestroy(proxy_st);
     cuMemHostUnregister(hbase);
