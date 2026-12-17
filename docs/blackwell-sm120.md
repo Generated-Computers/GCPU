@@ -1,7 +1,8 @@
 # Blackwell (sm_120) support — experimental
 
-**Status: experimental.** The sm_120 path is tested on exactly one device:
-**RTX 5070 Ti, driver 621.47 (WSL2, Ubuntu 24.04), CUDA 13.1 nvcc.**
+**Status: experimental.** The sm_120 path is tested on two devices:
+**RTX 5090 and RTX 5070 Ti, both driver 621.47 (WSL2, Ubuntu 24.04),
+CUDA 13.1 nvcc.**
 The default build (`ARCH=sm_80`, CUDA 12.8) is unaffected: nothing here is
 built or loaded unless you opt in.
 
@@ -38,13 +39,19 @@ loads it only when the driver lacks the v1 graph symbols.
 ## What was tested
 
 `experiments/converter_regress.cu` — 17 checks (S0/P3/N3/N4 matrix, N1
-in-bounds arm, −7/−16/−17 rejection arms). Result on 2026-12-14:
+in-bounds arm, −7/−16/−17 rejection arms). Results:
 
 | host | arch / toolchain | driver | verdict |
 |---|---|---|---|
 | X99 native Linux (A2) | sm_86, nvcc 12.8 | 595.112.07 | 17/17 PASS |
 | 4070 Ti WSL2 | sm_89, nvcc 12.8 | 621.47 (WSL) | 17/17 PASS |
 | 3060 WSL2 | sm_86, nvcc 12.8 | 621.47 (WSL) | 17/17 PASS |
-| hub WSL2, **RTX 5070 Ti** | **sm_120, nvcc 13.1** | 621.47 (WSL) | 17/17 PASS |
+| hub WSL2, **RTX 5090** (`CUDA_VISIBLE_DEVICES=0`) | **sm_120, nvcc 13.1** | 621.47 (WSL) | 17/17 PASS (2026-12-17) |
+| hub WSL2, **RTX 5070 Ti** (`CUDA_VISIBLE_DEVICES=1`) | **sm_120, nvcc 13.1** | 621.47 (WSL) | 17/17 PASS (2026-12-17) |
+
+The suite selects device 0 of the visible set; earlier (12-14) hub sm_120
+runs used the default device, which enumerates the RTX 5090 first — so those
+runs were on the 5090 as well. The 2026-12-17 runs above pin each Blackwell
+device explicitly.
 
 Full evidence, hashes and errata: `docs/wsl-converter-v3-closure-2026-12-14.md`.
