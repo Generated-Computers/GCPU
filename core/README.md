@@ -359,6 +359,8 @@ depend on which ones win. `acceptance.py` therefore chooses kernels without timi
 
 Every first difference is at a near-tie (top-2 gap of 0.25 or less).
 
+An [independent test on H100](../docs/H100_RESULTS.md) confirms it: 36/64 and 41/64 before this change, 64/64 after it.
+
 Bugs found on the way:
 - vLLM keys its compile cache by `parallel_config.rank`, which the adapter left at 0, so a rank loaded another GPU's compiled code. The adapter now sets each rank's own.
 - An unused conditional handle makes `cudaGraphInstantiate` fail.

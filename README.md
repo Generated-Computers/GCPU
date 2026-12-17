@@ -225,7 +225,7 @@ All numbers were measured on an NVIDIA A100-SXM4-80GB with the GCPU boot process
 | 128-branch patch and verify | **0.72 s** | `bwrap`: 14.0 s | [SANDBOX_BENCHMARK.md](docs/SANDBOX_BENCHMARK.md) |
 | 100-task coding benchmark, one attempt per task | **66–72 / 100** (4 runs) | vLLM + host loop: 64–68 (3 runs) | [bench/agentic/REPORT.md](bench/agentic/REPORT.md) |
 | The same with 4 branches, the repository's own tests pick the answer | **74 / 100** | | [bench/agentic/REPORT.md](bench/agentic/REPORT.md) |
-| Output matches vLLM (batch-invariant mode) | **64/64** token-identical | A100: Llama-3.1-8B, Qwen3-8B and OLMoE-1B-7B on 1 GPU, Qwen3-32B on 2 and on 4 (4 needs vLLM 0.32) | `core/tests/acceptance.py` |
+| Output matches vLLM (batch-invariant mode) | **64/64** token-identical | A100: Llama-3.1-8B, Qwen3-8B and OLMoE-1B-7B on 1 GPU, Qwen3-32B on 2 and on 4 (4 needs vLLM 0.32). [Independently on H100](docs/H100_RESULTS.md): the same models, Qwen3-32B on 4 | `core/tests/acceptance.py` |
 | Red-team attacks | **72/72** blocked, 0 escapes | | [security_report.md](sandbox/results/security_report.md) |
 
 <!-- TODO before publishing: reconcile these numbers with docs/STATUS.md (2026-12-10):

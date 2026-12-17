@@ -26,3 +26,8 @@ match ours are especially useful.
 
 Please don't post the details of an exploitable problem in a public issue. Report it privately through
 [GitHub's security advisory form](https://github.com/Generated-Computers/GCPU/security/advisories/new) instead.
+
+## Contributors
+
+- [@Lady-Qingyu](https://github.com/Lady-Qingyu): independent [H100 measurements](docs/H100_RESULTS.md) of speed and
+  correctness. They showed that our exact-match test compiled its two sides differently, and confirmed the fix.
