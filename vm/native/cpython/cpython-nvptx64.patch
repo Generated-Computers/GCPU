@@ -462,7 +462,7 @@
      _PyObject.free(_PyObject.ctx, ptr);
  }
  
-@@ -882,6 +894,75 @@
+@@ -882,6 +894,79 @@
  #define narenas_highwater (state->mgmt.narenas_highwater)
  #define raw_allocated_blocks (state->mgmt.raw_allocated_blocks)
  
@@ -542,7 +542,7 @@
  Py_ssize_t
  _PyInterpreterState_GetAllocatedBlocks(PyInterpreterState *interp)
  {
-@@ -912,6 +993,9 @@
+@@ -912,6 +997,9 @@
              n += p->ref.count;
          }
      }
@@ -552,7 +552,7 @@
      return n;
  }
  
-@@ -1238,6 +1322,9 @@
+@@ -1238,6 +1326,9 @@
          arenaobj->pool_address += POOL_SIZE - excess;
      }
      arenaobj->ntotalpools = arenaobj->nfreepools;
@@ -562,7 +562,7 @@
  
      return arenaobj;
  }
-@@ -1560,6 +1647,12 @@
+@@ -1560,6 +1651,12 @@
  void *
  _PyObject_Malloc(void *ctx, size_t nbytes)
  {
@@ -575,7 +575,7 @@
      OMState *state = get_state();
      void* ptr = pymalloc_alloc(state, ctx, nbytes);
      if (LIKELY(ptr != NULL)) {
-@@ -1697,6 +1790,9 @@
+@@ -1697,6 +1794,9 @@
          /* mark arena region as not under control of obmalloc */
          arena_map_mark_used(state, ao->address, 0);
  #endif
@@ -585,7 +585,7 @@
  
          /* Free the entire arena. */
          _PyObject_Arena.free(_PyObject_Arena.ctx,
-@@ -1847,6 +1943,11 @@
+@@ -1847,6 +1947,11 @@
          return;
      }
  

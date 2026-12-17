@@ -102,7 +102,7 @@ def main():
     ap.add_argument("tokdir")
     ap.add_argument("--gpu", default="0")
     ap.add_argument("--only")
-    ap.add_argument("--repeat", type=int, default=70, help="crashes in a row: more than gcpu_serve has threads")
+    ap.add_argument("--repeat", type=int, default=270, help="crashes in a row: more than gcpu_serve has threads (256)")
     a = ap.parse_args()
     os.environ.update(CUDA_VISIBLE_DEVICES=a.gpu, AGENTD_GPU_ONLY="1", AGENTD_NPY_MPS="1", AGENTD_PY_SLOTS="1", AGENTD_CALL_DEADLINE_S="60")
     import agentd_host

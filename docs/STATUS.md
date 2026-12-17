@@ -56,9 +56,9 @@ remains next.
     of CPython, SQLite and musl is confined to a 4 GiB window of addresses that belongs to that one process, indirect calls go
     through a checked table, and return addresses are out of the program's reach. A program that uses a wrong pointer ends with
     "Segmentation fault" (exit 139). Damaged bytecode, `gc.get_referrers()` tricks and deep recursion are all just errors of
-    that call. The speed cost is about 12% on micro-benchmarks and 13% on the benchmark repos' test suites (median 0.43 s -> 0.48 s).
-    - `agentd_crash.py`: **66/66** programs, then 70 crashes in a row; python3 works after each of them.
-    - `npy_fuzz.py`: about **25,000** runs with random damage to the process memory or to bytecode, no GPU fault.
+    that call. The speed cost is about 13% on micro-benchmarks and 15% on the benchmark repos' test suites (median 0.43 s -> 0.49 s).
+    - `agentd_crash.py`: **66/66** programs, then 270 crashes in a row; python3 works after each of them.
+    - `npy_fuzz.py`: more than **35,000** runs with random damage to the process memory or to bytecode, no GPU fault.
     - `fuzz_syscalls.cpp`: 24 million random system calls under AddressSanitizer, no bad access. It found bugs that plain Python
       could reach (`os.stat(..., dir_fd=...)`, `truncate()` near 4 GB); they are fixed.
   - **The server survives a GPU fault:** `gcpu_serve.py` notices it within 20 s, fails the open requests with HTTP 503 and restarts
