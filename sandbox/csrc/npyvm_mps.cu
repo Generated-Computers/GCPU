@@ -181,6 +181,7 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
                 if (end_by && now_ns() >= end_by) { time_up(); go = 1; }   // its caller has given up already
             }
         }
+        __syncwarp(m);                               // (memory order: the lanes read what lane 0's acquire saw)
         go = __shfl_sync(m, go, 0);
         if (go == 2) return;
         if (go == 1) continue;
@@ -305,6 +306,7 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
                 __nanosleep(5000);
             }
         }
+        __syncwarp(m);
         if (__shfl_sync(m, quit_now, 0)) return;
 
         // 5. Copy stdout/stderr + status + compact overlay back to shared pinned bridge (warp-parallel)

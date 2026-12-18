@@ -94,7 +94,7 @@ static inline bool npy_set_limits(CUmodule m, size_t stack, CUdeviceptr window) 
         {"gcpu_stack_end", npy_stack_end_from(top, (uint32_t)stack), false},
         {"gcpu_stack_soft", npy_stack_soft_from(top, (uint32_t)stack), false},
         {"gcpu_win_hi", (uint32_t)(window >> 32), false},
-        {"gcpu_stack_top", top, true},
+        {"gcpu_stack_top", top, false},          // (an older cubin lacks it, and reads the workspace in an older layout)
     };
     for (auto &x : c) {
         CUdeviceptr p; size_t n;

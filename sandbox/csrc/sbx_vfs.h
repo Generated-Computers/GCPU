@@ -49,7 +49,8 @@ struct SbxVfs {
     uint32_t root_head;                      // 1-based head of top-level workspace children (0 = empty)
     const uint8_t *base_data;                // optional shared read-only base file data (CoW fork)
     uint64_t base_data_len;                  // offsets < base_data_len read from base_data; >= read from data
-};
+    uint32_t ws_nonce;                       // agentd: python3's copy of these contents (agentd.cu); 0 once they are replaced
+};                                           // (wholesale: rollback, clone, reset). WsVfs has it too; python3 does not read it
 
 // ------------------------------------------------------------------ output buffer
 struct SbxBuf {
@@ -384,7 +385,7 @@ SBX_HD static inline bool sbx_vfs_clone(SbxVfs *dst, const SbxVfs *src) {
     for (uint64_t i = 0; i < src->data_used; i++) dst->data[i] = src->data[i];
     dst->n_ino = src->n_ino; dst->paths_used = src->paths_used;
     dst->data_used = src->data_used; dst->data_live = src->data_live;
-    dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head;
+    dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head; dst->ws_nonce = 0;
     dst->base_data = src->base_data; dst->base_data_len = src->base_data_len;
     return true;
 }
@@ -403,7 +404,7 @@ SBX_HD static inline bool sbx_vfs_clone_cow(SbxVfs *dst, const SbxVfs *src) {
     dst->base_data = src_is_cow ? src->base_data : src->data;
     dst->base_data_len = src_is_cow ? src->base_data_len : src->data_used;
     dst->data_used = copy_data; dst->data_live = src_is_cow ? src->data_live : 0;
-    dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head;
+    dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head; dst->ws_nonce = 0;
     return true;
 }
 #ifdef __CUDACC__
@@ -422,7 +423,7 @@ __device__ static inline bool sbx_vfs_clone_block(SbxVfs *dst, const SbxVfs *src
     if (tid == 0) {
         dst->n_ino = src->n_ino; dst->paths_used = src->paths_used;
         dst->data_used = src->data_used; dst->data_live = src->data_live;
-        dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head;
+        dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head; dst->ws_nonce = 0;
         dst->base_data = src->base_data; dst->base_data_len = src->base_data_len;
     }
     __syncthreads();
@@ -449,7 +450,7 @@ __device__ static inline bool sbx_vfs_clone_cow_block(SbxVfs *dst, const SbxVfs 
         dst->base_data = src_is_cow ? src->base_data : src->data;
         dst->base_data_len = src_is_cow ? src->base_data_len : src->data_used;
         dst->data_used = copy_data; dst->data_live = src_is_cow ? src->data_live : 0;
-        dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head;
+        dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head; dst->ws_nonce = 0;
     }
     __syncthreads();
     return true;

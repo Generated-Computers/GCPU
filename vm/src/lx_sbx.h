@@ -26,6 +26,7 @@ struct WsVfs {
     uint32_t clock, err, sealed, root_head;
     const uint8_t *base_data;
     uint64_t base_data_len;
+    uint32_t ws_nonce;                       // (agentd's; not read here)
 };
 RV_HD const uint8_t *ws_data(const WsVfs *V, uint32_t idx) {
     const uint64_t off = V->ino[idx].data_off;

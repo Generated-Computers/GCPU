@@ -325,8 +325,11 @@ __device__ __noinline__ bool agd_py_commit(SbxVfs *V, SbxArena *A, const PyJob *
 
 // Per-slot MPS workspace cache tag (so back-to-back python3 calls on an unchanged workspace copy 0 bytes over PCIe).
 // bws[0..3] flags: bit 31 = unpacked by live proxy (preserving nfiles in bits 0..29); bit 30 = reuse if proxy lvfs_valid.
-struct AgdWsTag { const SbxVfs *v; uint64_t data_used, data_live; uint32_t clock, n_ino, paths_used; };
+// The clock and the sizes alone can come back with other contents (rollback, a new task in the same agent, a clone), so a
+// tag also holds a token that is stored in the workspace when it is packed and cleared by those (SbxVfs::ws_nonce).
+struct AgdWsTag { const SbxVfs *v; uint64_t data_used, data_live; uint32_t clock, n_ino, paths_used, nonce; };
 __device__ AgdWsTag g_py_ws_tag[256];
+__device__ uint32_t g_py_ws_nonce;
 enum : uint32_t { NPY_MPS_WS_CACHED_BIT = 0x80000000u, NPY_MPS_WS_REUSE_BIT = 0x40000000u, NPY_MPS_WS_COUNT_MASK = 0x3fffffffu };
 
 // Pack live VFS files & directories into a flat buffer for cross-process MPS npyvm (no VRAM pointers cross processes).
@@ -448,7 +451,8 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         if (slot < 256) {
             const AgdWsTag &T = g_py_ws_tag[slot];
             uint32_t hdr = *(const volatile uint32_t *)J->ram;
-            if ((hdr & NPY_MPS_WS_CACHED_BIT) && T.v == C->V && T.clock == C->V->clock && T.n_ino == C->V->n_ino &&
+            if ((hdr & NPY_MPS_WS_CACHED_BIT) && T.v == C->V && T.nonce && T.nonce == C->V->ws_nonce &&
+                T.clock == C->V->clock && T.n_ino == C->V->n_ino &&
                 T.data_used == C->V->data_used && T.data_live == C->V->data_live && T.paths_used == C->V->paths_used) {
                 *(volatile uint32_t *)J->ram = NPY_MPS_WS_REUSE_BIT | (hdr & NPY_MPS_WS_COUNT_MASK);
                 same = true;
@@ -456,7 +460,12 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         }
         if (!same) {
             agd_py_pack_ws(C->V, J->ram, c->ram_size);
-            if (slot < 256) g_py_ws_tag[slot] = {C->V, C->V->data_used, C->V->data_live, C->V->clock, C->V->n_ino, C->V->paths_used};
+            if (slot < 256) {
+                uint32_t k = atomicAdd(&g_py_ws_nonce, 1u) + 1u;
+                if (!k) k = atomicAdd(&g_py_ws_nonce, 1u) + 1u;
+                C->V->ws_nonce = k;
+                g_py_ws_tag[slot] = {C->V, C->V->data_used, C->V->data_live, C->V->clock, C->V->n_ino, C->V->paths_used, k};
+            }
         }
         J->io.ws = nullptr;
     } else {

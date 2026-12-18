@@ -31,6 +31,7 @@ SBX_HD static inline void sbx_vfs_rollback(SbxVfs *V, const SbxMark *M) {
     for (uint32_t k = 0; k < M->n_ino; k++) V->ino[k] = M->saved[k];
     V->n_ino = M->n_ino; V->paths_used = M->paths_used; V->clock = M->clock; V->root_head = M->root_head;
     V->data_used = M->data_used; V->data_live = M->data_live; V->err = 0;
+    V->ws_nonce = 0;                                 // (the clock went back: python3's copy may be of other contents)
 }
 
 // ------------------------------------------------------------------ grep / rg

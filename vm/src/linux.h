@@ -110,9 +110,18 @@ template <class H> RV_HD uint32_t kr(H& h, uint32_t off) { return *(const uint32
 template <class H> RV_HD void kw(H& h, uint32_t off, uint32_t v) { *(uint32_t*)(h.kmem + off) = v; }
 template <class H> RV_HD bool urange(H& h, uint32_t a, uint32_t n) { return n <= h.ram_size && a <= h.ram_size - n; }
 struct alignas(16) u128 { uint64_t a, b; };
+// The fast copies below need the guest's RAM as one block. It is one for every hart type but GHart<1> with more than one
+// hart (gpu_rt.h: the harts' words interleaved); for those whose p() is ram + a this is true at compile time.
+template <class H> RV_HD bool ucontig(H& h) { return h.p(4) == h.p(0) + 4; }
 template <class H> RV_HD void uzero(H& h, uint32_t a, uint32_t n) {
-    uint8_t* d = h.p(a);
     uint32_t i = 0;
+    if (!ucontig(h)) {
+        for (; i < n && ((a + i) & 3); i++) wr8(h, a + i, 0);
+        for (; i + 4 <= n; i += 4) *(uint32_t*)h.p(a + i) = 0;
+        for (; i < n; i++) wr8(h, a + i, 0);
+        return;
+    }
+    uint8_t* d = h.p(a);
     if (n >= 16) {
         uint32_t lead = (uint32_t)((8u - ((uintptr_t)d & 7u)) & 7u);
         for (; i < lead; i++) d[i] = 0;
@@ -182,11 +191,25 @@ RV_HD void fast_cpy8(uint8_t* dst, const uint8_t* src, uint32_t n) {
 }
 // guest -> guest copy (non-overlapping)
 template <class H> RV_HD void ucopy(H& h, uint32_t dst, uint32_t src, uint32_t n) {
-    if (n) fast_cpy8(h.p(dst), h.p(src), n);
+    if (!n) return;
+    if (ucontig(h)) { fast_cpy8(h.p(dst), h.p(src), n); return; }
+    uint32_t i = 0;
+    if (!((dst ^ src) & 3)) {
+        for (; i < n && ((dst + i) & 3); i++) wr8(h, dst + i, rd8(h, src + i));
+        for (; i + 4 <= n; i += 4) *(uint32_t*)h.p(dst + i) = *(const uint32_t*)h.p(src + i);
+    }
+    for (; i < n; i++) wr8(h, dst + i, rd8(h, src + i));
 }
 // memory (image, workspace) -> guest
 template <class H> RV_HD void pcopy(H& h, uint32_t dst, const uint8_t* s, uint32_t n) {
-    if (n) fast_cpy8(h.p(dst), s, n);
+    if (!n) return;
+    if (ucontig(h)) { fast_cpy8(h.p(dst), s, n); return; }
+    uint32_t i = 0;
+    if (!((dst ^ (uint32_t)(unsigned long long)s) & 3)) {
+        for (; i < n && ((dst + i) & 3); i++) wr8(h, dst + i, s[i]);
+        for (; i + 4 <= n; i += 4) *(uint32_t*)h.p(dst + i) = *(const uint32_t*)(s + i);
+    }
+    for (; i < n; i++) wr8(h, dst + i, s[i]);
 }
 
 RV_HD uint32_t f32(const uint8_t* fs, uint32_t off) { return *(const uint32_t*)(fs + off); }
@@ -576,7 +599,8 @@ template <class H> RV_HD uint32_t out_bytes(H& h, uint32_t stream, uint32_t buf,
         if (have < io->ocap) {
             uint32_t take = io->ocap - have;
             if (len < take) take = len;
-            if (take) fast_cpy8(d + have, h.p(buf), take);
+            if (take && ucontig(h)) fast_cpy8(d + have, h.p(buf), take);
+            else for (uint32_t i = 0; i < take; i++) d[have + i] = (uint8_t)rd8(h, buf + i);
         }
         io->on[s] = have + len > have ? have + len : 0xffffffffu;
         return len;
