@@ -11,6 +11,9 @@
 // dS1; dst extent 2 MiB+512 over the 2 MiB dPitched) -> the driver's extent
 // validation returned INVALID_VALUE, which was misattributed to WDDS. Fixed to
 // an in-bounds 4-row pitched copy so the explicit node constructs natively.
+// v2.2: N5_cross_device_rejected — a captured D2D copy whose endpoints live on
+// two different GPUs must be rejected (-7). Reports N/A (not counted) on
+// single-GPU hosts, where the arm's structure cannot exist by construction.
 // Build: nvcc -O2 -std=c++17 -arch=$ARCH converter_regress.cu -o converter_regress -lcuda -ldl
 // Run:   ./converter_regress /abs/path/memcpy_fix.so
 #include <cstdio>
@@ -22,13 +25,14 @@
 
 typedef int (*conv_t)(void *, int);
 static conv_t CONV = nullptr;
-static int fails = 0, passes = 0, skips = 0;
+static int fails = 0, passes = 0, skips = 0, not_applicable = 0;
 
 static void row(const char *test, const char *verdict, long long extra) {
     printf("{\"test\":\"%s\",\"verdict\":\"%s\",\"rc\":%lld}\n", test, verdict, extra);
     fflush(stdout);
     if (!strcmp(verdict, "PASS")) passes++;
     else if (!strcmp(verdict, "SKIP")) skips++;
+    else if (!strcmp(verdict, "NA")) not_applicable++;  // structure impossible on this host
     else fails++;
 }
 
@@ -75,6 +79,10 @@ static void memsetPlusCopy(cudaStream_t s) {
     cudaMemsetAsync(dBeeF, 0xAB, 4096, s);
     cudaMemcpyAsync(dB, dS2, N, cudaMemcpyDeviceToDevice, s);
 }
+static unsigned char *dX0 = nullptr, *dY1 = nullptr;  // N5: endpoints on two GPUs
+static void crossDevCopy(cudaStream_t s) {
+    cudaMemcpyAsync(dY1, dX0, 4096, cudaMemcpyDeviceToDevice, s);
+}
 static void emptyBody(cudaStream_t) {}
 
 // Live libcuda (never the nvcc link-time stub) for direct driver construction.
@@ -100,7 +108,8 @@ int main(int argc, char **argv) {
     {
         const char *pinned[] = {"cuGraphGetNodes", "cuGraphNodeGetType", "cuGraphMemcpyNodeGetParams",
                                 "cuGraphNodeGetDependencies_v2", "cuGraphNodeGetDependentNodes_v2",
-                                "cuGraphAddKernelNode_v2", "cuGraphAddDependencies_v2", "cuGraphDestroyNode"};
+                                "cuGraphAddKernelNode_v2", "cuGraphAddDependencies_v2", "cuGraphDestroyNode",
+                                "cuPointerGetAttribute", "cuCtxGetDevice"};
         int missing = 0;
         for (const char *nm : pinned)
             if (!dlsym(LC, nm)) { fprintf(stderr, "S0 missing: %s\n", nm); missing++; }
@@ -288,10 +297,46 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("CONVERT_REGRESS %d/%d PASS, %d skipped\n", passes, passes + fails + skips, skips);
-    // Every check in this battery is required (the SKIP arms are construction
-    // failures on N1/N3/N4, not optional platforms): a skipped check means the
-    // qualification battery did not actually exercise that rejection, so exit
-    // nonzero rather than report a clean pass.
+    // N5: negative — a captured D2D copy whose endpoints live on two different
+    // GPUs must be rejected (-7): the converted kernel copy only replays with
+    // peer access, which the converter cannot verify. The converter checks
+    // CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL against cuCtxGetDevice. On
+    // single-GPU hosts this structure cannot exist by construction — the arm
+    // reports NA (loudly, not counted) rather than silently passing.
+    {
+        int ndev = 0;
+        cudaGetDeviceCount(&ndev);
+        if (ndev < 2) {
+            row("N5_cross_device_rejected", "NA", ndev);
+        } else {
+            cudaSetDevice(0);
+            if (cudaMalloc(&dX0, 4096) != cudaSuccess) dX0 = nullptr;
+            cudaSetDevice(1);
+            if (cudaMalloc(&dY1, 4096) != cudaSuccess) dY1 = nullptr;
+            cudaSetDevice(0);
+            if (!dX0 || !dY1) {
+                row("N5_cross_device_rejected", "FAIL", -1);  // allocation failure is a harness failure
+            } else {
+                cudaGraph_t g = capture(crossDevCopy);
+                if (!g) row("N5_cross_device_rejected", "SKIP", 300);  // capture refused here
+                else {
+                    int rc = CONV((void *)g, 0);
+                    row("N5_cross_device_rejected", rc == -7 ? "PASS" : "FAIL", rc);
+                    cudaGraphDestroy(g);
+                }
+                cudaSetDevice(0); if (dX0) cudaFree(dX0);
+                cudaSetDevice(1); if (dY1) cudaFree(dY1);
+                cudaSetDevice(0);
+            }
+        }
+    }
+
+    printf("CONVERT_REGRESS %d/%d PASS, %d skipped, %d n/a\n",
+           passes, passes + fails + skips, skips, not_applicable);
+    // Every counted check in this battery is required (SKIP arms are node
+    // construction failures on N1/N3/N4/N5, not optional platforms; NA means
+    // the structure cannot exist on this host, e.g. N5 on a single-GPU box):
+    // a skipped check means the qualification battery did not actually
+    // exercise that rejection, so exit nonzero rather than report a clean pass.
     return (fails || skips) ? 1 : 0;
 }

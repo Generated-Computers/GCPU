@@ -118,7 +118,8 @@ class ABIBuffers:
 
 
 _MEMCPY_FIX = None
-if os.environ.get("GCPU_MEMCPY_KERNEL_ONLY"):
+if os.environ.get("GCPU_MEMCPY_KERNEL_ONLY") == "1":
+    # Only the literal "1" counts as enabled; "0" or other values must not turn it on.
     # WDDS/WSL drivers segfault in cudaGraphInstantiate when captured graphs embedded under a conditional
     # graph node contain MEMCPY nodes; rewrite them as equivalent copy-kernel nodes (kernel-only children).
     try:
@@ -127,7 +128,7 @@ if os.environ.get("GCPU_MEMCPY_KERNEL_ONLY"):
         _MEMCPY_FIX.convert_memcpy_nodes_v2.argtypes = [ctypes.c_void_p, ctypes.c_int]
         _MEMCPY_FIX.convert_memcpy_nodes_v2.restype = ctypes.c_int
     except (OSError, AttributeError) as e:
-        raise RuntimeError(f"Rebuild memcpy_fix.so with `make memcpy-fix ARCH=sm_120` ({e})") from e
+        raise RuntimeError(f"Rebuild memcpy_fix.so with `make memcpy-fix ARCH=<your arch>` (see docs/blackwell-sm120.md; {e})") from e
 
 
 def capture_raw(step, stream, pool, keep):
