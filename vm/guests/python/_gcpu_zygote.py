@@ -23,6 +23,9 @@ import json.decoder, json.encoder, email.utils, urllib.parse, html, xml.etree.El
 import sqlite3, sqlite3.dbapi2, getopt, optparse, colorsys, array, itertools, keyword, traceback  # noqa: E401
 
 _preloaded = set(sys.modules) - _startup
+_preloaded_by_top = {}
+for _m in _preloaded:
+    _preloaded_by_top.setdefault(_m.partition(".")[0], []).append(_m)
 
 # No threads or child processes on the GPU: say so (instead of "can't start new thread" / ENOSYS)
 import _thread  # noqa: E402
@@ -152,8 +155,12 @@ def _main():
         os.chdir(cwd)
     except OSError:
         pass
-    os.environ.clear()
-    os.environ.update(env)
+    for k in list(os.environ):
+        if k not in env:
+            del os.environ[k]
+    for k, v in env.items():
+        if os.environ.get(k) != v:
+            os.environ[k] = v
     sys.pycache_prefix = env.get("PYTHONPYCACHEPREFIX") or None
     if env.get("PYTHONDONTWRITEBYTECODE"):
         sys.dont_write_bytecode = True
@@ -245,16 +252,20 @@ def _main():
     # the import finds the local one, as in a fresh interpreter
     try:
         d = p0 or os.getcwd()
-        names = os.listdir(d)
-        tops = set()
-        for nm in names:
-            if nm.endswith(".py"):
-                tops.add(nm[:-3])
-            elif os.path.isfile(os.path.join(d, nm, "__init__.py")):
-                tops.add(nm)
-        for m in list(sys.modules):
-            if m in _preloaded and m.split(".")[0] in tops:
-                del sys.modules[m]
+        tops = []
+        with os.scandir(d) as it:
+            for ent in it:
+                nm = ent.name
+                if nm.endswith(".py"):
+                    t = nm[:-3]
+                    if t in _preloaded_by_top:
+                        tops.append(t)
+                elif nm in _preloaded_by_top and ent.is_dir(follow_symlinks=False):
+                    if os.path.isfile(os.path.join(d, nm, "__init__.py")):
+                        tops.append(nm)
+        for t in tops:
+            for m in _preloaded_by_top[t]:
+                sys.modules.pop(m, None)
     except OSError:
         pass
     # (no importlib.invalidate_caches(): sys.path[0] is new to this process, and in 3.12 that call imports

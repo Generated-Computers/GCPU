@@ -153,7 +153,7 @@ def _serve():
         _run_atexit = False
     except SystemExit as _e:
         _code = _exit_code(_e)
-    if _run_atexit:
+    if _run_atexit and atexit._ncallbacks():
         try:
             atexit._run_exitfuncs()
         except Exception:  # noqa: BLE001

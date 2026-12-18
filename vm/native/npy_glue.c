@@ -8,6 +8,7 @@ void __gcpu_set_breaker(int *);
 void _PyObject_BlockCache(int on);          /* obmalloc.c: in memory that does not survive the kernel */
 
 static char *zargv[] = {"/usr/bin/python3", "-I", "-c", "pass", NULL};
+static PyObject *g_serve_fn = NULL;
 
 int gcpu_main_init(void)
 {
@@ -34,7 +35,9 @@ int gcpu_main_init(void)
     const char *z = getenv("GCPU_ZYGOTE");
     PyObject *m = PyImport_ImportModule(z && *z ? z : "_gcpu_zygote_n");
     if (!m) { PyErr_Print(); return 4; }
+    g_serve_fn = PyObject_GetAttrString(m, "_serve");
     Py_DECREF(m);
+    if (!g_serve_fn) { PyErr_Print(); return 5; }
     _PyObject_BlockCache(0);
     __gcpu_set_breaker((int *)&PyInterpreterState_Main()->ceval.eval_breaker._value);
     return 0;
@@ -43,11 +46,7 @@ int gcpu_main_init(void)
 int gcpu_main_call(void)
 {
     _PyObject_BlockCache(1);
-    const char *z = getenv("GCPU_ZYGOTE");
-    PyObject *m = PyImport_ImportModule(z && *z ? z : "_gcpu_zygote_n");
-    if (!m) { PyErr_Print(); return 120; }
-    PyObject *r = PyObject_CallMethod(m, "_serve", NULL);
-    Py_DECREF(m);
+    PyObject *r = g_serve_fn ? PyObject_CallNoArgs(g_serve_fn) : NULL;
     if (!r) { PyErr_Print(); return 1; }
     long c = PyLong_AsLong(r);
     Py_DECREF(r);

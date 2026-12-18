@@ -88,9 +88,9 @@ __device__ __noinline__ void sbx_py_pack_ws(const SbxVfs *V, uint8_t *buf, uint3
         const uint32_t fl = (I.flags & SBX_I_DIR) ? SBX_I_DIR : 0u;
         nc_putle32(buf + o, fl); o += 4;
         nc_putle32(buf + o, pl); o += 4;
-        nc_cpy(buf + o, V->paths + I.path_off, pl); o += pl;
+        sbx_cpy_fast(buf + o, V->paths + I.path_off, pl); o += pl;
         nc_putle32(buf + o, dl); o += 4;
-        if (dl) { nc_cpy(buf + o, sbx_vfs_data(V, (int)i), dl); o += dl; }
+        if (dl) { sbx_cpy_fast(buf + o, sbx_vfs_data(V, (int)i), dl); o += dl; }
         n++;
     }
     nc_putle32(buf, n);
@@ -642,7 +642,7 @@ __device__ __noinline__ int sbx_gpu_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO
         put(v.name, v.nlen); puts_("="); put(v.val, v.vlen); q[n++] = 0;
     }
     const uint32_t nin = io->nin < J->incap ? io->nin : J->incap;
-    for (uint32_t k = 0; k < nin; k++) J->inbuf[k] = io->in[k];
+    if (nin) sbx_cpy_fast(J->inbuf, io->in, nin);
     J->io.req = q; J->io.req_n = n;
     J->io.in = nin ? J->inbuf : nullptr; J->io.in_n = nin;
     J->io.out[0] = J->obuf[0]; J->io.out[1] = J->obuf[1]; J->io.ocap = c->ocap; J->io.on[0] = J->io.on[1] = 0;
@@ -665,7 +665,7 @@ __device__ __noinline__ int sbx_gpu_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO
     if (is_mps) { __threadfence_system(); sbx_st_rel_sys(&J->state, PJ_RUN); }
     else { __threadfence(); sbx_st_rel(&J->state, PJ_RUN); }
     while ((is_mps ? sbx_ld_acq_sys(&J->state) : sbx_ld_acq(&J->state)) != PJ_DONE) {
-        __nanosleep(50000);
+        __nanosleep(5000);
     }
     const uint32_t ocap = c->ocap;
     const uint32_t n0 = J->io.on[0] < ocap ? J->io.on[0] : ocap;

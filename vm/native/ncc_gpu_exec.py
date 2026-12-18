@@ -48,8 +48,10 @@ def compile_c_to_cubin(c_files: list[str], out_cubin: str, npy_root: str, cuda_d
 
         subprocess.run([os.path.join(llvm_bin, "llvm-link"), "-o", prog_bc] + bcs + [rt_bc], check=True)
         subprocess.run([os.path.join(llvm_bin, "llvm-link"), "-o", linked_bc, prog_bc, "--only-needed", libc_bc], check=True)
-        api = ["-internalize-public-api-list=gcpu_" + s for s in
-               "entry serve dispatch ctl fault win_hi stack_over stack_end stack_soft usp image rel image_bytes rel_n data_end".split()]
+        api = (["-internalize-public-api-list=gcpu_" + s for s in
+                "entry serve dispatch ctl fault win_hi stack_over stack_end stack_soft usp image rel image_bytes rel_n data_end".split()] +
+               ["-internalize-public-api-list=__gcpu_" + s for s in
+                "memcpy memmove memset memcmp memchr strlen strcmp strncmp".split()])
         subprocess.run([os.path.join(llvm_bin, "opt"), *api, "-expand-variadics-override=lowering",
                         f"-passes=internalize,globaldce,default<{opt_level}>,expand-variadics", "-o", o2_bc, linked_bc], check=True)
         subprocess.run([os.path.join(llvm_bin, "opt"), "-load-pass-plugin=" + os.path.join(npy_root, "bin", "gcpu_sandbox.so"),

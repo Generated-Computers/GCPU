@@ -87,8 +87,10 @@ struct Sandbox : PassInfoMixin<Sandbox> {
     Module *M;
     const DataLayout *DL;
     LLVMContext *C;
-    Type *I8, *I32, *I64, *Ptr;
+    Type *I8, *I32, *I64, *Ptr, *PtrG;
     GlobalVariable *WinHi, *Fault, *Usp, *Over;
+    std::map<StringRef, Function *> fastFns;
+    Function *FnMemcpy = nullptr, *FnMemmove = nullptr, *FnMemset = nullptr;
     std::vector<Function *> user;
     // functions as pointers: value = NPY_FN_HI : 8 * index
     std::map<Function *, uint32_t> fnIndex;
@@ -97,7 +99,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
     std::map<GlobalVariable *, uint64_t> at;
     std::vector<uint8_t> image;
     std::vector<uint32_t> rel;                          // image offsets whose upper word is the window's
-    unsigned nAccess = 0, nSafe = 0, nCheck = 0, nAlign = 0, nReuse = 0, nAlloca = 0, nUnsafe = 0, nLocal = 0, nFrames = 0, nSites = 0, nCopies = 0, nReports = 0;
+    unsigned nAccess = 0, nSafe = 0, nCheck = 0, nAlign = 0, nReuse = 0, nAlloca = 0, nUnsafe = 0, nLocal = 0, nFrames = 0, nSites = 0, nCopies = 0, nReports = 0, nFastMem = 0;
     uint64_t maxFrame = 0; std::string maxFrameFn;
 
     struct FrameInfo { uint64_t size; unsigned align; };
@@ -520,7 +522,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             }
             if ((uint64_t)hi + a.size <= size && std::min(al, baseAl) >= a.align) {
                 nSafe++;
-                if (!isa<AllocaInst, Argument>(O) && !isa<MemIntrinsic, CallBase>(a.I)) setAddr(a, P, B.CreateAddrSpaceCast(P, PointerType::get(*C, 1)), 0, B);
+                if (!isa<AllocaInst, Argument>(O) && !isa<MemIntrinsic, CallBase>(a.I)) setAddr(a, P, B.CreateIntToPtr(B.CreatePtrToInt(P, I64), PtrG), 0, B);
                 return;
             }
         }
@@ -530,7 +532,13 @@ struct Sandbox : PassInfoMixin<Sandbox> {
         if (off < -MARGIN || off + (int64_t)a.size > MARGIN || isa<Constant>(B0)) { B0 = P; off = 0; }
         // (an access of length 0 has no address)
         auto note = [&](Value *v) { wrong(S, B, a.len ? B.CreateSelect(B.CreateICmpEQ(a.len, ConstantInt::get(a.len->getType(), 0)), ConstantInt::get(I32, 0), v) : v); };
-        auto make = [&](Value *lo32, unsigned align) { Seen s; s.lo = lo32; s.align = align; s.generic = winPtr(S, B, lo32); s.glob = B.CreateAddrSpaceCast(s.generic, PointerType::get(*C, 1)); return s; };
+        auto make = [&](Value *lo32, unsigned align) {
+            Seen s; s.lo = lo32; s.align = align;
+            Value *a64 = B.CreateOr(S.hi64, B.CreateZExt(lo32, I64));
+            s.generic = B.CreateIntToPtr(a64, Ptr);
+            s.glob = B.CreateIntToPtr(a64, PtrG);
+            return s;
+        };
         Seen s = T.lookup(B0);
         if (!s.generic) {
             // An element of an array: the array's address may be known to be aligned.
@@ -610,6 +618,46 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             } else nReports++;
         }
     }
+    bool fastMemCall(FnState &S, Instruction *I) {
+        auto isLocalStack = [&](Value *V) {
+            Value *U = getUnderlyingObject(V);
+            return isa<AllocaInst, Argument>(U) && S.frames.count(U);
+        };
+        if (auto *MI = dyn_cast<MemIntrinsic>(I)) {
+            if (MI->isVolatile() || MI->getDestAddressSpace() != 0) return false;
+            auto *MT = dyn_cast<MemTransferInst>(MI);
+            if (MT && MT->getSourceAddressSpace() != 0) return false;
+            if (auto *K = dyn_cast<ConstantInt>(MI->getLength()); K && K->getZExtValue() <= 64) return false;
+            if (isLocalStack(MI->getRawDest()) || (MT && isLocalStack(MT->getRawSource()))) return false;
+            IRBuilder<> B(MI);
+            Value *len = B.CreateZExtOrTrunc(MI->getLength(), I64);
+            if (isa<MemCpyInst>(MI) && FnMemcpy) {
+                B.CreateCall(FnMemcpy, {MI->getRawDest(), MT->getRawSource(), len});
+                MI->eraseFromParent(); nFastMem++; return true;
+            }
+            if (isa<MemMoveInst>(MI) && FnMemmove) {
+                B.CreateCall(FnMemmove, {MI->getRawDest(), MT->getRawSource(), len});
+                MI->eraseFromParent(); nFastMem++; return true;
+            }
+            if (auto *MS = dyn_cast<MemSetInst>(MI); MS && FnMemset) {
+                B.CreateCall(FnMemset, {MS->getRawDest(), B.CreateZExt(MS->getValue(), I32), len});
+                MI->eraseFromParent(); nFastMem++; return true;
+            }
+            return false;
+        }
+        if (auto *CB = dyn_cast<CallBase>(I); CB && !CB->isInlineAsm()) {
+            if (auto *G = dyn_cast<Function>(CB->getCalledOperand())) {
+                auto it = fastFns.find(G->getName());
+                if (it != fastFns.end() && it->second->getFunctionType() == CB->getFunctionType()) {
+                    for (Value *arg : CB->args()) if (arg->getType()->isPointerTy() && isLocalStack(arg)) return false;
+                    CB->setCalledFunction(it->second);
+                    nFastMem++;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     void addresses(FnState &S) {
         DominatorTree DT(*S.F);
         Table T;
@@ -620,6 +668,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             st.push_back({N, N->begin(), std::make_unique<Table::ScopeTy>(T)});
             for (Instruction &I : make_early_inc_range(*N->getBlock())) {
                 known(&I);
+                if (fastMemCall(S, &I)) continue;
                 SmallVector<Acc, 4> as;
                 accesses(&I, as);
                 for (Acc &a : as) access(S, a, T);
@@ -890,7 +939,13 @@ struct Sandbox : PassInfoMixin<Sandbox> {
 
     PreservedAnalyses run(Module &Mod, ModuleAnalysisManager &) {
         M = &Mod; DL = &M->getDataLayout(); C = &M->getContext();
-        I8 = Type::getInt8Ty(*C); I32 = Type::getInt32Ty(*C); I64 = Type::getInt64Ty(*C); Ptr = PointerType::get(*C, 0);
+        I8 = Type::getInt8Ty(*C); I32 = Type::getInt32Ty(*C); I64 = Type::getInt64Ty(*C); Ptr = PointerType::get(*C, 0); PtrG = PointerType::get(*C, 1);
+        for (const char *nm : {"memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp"}) {
+            if (Function *F = M->getFunction((std::string("__gcpu_") + nm)); F && !F->isDeclaration() && isKernel(*F)) fastFns[nm] = F;
+        }
+        FnMemcpy = fastFns.count("memcpy") ? fastFns["memcpy"] : nullptr;
+        FnMemmove = fastFns.count("memmove") ? fastFns["memmove"] : nullptr;
+        FnMemset = fastFns.count("memset") ? fastFns["memset"] : nullptr;
         WinHi = M->getGlobalVariable("gcpu_win_hi", true); Fault = M->getGlobalVariable("gcpu_fault", true);
         Over = M->getGlobalVariable("gcpu_stack_over", true);
         if (!WinHi || WinHi->getAddressSpace() != 4 || !WinHi->isExternallyInitialized() || !Fault || !Over) die("the runtime (gcpu_rt.cpp) is missing");
@@ -972,7 +1027,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             for (FnState &S : fs) o << S.id << " " << S.F->getName() << "\n";
         }
         errs() << "gcpu-sandbox: " << user.size() << " functions; " << nAccess << " accesses: " << nSafe << " in bounds by construction, "
-               << nReuse << " of an address made safe before, " << nCheck << " new addresses, " << nAlign << " alignments; " << nReports
+               << nReuse << " of an address made safe before, " << nCheck << " new addresses, " << nAlign << " alignments; " << nFastMem << " fast mem/str calls; " << nReports
                << " places to report a wrong one; " << nCopies << " functions with a copy for private arguments; stack variables: " << nAlloca << ", "
                << nUnsafe << " moved, " << nLocal << " of them for a part of one block (" << nFrames << " functions with a second frame, largest "
                << maxFrame << " bytes, " << maxFrameFn << "); " << nSites << " indirect calls of " << tramps.size()

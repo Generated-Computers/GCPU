@@ -322,6 +322,12 @@ __device__ __noinline__ bool agd_py_commit(SbxVfs *V, SbxArena *A, const PyJob *
     return ok;
 }
 
+// Per-slot MPS workspace cache tag (so back-to-back python3 calls on an unchanged workspace copy 0 bytes over PCIe).
+// bws[0..3] flags: bit 31 = unpacked by live proxy (preserving nfiles in bits 0..29); bit 30 = reuse if proxy lvfs_valid.
+struct AgdWsTag { const SbxVfs *v; uint64_t data_used, data_live; uint32_t clock, n_ino, paths_used; };
+__device__ AgdWsTag g_py_ws_tag[256];
+enum : uint32_t { NPY_MPS_WS_CACHED_BIT = 0x80000000u, NPY_MPS_WS_REUSE_BIT = 0x40000000u, NPY_MPS_WS_COUNT_MASK = 0x3fffffffu };
+
 // Pack live VFS files & directories into a flat buffer for cross-process MPS npyvm (no VRAM pointers cross processes).
 __device__ __noinline__ void agd_py_pack_ws(const SbxVfs *V, uint8_t *buf, uint32_t cap) {
     if (cap < 8) return;
@@ -334,11 +340,11 @@ __device__ __noinline__ void agd_py_pack_ws(const SbxVfs *V, uint8_t *buf, uint3
         const uint32_t fl = (I.flags & SBX_I_DIR) ? SBX_I_DIR : 0u;
         for (int b = 0; b < 4; b++) buf[o + b] = (uint8_t)(fl >> (8 * b)); o += 4;
         for (int b = 0; b < 4; b++) buf[o + b] = (uint8_t)(pl >> (8 * b)); o += 4;
-        for (uint32_t z = 0; z < pl; z++) buf[o++] = V->paths[I.path_off + z];
+        sbx_cpy_fast(buf + o, V->paths + I.path_off, pl); o += pl;
         for (int b = 0; b < 4; b++) buf[o + b] = (uint8_t)(dl >> (8 * b)); o += 4;
         if (dl) {
             const uint8_t *wd = sbx_vfs_data(V, (int)i);
-            for (uint32_t z = 0; z < dl; z++) buf[o++] = wd[z];
+            sbx_cpy_fast(buf + o, wd, dl); o += dl;
         }
         n++;
     }
@@ -426,13 +432,27 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         put(v.name, v.nlen); puts_("="); put(v.val, v.vlen); q[n++] = 0;
     }
     const uint32_t nin = io->nin < J->incap ? io->nin : J->incap;
-    for (uint32_t k = 0; k < nin; k++) J->inbuf[k] = io->in[k];
+    if (nin) sbx_cpy_fast(J->inbuf, io->in, nin);
     J->io.req = q; J->io.req_n = n;
     J->io.in = nin ? J->inbuf : nullptr; J->io.in_n = nin;
     J->io.out[0] = J->obuf[0]; J->io.out[1] = J->obuf[1]; J->io.ocap = c->ocap; J->io.on[0] = J->io.on[1] = 0;
     J->io.merged = io->out == io->err;
+    const uint32_t slot = (uint32_t)(J - c->jobs);
     if (is_mps) {
-        agd_py_pack_ws(C->V, J->ram, c->ram_size);
+        bool same = false;
+        if (slot < 256) {
+            const AgdWsTag &T = g_py_ws_tag[slot];
+            uint32_t hdr = *(const volatile uint32_t *)J->ram;
+            if ((hdr & NPY_MPS_WS_CACHED_BIT) && T.v == C->V && T.clock == C->V->clock && T.n_ino == C->V->n_ino &&
+                T.data_used == C->V->data_used && T.data_live == C->V->data_live && T.paths_used == C->V->paths_used) {
+                *(volatile uint32_t *)J->ram = NPY_MPS_WS_REUSE_BIT | (hdr & NPY_MPS_WS_COUNT_MASK);
+                same = true;
+            }
+        }
+        if (!same) {
+            agd_py_pack_ws(C->V, J->ram, c->ram_size);
+            if (slot < 256) g_py_ws_tag[slot] = {C->V, C->V->data_used, C->V->data_live, C->V->clock, C->V->n_ino, C->V->paths_used};
+        }
         J->io.ws = nullptr;
     } else {
         J->io.ws = (const rv::lx::WsVfs *)C->V;
@@ -448,11 +468,10 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     if (is_mps) { J->t_end = dl; J->pad = 0; }       // the sidecar ends the call at dl (npyvm_mps.cu)
     if (is_mps) { __threadfence_system(); st_rel_sys(&J->state, PJ_RUN); }
     else { __threadfence(); st_rel(&J->state, PJ_RUN); }
-    const uint32_t slot = (uint32_t)(J - c->jobs);
     agd_wmon(AGW_PY, slot, false);
     uint64_t end_at = dl;
     for (uint32_t spin = 0; (is_mps ? ld_acq_sys(&J->state) : ld_acq(&J->state)) != PJ_DONE; spin++) {
-        __nanosleep(50000);
+        __nanosleep(5000);
         if (sh_stopped(S) && (!end_at || end_at > agd_now_ns())) {   // the task was cancelled: end the call now
             end_at = agd_now_ns();
             if (is_mps) *(volatile uint64_t *)&J->t_end = end_at;
@@ -462,7 +481,7 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         // C loop that cannot be interrupted), give up: the slot is recycled when the call has ended.
         const uint64_t t = agd_now_ns();
         if ((end_at && t > end_at && (t > end_at + (is_mps ? 5000000000ull : 1000000000ull) || (is_mps && !VU32(J->pad)))) || gone()) {
-            if (slot < 256) VU32(g_py_abandon[slot]) = 1;
+            if (slot < 256) { VU32(g_py_abandon[slot]) = 1; g_py_ws_tag[slot].v = nullptr; }
             __threadfence();
             if (gone()) sb_s(io->err, "python3: killed: python3 could not be restarted on this GPU system\n");
             else if (!sh_stopped(S) && agd_call_expired()) { sb_s(io->err, "python3: " SH_KILLED_MSG); S->said = true; }

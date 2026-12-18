@@ -432,7 +432,27 @@
      return _PyMem.malloc(_PyMem.ctx, size);
  }
  
-@@ -729,6 +732,9 @@
+@@ -712,6 +715,9 @@
+     OBJECT_STAT_INC_COND(allocations4k, elsize >= 512 && elsize < 4094);
+     OBJECT_STAT_INC_COND(allocations_big, elsize >= 4094);
+     OBJECT_STAT_INC(allocations);
++#ifdef __NVPTX__
++    if (_PyMem.calloc == _PyObject_Calloc) return _PyObject_Calloc(NULL, nelem, elsize);
++#endif
+     return _PyMem.calloc(_PyMem.ctx, nelem, elsize);
+ }
+ 
+@@ -721,6 +727,9 @@
+     /* see PyMem_RawMalloc() */
+     if (new_size > (size_t)PY_SSIZE_T_MAX)
+         return NULL;
++#ifdef __NVPTX__
++    if (_PyMem.realloc == _PyObject_Realloc) return _PyObject_Realloc(NULL, ptr, new_size);
++#endif
+     return _PyMem.realloc(_PyMem.ctx, ptr, new_size);
+ }
+ 
+@@ -729,6 +738,9 @@
  PyMem_Free(void *ptr)
  {
      OBJECT_STAT_INC(frees);
@@ -442,7 +462,7 @@
      _PyMem.free(_PyMem.ctx, ptr);
  }
  
-@@ -798,6 +804,9 @@
+@@ -798,6 +810,9 @@
      OBJECT_STAT_INC_COND(allocations4k, size >= 512 && size < 4094);
      OBJECT_STAT_INC_COND(allocations_big, size >= 4094);
      OBJECT_STAT_INC(allocations);
@@ -452,7 +472,27 @@
      return _PyObject.malloc(_PyObject.ctx, size);
  }
  
-@@ -827,6 +836,9 @@
+@@ -810,6 +825,9 @@
+     OBJECT_STAT_INC_COND(allocations4k, elsize >= 512 && elsize < 4094);
+     OBJECT_STAT_INC_COND(allocations_big, elsize >= 4094);
+     OBJECT_STAT_INC(allocations);
++#ifdef __NVPTX__
++    if (_PyObject.calloc == _PyObject_Calloc) return _PyObject_Calloc(NULL, nelem, elsize);
++#endif
+     return _PyObject.calloc(_PyObject.ctx, nelem, elsize);
+ }
+ 
+@@ -819,6 +837,9 @@
+     /* see PyMem_RawMalloc() */
+     if (new_size > (size_t)PY_SSIZE_T_MAX)
+         return NULL;
++#ifdef __NVPTX__
++    if (_PyObject.realloc == _PyObject_Realloc) return _PyObject_Realloc(NULL, ptr, new_size);
++#endif
+     return _PyObject.realloc(_PyObject.ctx, ptr, new_size);
+ }
+ 
+@@ -827,6 +848,9 @@
  PyObject_Free(void *ptr)
  {
      OBJECT_STAT_INC(frees);
@@ -473,7 +513,7 @@
 +
 +   Shared memory is gone when the kernel ends, so the cache is emptied before the interpreter's snapshot is taken, and starts
 +   empty in every run (npy_glue.c). It only holds blocks of the main interpreter: it is switched off when another one is made. */
-+#define BC_DEPTH 16                                        /* blocks per size class; a power of 2 (sandbox_pass.cpp) */
++#define BC_DEPTH 32                                        /* blocks per size class; a power of 2 (sandbox_pass.cpp) */
 +static void *__attribute__((address_space(3))) bc_blocks[NB_SMALL_SIZE_CLASSES][BC_DEPTH];
 +static __attribute__((address_space(3))) unsigned int bc_n[NB_SMALL_SIZE_CLASSES];
 +static __attribute__((address_space(3))) unsigned int bc_on;
@@ -562,7 +602,24 @@
  
      return arenaobj;
  }
-@@ -1560,6 +1651,12 @@
+@@ -1557,10 +1663,34 @@
++#ifdef __NVPTX__
++static __attribute__((noinline)) void *
++_PyObject_Malloc_slow(void *ctx, size_t nbytes)
++{
++    OMState *state = get_state();
++    void* ptr = pymalloc_alloc(state, ctx, nbytes);
++    if (LIKELY(ptr != NULL)) {
++        return ptr;
++    }
++    ptr = PyMem_RawMalloc(nbytes);
++    if (ptr != NULL) {
++        raw_allocated_blocks++;
++    }
++    return ptr;
++}
++#endif
++
  void *
  _PyObject_Malloc(void *ctx, size_t nbytes)
  {
@@ -571,10 +628,23 @@
 +    if (LIKELY(bp != NULL)) {
 +        return bp;
 +    }
++    return _PyObject_Malloc_slow(ctx, nbytes);
 +#endif
      OMState *state = get_state();
      void* ptr = pymalloc_alloc(state, ctx, nbytes);
      if (LIKELY(ptr != NULL)) {
+@@ -1580,6 +1710,13 @@
+     assert(elsize == 0 || nelem <= (size_t)PY_SSIZE_T_MAX / elsize);
+     size_t nbytes = nelem * elsize;
+ 
++#ifdef __NVPTX__
++    void *bp = bc_get(nbytes);
++    if (LIKELY(bp != NULL)) {
++        memset(bp, 0, nbytes);
++        return bp;
++    }
++#endif
+     OMState *state = get_state();
 @@ -1697,6 +1794,9 @@
          /* mark arena region as not under control of obmalloc */
          arena_map_mark_used(state, ao->address, 0);
@@ -585,7 +655,25 @@
  
          /* Free the entire arena. */
          _PyObject_Arena.free(_PyObject_Arena.ctx,
-@@ -1847,6 +1947,11 @@
+@@ -1840,12 +1977,30 @@
++#ifdef __NVPTX__
++static __attribute__((noinline)) void
++_PyObject_Free_slow(void *ctx, void *p)
++{
++    OMState *state = get_state();
++    if (UNLIKELY(!pymalloc_free(state, ctx, p))) {
++        /* pymalloc didn't allocate this address */
++        PyMem_RawFree(p);
++        raw_allocated_blocks--;
++    }
++}
++#endif
++
+ void
+ _PyObject_Free(void *ctx, void *p)
+ {
+     /* PyObject_Free(NULL) has no effect */
+     if (p == NULL) {
          return;
      }
  
@@ -593,6 +681,8 @@
 +    if (LIKELY(bc_put(p))) {
 +        return;
 +    }
++    _PyObject_Free_slow(ctx, p);
++    return;
 +#endif
      OMState *state = get_state();
      if (UNLIKELY(!pymalloc_free(state, ctx, p))) {

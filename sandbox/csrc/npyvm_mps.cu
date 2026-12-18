@@ -99,10 +99,48 @@ __device__ __forceinline__ void wr32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
-// Persistent proxy kernel: 1 block x nslots threads. Bridges mapped pinned /dev/shm <-> local VRAM gcpu_serve.
+// Warp-cooperative aligned copy (32 threads/slot = coalesced 256-byte PCIe bursts!).
+__device__ __forceinline__ void warp_cpy(uint8_t *dst, const uint8_t *src, uint32_t n, uint32_t lane) {
+    const unsigned m = 0xffffffffu;
+    uint64_t du = __shfl_sync(m, (unsigned long long)(uintptr_t)dst, 0);
+    uint64_t su = __shfl_sync(m, (unsigned long long)(uintptr_t)src, 0);
+    n = __shfl_sync(m, n, 0);
+    dst = (uint8_t *)(uintptr_t)du;
+    src = (const uint8_t *)(uintptr_t)su;
+    if (n < 256) {
+        if (lane == 0 && n) sbx_cpy_fast(dst, src, n);
+        __syncwarp(m);
+        return;
+    }
+    uint32_t lead = (uint32_t)((8u - ((uintptr_t)dst & 7u)) & 7u);
+    if (lane < lead) dst[lane] = src[lane];
+    dst += lead; src += lead; n -= lead;
+    const uint32_t srem = (uint32_t)((uintptr_t)src & 7u);
+    if (srem == 0) {
+        uint64_t *d8 = (uint64_t *)dst; const uint64_t *s8 = (const uint64_t *)src;
+        uint32_t q = n >> 3;
+        for (uint32_t i = lane; i < q; i += 32) d8[i] = s8[i];
+        uint32_t done = q << 3; dst += done; src += done; n -= done;
+    } else {
+        const uint64_t *s8 = (const uint64_t *)(src - srem);
+        uint64_t *d8 = (uint64_t *)dst;
+        const uint32_t shl = srem * 8u, shr = 64u - shl;
+        uint32_t q = (n - 8u) >> 3;
+        for (uint32_t i = lane; i < q; i += 32) {
+            uint64_t lo = s8[i], hi = s8[i + 1];
+            d8[i] = (lo >> shl) | (hi << shr);
+        }
+        uint32_t done = q << 3; dst += done; src += done; n -= done;
+    }
+    if (lane < n) dst[lane] = src[lane];
+    __syncwarp(m);
+}
+
+// Persistent proxy kernel: 1 warp (32 threads) per slot. Bridges mapped pinned /dev/shm <-> local VRAM gcpu_serve.
 __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
-    const uint32_t k = threadIdx.x;
-    if (blockIdx.x != 0 || k >= nslots) return;
+    const uint32_t k = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31u;
+    const unsigned m = 0xffffffffu;
+    if (k >= nslots) return;
     ProxySlot &P = slots[k];
     PyCtl *bc = P.bctl, *lc = P.lctl;
     PyJob *bj = P.bjob, *lj = P.ljob;
@@ -110,12 +148,15 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
     // Wire V's backing arrays inside our local VRAM slab
     const uint32_t hcap = P.vfs_ino * 2u;
     const uint32_t pcap = P.vfs_ino * 128u;
-    uint8_t *m = P.lvfs_mem;
-    V->ino = (SbxInode *)m; m += (size_t)P.vfs_ino * sizeof(SbxInode);
-    V->htab = (uint32_t *)m; m += (size_t)hcap * sizeof(uint32_t);
-    V->paths = m; m += pcap;
-    V->data = m;
-    V->ino_cap = P.vfs_ino; V->hcap = hcap; V->paths_cap = pcap; V->data_cap = P.vfs_data;
+    if (lane == 0) {
+        uint8_t *mptr = P.lvfs_mem;
+        V->ino = (SbxInode *)mptr; mptr += (size_t)P.vfs_ino * sizeof(SbxInode);
+        V->htab = (uint32_t *)mptr; mptr += (size_t)hcap * sizeof(uint32_t);
+        V->paths = mptr; mptr += pcap;
+        V->data = mptr;
+        V->ino_cap = P.vfs_ino; V->hcap = hcap; V->paths_cap = pcap; V->data_cap = P.vfs_data;
+    }
+    __syncwarp(m);
 
     auto time_up = [&]() {                    // answer the call: its time is up, no output, no files changed
         bj->io.on[0] = bj->io.on[1] = 0; bj->end = PY_BUDGET; bj->exit_code = 137; bj->cause = bj->pc = 0; bj->icount = 0;
@@ -123,139 +164,205 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
         __threadfence_system();
         st_rel_sys(&bj->state, PJ_DONE);
     };
+    bool lvfs_valid = false;
     for (;;) {
-        while (ld_acq_sys(&bj->state) != PJ_RUN) {
-            if (ld_acq_sys(&bc->stop)) {
-                st_rel_gpu(&lc->stop, 1u);
-                return;
+        uint32_t go = 0;
+        if (lane == 0) {
+            while (ld_acq_sys(&bj->state) != PJ_RUN) {
+                if (ld_acq_sys(&bc->stop)) {
+                    st_rel_gpu(&lc->stop, 1u);
+                    go = 2; break;
+                }
+                if (ld_acq_gpu(P.quit)) { go = 2; break; }
+                __nanosleep(5000);
             }
-            if (ld_acq_gpu(P.quit)) return;
-            __nanosleep(20000);
-        }
-        const uint64_t end_by = bj->t_end;
-        if (end_by && now_ns() >= end_by) { time_up(); continue; }       // its caller has given up already
-        bj->pad = 1;
-        // 1. Copy request and stdin from shared pinned bridge into local VRAM
-        const uint32_t rn = bj->io.req_n < lj->reqcap ? bj->io.req_n : lj->reqcap;
-        for (uint32_t i = 0; i < rn; i++) lj->reqbuf[i] = P.breq[i];
-        const uint32_t in_n = bj->io.in_n < lj->incap ? bj->io.in_n : lj->incap;
-        for (uint32_t i = 0; i < in_n; i++) lj->inbuf[i] = P.bin[i];
-
-        bj->pad = 2;
-        // 2. Unpack serialized workspace into local VRAM SbxVfs (zero cross-process VRAM pointers)
-        for (uint32_t i = 0; i < V->hcap; i++) V->htab[i] = 0;
-        V->n_ino = 0; V->paths_used = 0; V->data_used = 0; V->data_live = 0;
-        V->clock = 1; V->err = 0; V->sealed = 0;
-        sbx_vfs_init(V);
-        const uint32_t nfiles = rd32(P.bws);
-        uint32_t o = 4;
-        for (uint32_t i = 0; i < nfiles && o + 12 <= NPY_MPS_WS_CAP; i++) {
-            const uint32_t fl = rd32(P.bws + o); o += 4;
-            const uint32_t pl = rd32(P.bws + o); o += 4;
-            if (o + pl + 4 > NPY_MPS_WS_CAP) break;
-            const uint8_t *path = P.bws + o; o += pl;
-            const uint32_t dl = rd32(P.bws + o); o += 4;
-            if (o + dl > NPY_MPS_WS_CAP) break;
-            const uint8_t *data = P.bws + o; o += dl;
-            if (fl & SBX_I_DIR) {
-                sbx_vfs_parents(V, path, pl);
-                sbx_vfs_get(V, path, pl, true);
-            } else {
-                sbx_vfs_parents(V, path, pl);
-                sbx_vfs_write(V, path, pl, dl ? data : path, dl);
+            if (go == 0) {
+                const uint64_t end_by = bj->t_end;
+                if (end_by && now_ns() >= end_by) { time_up(); go = 1; }   // its caller has given up already
             }
         }
+        go = __shfl_sync(m, go, 0);
+        if (go == 2) return;
+        if (go == 1) continue;
 
-        bj->pad = 3;
-        // 3. Dispatch to local gcpu_serve (unmodified python_sql.cubin)
-        lj->io.req = lj->reqbuf; lj->io.req_n = rn;
-        lj->io.in = in_n ? lj->inbuf : nullptr; lj->io.in_n = in_n;
-        lj->io.out[0] = lj->obuf[0]; lj->io.out[1] = lj->obuf[1];
-        lj->io.ocap = lc->ocap; lj->io.on[0] = lj->io.on[1] = 0;
-        lj->io.merged = bj->io.merged;
-        lj->io.ws = (const rv::lx::WsVfs *)V;
-        lj->io.seed = bj->io.seed;
-        const uint64_t t0 = now_ns();
-        uint64_t budget = bj->budget ? bj->budget : lc->budget;          // 6 "instructions" per us of GPU time
-        if (end_by) {
-            const uint64_t left = end_by > t0 ? (end_by - t0) / 1000ull * 6ull : 0ull;
-            if (left < budget) budget = left ? left : 1ull;
+        uint32_t rn = 0, in_n = 0;
+        if (lane == 0) {
+            bj->pad = 1;
+            rn = bj->io.req_n < lj->reqcap ? bj->io.req_n : lj->reqcap;
+            in_n = bj->io.in_n < lj->incap ? bj->io.in_n : lj->incap;
         }
-        lj->budget = budget;
-        lj->end = 0;
-        lj->t_post = bj->t_post;
-        __threadfence();
-        st_rel_gpu(&lj->state, PJ_RUN);
+        // 1. Copy request and stdin from shared pinned bridge into local VRAM (warp-parallel)
+        warp_cpy(lj->reqbuf, P.breq, rn, lane);
+        warp_cpy(lj->inbuf, P.bin, in_n, lane);
 
-        bj->pad = 4;
-        // 4. Wait for local gcpu_serve to finish
-        uint64_t limit = t0 + budget * 1000ull / 6ull + P.grace_ns;
-        bool stopping = false;
-        while (ld_acq_gpu(&lj->state) != PJ_DONE) {
-            const uint64_t t = now_ns();
-            if (!stopping && ld_acq_sys(&bc->stop)) {                    // the watcher ends the call
-                stopping = true;
-                st_rel_gpu(&lc->stop, 1u);
-                if (t + P.grace_ns < limit) limit = t + P.grace_ns;
-            }
-            const uint64_t e = *(volatile uint64_t *)&bj->t_end;          // the caller ends the call early (task cancelled)
-            if (e && e < t) {
-                asm volatile("st.release.gpu.u64 [%0], %1;" :: "l"(P.deadline), "l"(1ull) : "memory");
-                if (e + P.grace_ns < limit) limit = e + P.grace_ns;
-            }
-            if (ld_acq_gpu(P.quit)) return;                              // (the next worker runs this call again)
-            if (t > limit) {                                             // nothing on the GPU can interrupt it
-                bc->NPY_MPS_ENDED = NPY_MPS_STUCK;
-                time_up();
-                st_rel_gpu(P.quit, 1u);
-                return;
-            }
-            __nanosleep(20000);
+        // 2. Unpack serialized workspace into local VRAM SbxVfs (warp-parallel; skip if unchanged and lvfs_valid on this worker)
+        uint32_t hdr = 0, o = 4;
+        if (lane == 0) {
+            bj->pad = 2;
+            hdr = rd32(P.bws);
         }
+        hdr = __shfl_sync(m, hdr, 0);
+        const bool reuse = (hdr & 0x40000000u) != 0 && lvfs_valid;
+        const uint32_t nfiles = hdr & 0x3fffffffu;
+        if (!reuse) {
+            for (uint32_t i = lane; i < hcap; i += 32) V->htab[i] = 0;
+            __syncwarp(m);
+            if (lane == 0) {
+                V->n_ino = 0; V->paths_used = 0; V->data_used = 0; V->data_live = 0;
+                V->clock = 1; V->err = 0; V->sealed = 0;
+                sbx_vfs_init(V);
+            }
+            for (uint32_t i = 0; i < nfiles; i++) {
+                uint8_t *fdst = nullptr; const uint8_t *fsrc = nullptr; uint32_t flen = 0;
+                uint32_t stop_unpack = 0;
+                if (lane == 0) {
+                    if (o + 12 > NPY_MPS_WS_CAP) { stop_unpack = 1; }
+                    else {
+                        const uint32_t fl = rd32(P.bws + o); o += 4;
+                        const uint32_t pl = rd32(P.bws + o); o += 4;
+                        if (o + pl + 4 > NPY_MPS_WS_CAP) { stop_unpack = 1; }
+                        else {
+                            const uint8_t *path = P.bws + o; o += pl;
+                            const uint32_t dl = rd32(P.bws + o); o += 4;
+                            if (o + dl > NPY_MPS_WS_CAP) { stop_unpack = 1; }
+                            else {
+                                const uint8_t *data = P.bws + o; o += dl;
+                                if (fl & SBX_I_DIR) {
+                                    sbx_vfs_parents(V, path, pl);
+                                    sbx_vfs_get(V, path, pl, true);
+                                } else {
+                                    int idx = sbx_vfs_write(V, path, pl, path, 0);
+                                    if (idx >= 0 && dl && V->data_used + dl <= V->data_cap) {
+                                        SbxInode *I = &V->ino[idx];
+                                        I->data_off = V->base_data_len + V->data_used;
+                                        I->size = dl;
+                                        fdst = V->data + V->data_used;
+                                        fsrc = data;
+                                        flen = dl;
+                                        V->data_used += dl;
+                                        V->data_live += dl;
+                                    } else if (idx >= 0 && dl) {
+                                        V->err = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (__shfl_sync(m, stop_unpack, 0)) break;
+                if (__shfl_sync(m, flen, 0)) warp_cpy(fdst, fsrc, flen, lane);
+            }
+            lvfs_valid = true;
+        }
+        if (lane == 0) wr32(P.bws, 0x80000000u | nfiles);   // mark lvfs cached while preserving nfiles in bits 0..29
 
-        bj->pad = 5;
-        // 5. Copy stdout/stderr + status + compact overlay back to shared pinned bridge
-        const uint32_t ocap = NPY_MPS_OUT_CAP;
-        const uint32_t n0 = lj->io.on[0] < ocap ? lj->io.on[0] : ocap;
-        const uint32_t n1 = lj->io.on[1] < ocap ? lj->io.on[1] : ocap;
-        for (uint32_t i = 0; i < n0; i++) P.bout0[i] = lj->obuf[0][i];
-        for (uint32_t i = 0; i < n1; i++) P.bout1[i] = lj->obuf[1][i];
-        bj->io.on[0] = n0; bj->io.on[1] = n1;
-        bj->end = lj->end; bj->exit_code = lj->exit_code;
-        bj->cause = lj->cause; bj->tval = lj->tval; bj->pc = lj->pc;
-        bj->icount = lj->icount; bj->t_start = lj->t_start; bj->t_end = lj->t_end;
+        // 3 & 4. Dispatch to local gcpu_serve and wait for it to finish (lane 0)
+        uint32_t quit_now = 0;
+        if (lane == 0) {
+            bj->pad = 3;
+            lj->io.req = lj->reqbuf; lj->io.req_n = rn;
+            lj->io.in = in_n ? lj->inbuf : nullptr; lj->io.in_n = in_n;
+            lj->io.out[0] = lj->obuf[0]; lj->io.out[1] = lj->obuf[1];
+            lj->io.ocap = lc->ocap; lj->io.on[0] = lj->io.on[1] = 0;
+            lj->io.merged = bj->io.merged;
+            lj->io.ws = (const rv::lx::WsVfs *)V;
+            lj->io.seed = bj->io.seed;
+            const uint64_t t0 = now_ns();
+            const uint64_t end_by = bj->t_end;
+            uint64_t budget = bj->budget ? bj->budget : lc->budget;          // 6 "instructions" per us of GPU time
+            if (end_by) {
+                const uint64_t left = end_by > t0 ? (end_by - t0) / 1000ull * 6ull : 0ull;
+                if (left < budget) budget = left ? left : 1ull;
+            }
+            lj->budget = budget;
+            lj->end = 0;
+            lj->t_post = bj->t_post;
+            __threadfence();
+            st_rel_gpu(&lj->state, PJ_RUN);
+
+            bj->pad = 4;
+            uint64_t limit = t0 + budget * 1000ull / 6ull + P.grace_ns;
+            bool stopping = false;
+            while (ld_acq_gpu(&lj->state) != PJ_DONE) {
+                const uint64_t t = now_ns();
+                if (!stopping && ld_acq_sys(&bc->stop)) {                    // the watcher ends the call
+                    stopping = true;
+                    st_rel_gpu(&lc->stop, 1u);
+                    if (t + P.grace_ns < limit) limit = t + P.grace_ns;
+                }
+                const uint64_t e = *(volatile uint64_t *)&bj->t_end;          // the caller ends the call early (task cancelled)
+                if (e && e < t) {
+                    asm volatile("st.release.gpu.u64 [%0], %1;" :: "l"(P.deadline), "l"(1ull) : "memory");
+                    if (e + P.grace_ns < limit) limit = e + P.grace_ns;
+                }
+                if (ld_acq_gpu(P.quit)) { quit_now = 1; break; }             // (the next worker runs this call again)
+                if (t > limit) {                                             // nothing on the GPU can interrupt it
+                    bc->NPY_MPS_ENDED = NPY_MPS_STUCK;
+                    time_up();
+                    st_rel_gpu(P.quit, 1u);
+                    quit_now = 1; break;
+                }
+                __nanosleep(5000);
+            }
+        }
+        if (__shfl_sync(m, quit_now, 0)) return;
+
+        // 5. Copy stdout/stderr + status + compact overlay back to shared pinned bridge (warp-parallel)
+        uint32_t n0 = 0, n1 = 0;
+        if (lane == 0) {
+            bj->pad = 5;
+            const uint32_t ocap = NPY_MPS_OUT_CAP;
+            n0 = lj->io.on[0] < ocap ? lj->io.on[0] : ocap;
+            n1 = lj->io.on[1] < ocap ? lj->io.on[1] : ocap;
+        }
+        warp_cpy(P.bout0, lj->obuf[0], n0, lane);
+        warp_cpy(P.bout1, lj->obuf[1], n1, lane);
 
         namespace lx = rv::lx;
         uint32_t oo = 4, on = 0;
         for (uint32_t i = 0; i < lx::NOVL; i++) {
-            const uint8_t *e = lj->kmem + lx::ov(i);
-            const uint32_t fl = *(const uint32_t *)(e + lx::OF_FLAGS);
-            if (!(fl & lx::OV_USED)) continue;
-            const uint32_t pl = *(const uint32_t *)(e + lx::OF_PLEN);
-            const uint8_t *ep = e + lx::OF_PATH;
-            const bool is_file = !(fl & (lx::OV_DIR | lx::OV_WHITEOUT));
-            const uint32_t addr = is_file ? *(const uint32_t *)(e + lx::OF_ADDR) : 0u;
-            const uint32_t sz   = (is_file && addr) ? *(const uint32_t *)(e + lx::OF_SIZE) : 0u;
-            if (oo + 12u + pl + sz > NPY_MPS_OV_CAP) break;
-            wr32(P.bov + oo, fl); oo += 4;
-            wr32(P.bov + oo, pl); oo += 4;
-            for (uint32_t z = 0; z < pl; z++) P.bov[oo++] = ep[z];
-            wr32(P.bov + oo, sz); oo += 4;
-            if (sz) {
-                const uint8_t *src = lj->ram + addr;
-                for (uint32_t z = 0; z < sz; z++) P.bov[oo++] = src[z];
+            uint8_t *fdst = nullptr; const uint8_t *fsrc = nullptr; uint32_t flen = 0;
+            uint32_t stop_ov = 0;
+            if (lane == 0) {
+                const uint8_t *e = lj->kmem + lx::ov(i);
+                const uint32_t fl = *(const uint32_t *)(e + lx::OF_FLAGS);
+                if (fl & lx::OV_USED) {
+                    const uint32_t pl = *(const uint32_t *)(e + lx::OF_PLEN);
+                    const uint8_t *ep = e + lx::OF_PATH;
+                    const bool is_file = !(fl & (lx::OV_DIR | lx::OV_WHITEOUT));
+                    const uint32_t addr = is_file ? *(const uint32_t *)(e + lx::OF_ADDR) : 0u;
+                    const uint32_t sz   = (is_file && addr) ? *(const uint32_t *)(e + lx::OF_SIZE) : 0u;
+                    if (oo + 12u + pl + sz > NPY_MPS_OV_CAP) { stop_ov = 1; }
+                    else {
+                        wr32(P.bov + oo, fl); oo += 4;
+                        wr32(P.bov + oo, pl); oo += 4;
+                        sbx_cpy_fast(P.bov + oo, ep, pl); oo += pl;
+                        wr32(P.bov + oo, sz); oo += 4;
+                        if (sz) { fdst = P.bov + oo; fsrc = lj->ram + addr; flen = sz; oo += sz; }
+                        on++;
+                    }
+                }
             }
-            on++;
+            if (__shfl_sync(m, stop_ov, 0)) break;
+            if (__shfl_sync(m, flen, 0)) warp_cpy(fdst, fsrc, flen, lane);
         }
-        wr32(P.bov, on);
 
-        // statistics (gcpu_serve's own leave out the calls that end in exit())
-        atomicAdd(&bc->calls, 1ull); atomicAdd(&bc->instr, (unsigned long long)lj->icount);
-        atomicAdd(&bc->run_ns, (unsigned long long)(lj->t_end - lj->t_start)); atomicAdd(&bc->wait_ns, (unsigned long long)(lj->t_start - lj->t_post));
+        if (lane == 0) {
+            bj->io.on[0] = n0; bj->io.on[1] = n1;
+            bj->end = lj->end; bj->exit_code = lj->exit_code;
+            bj->cause = lj->cause; bj->tval = lj->tval; bj->pc = lj->pc;
+            bj->icount = lj->icount; bj->t_start = lj->t_start; bj->t_end = lj->t_end;
+            wr32(P.bov, on);
 
-        st_rel_gpu(&lj->state, PJ_FREE);
-        __threadfence_system();
-        st_rel_sys(&bj->state, PJ_DONE);
+            // statistics (gcpu_serve's own leave out the calls that end in exit())
+            atomicAdd(&bc->calls, 1ull); atomicAdd(&bc->instr, (unsigned long long)lj->icount);
+            atomicAdd(&bc->run_ns, (unsigned long long)(lj->t_end - lj->t_start)); atomicAdd(&bc->wait_ns, (unsigned long long)(lj->t_start - lj->t_post));
+
+            st_rel_gpu(&lj->state, PJ_FREE);
+            __threadfence_system();
+            st_rel_sys(&bj->state, PJ_DONE);
+        }
+        __syncwarp(m);
     }
 }
 
@@ -518,7 +625,8 @@ int main(int argc, char **argv) {
     std::vector<CUstream> serve_st(nslots);
     CUstream proxy_st;
     CK(cuStreamCreate(&proxy_st, CU_STREAM_NON_BLOCKING));
-    mps_proxy_kernel<<<1, nslots, 0, (cudaStream_t)proxy_st>>>(dps, nslots);
+    const uint32_t pgrid = (nslots + 31u) / 32u, pblk = (nslots < 32u ? nslots : 32u) * 32u;
+    mps_proxy_kernel<<<pgrid, pblk, 0, (cudaStream_t)proxy_st>>>(dps, nslots);
     if (cudaGetLastError() != cudaSuccess) { fprintf(stderr, "npyvm-mps: proxy launch failed\n"); return 1; }
     // Every call that ends abnormally (a crash, os._exit(), the time limit) uses up one of gcpu_serve's threads. When they are
     // used up, the kernel ends and is started again; a thread per slot sleeps until then. Pick the largest block size that still

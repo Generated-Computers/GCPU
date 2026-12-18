@@ -53,8 +53,49 @@ struct SbxVfs {
 struct SbxBuf {
     uint8_t *p; uint32_t n, cap; uint32_t trunc;
 };
+// Fast alignment-safe copy (8B/16B aligned reads & writes, critical for PCIe mapped memory and VFS bulk I/O).
+SBX_HD static inline void sbx_cpy_fast(uint8_t *dst, const uint8_t *src, uint32_t n) {
+    if (n < 16) {
+        for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+        return;
+    }
+    uint32_t lead = (uint32_t)((8u - ((uintptr_t)dst & 7u)) & 7u);
+    for (uint32_t i = 0; i < lead; i++) dst[i] = src[i];
+    dst += lead; src += lead; n -= lead;
+    const uint32_t srem = (uint32_t)((uintptr_t)src & 7u);
+    if (srem == 0) {
+        if (((uintptr_t)dst & 15u) == 0 && ((uintptr_t)src & 15u) == 0) {
+            struct u16 { uint64_t a, b; } __attribute__((aligned(16)));
+            u16 *d16 = (u16 *)dst; const u16 *s16 = (const u16 *)src;
+            uint32_t q = n >> 4;
+            for (uint32_t i = 0; i < q; i++) d16[i] = s16[i];
+            uint32_t done = q << 4; dst += done; src += done; n -= done;
+        }
+        uint64_t *d8 = (uint64_t *)dst; const uint64_t *s8 = (const uint64_t *)src;
+        uint32_t q = n >> 3;
+        for (uint32_t i = 0; i < q; i++) d8[i] = s8[i];
+        uint32_t done = q << 3; dst += done; src += done; n -= done;
+    } else if (n >= 16) {
+        const uint64_t *s8 = (const uint64_t *)(src - srem);
+        uint64_t *d8 = (uint64_t *)dst;
+        const uint32_t shl = srem * 8u, shr = 64u - shl;
+        uint64_t cur = s8[0];
+        uint32_t q = (n - 8u) >> 3;
+        for (uint32_t i = 0; i < q; i++) {
+            uint64_t nxt = s8[i + 1];
+            d8[i] = (cur >> shl) | (nxt << shr);
+            cur = nxt;
+        }
+        uint32_t done = q << 3; dst += done; src += done; n -= done;
+    }
+    for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+}
 SBX_HD static inline void sb_put(SbxBuf *b, const uint8_t *s, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++) { if (b->n < b->cap) b->p[b->n++] = s[i]; else { b->trunc = 1; return; } }
+    if (!n) return;
+    uint32_t avail = b->n < b->cap ? b->cap - b->n : 0;
+    uint32_t take = n <= avail ? n : avail;
+    if (take) { sbx_cpy_fast(b->p + b->n, s, take); b->n += take; }
+    if (take < n) b->trunc = 1;
 }
 SBX_HD static inline void sb_c(SbxBuf *b, char c) { if (b->n < b->cap) b->p[b->n++] = (uint8_t)c; else b->trunc = 1; }
 SBX_HD static inline void sb_s(SbxBuf *b, const char *s) { while (*s) sb_c(b, *s++); }
@@ -243,7 +284,7 @@ SBX_HD static inline int sbx_vfs_write(SbxVfs *V, const uint8_t *path, uint32_t 
     SbxInode *I = &V->ino[idx];
     if (I->size && I->data_off >= V->base_data_len) V->data_live -= I->size;
     I->data_off = V->base_data_len + V->data_used;
-    for (uint32_t k = 0; k < len; k++) V->data[V->data_used++] = d[k];
+    if (len) { sbx_cpy_fast(V->data + V->data_used, d, len); V->data_used += len; }
     I->size = len; I->mtime = ++V->clock;
     V->data_live += len;
     return idx;
@@ -253,7 +294,7 @@ SBX_HD static inline void sbx_vfs_unlink(SbxVfs *V, int idx) {
     SbxInode *I = &V->ino[idx];
     if (V->sealed && I->path_len && SBX_SEALED(V->paths[I->path_off])) return;
     if (!(I->flags & SBX_I_DIR) && I->size && I->data_off >= V->base_data_len) V->data_live -= I->size;
-    I->flags |= SBX_I_DEAD; I->size = 0;
+    I->flags |= SBX_I_DEAD; I->size = 0; ++V->clock;
 }
 
 // Is inode `idx` inside directory `dir` (relative path, "" = root)? depth1: direct child only.

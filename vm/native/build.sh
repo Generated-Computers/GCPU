@@ -121,6 +121,9 @@ cubin)
   for s in entry serve dispatch ctl fault win_hi stack_over stack_end stack_soft usp image rel image_bytes rel_n data_end; do
     API="$API -internalize-public-api-list=gcpu_$s"
   done
+  for s in memcpy memmove memset memcmp memchr strlen strcmp strncmp; do
+    API="$API -internalize-public-api-list=__gcpu_$s"
+  done
   $L/opt $API -expand-variadics-override=lowering -passes="internalize,globaldce,${OPTPIPE:-default<O2>},expand-variadics" \
     -o $OUT.o2.bc $OUT.linked.bc
   fi
