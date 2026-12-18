@@ -26,6 +26,9 @@ _preloaded = set(sys.modules) - _startup
 _preloaded_by_top = {}
 for _m in _preloaded:
     _preloaded_by_top.setdefault(_m.partition(".")[0], []).append(_m)
+_preloaded_py = frozenset(k + ".py" for k in _preloaded_by_top)
+_preloaded_dirs = frozenset(_preloaded_by_top)
+_preloaded_any = _preloaded_py | _preloaded_dirs
 
 # No threads or child processes on the GPU: say so (instead of "can't start new thread" / ENOSYS)
 import _thread  # noqa: E402
@@ -248,26 +251,21 @@ def _main():
         p0 = ""
     if not no_path:
         sys.path.insert(0, p0)
-    # modules preloaded by the zygote that this directory shadows (a local statistics.py, ...) are dropped, so
-    # the import finds the local one, as in a fresh interpreter
-    try:
-        d = p0 or os.getcwd()
-        tops = []
-        with os.scandir(d) as it:
-            for ent in it:
-                nm = ent.name
-                if nm.endswith(".py"):
-                    t = nm[:-3]
-                    if t in _preloaded_by_top:
-                        tops.append(t)
-                elif nm in _preloaded_by_top and ent.is_dir(follow_symlinks=False):
-                    if os.path.isfile(os.path.join(d, nm, "__init__.py")):
-                        tops.append(nm)
-        for t in tops:
-            for m in _preloaded_by_top[t]:
-                sys.modules.pop(m, None)
-    except OSError:
-        pass
+        # modules preloaded by the zygote that this directory shadows (a local statistics.py, ...) are dropped, so
+        # the import finds the local one, as in a fresh interpreter
+        try:
+            d = p0 or os.getcwd()
+            names = os.listdir(d)
+            if not _preloaded_any.isdisjoint(names):
+                for nm in _preloaded_any.intersection(names):
+                    if nm.endswith(".py"):
+                        for m in _preloaded_by_top[nm[:-3]]:
+                            sys.modules.pop(m, None)
+                    elif os.path.isfile(os.path.join(d, nm, "__init__.py")):
+                        for m in _preloaded_by_top[nm]:
+                            sys.modules.pop(m, None)
+        except OSError:
+            pass
     # (no importlib.invalidate_caches(): sys.path[0] is new to this process, and in 3.12 that call imports
     # importlib.metadata, ~30 M instructions)
     main = types.ModuleType("__main__")

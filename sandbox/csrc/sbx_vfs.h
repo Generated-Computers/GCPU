@@ -35,6 +35,7 @@ struct SbxInode {
     uint64_t data_off;
     uint32_t path_off, path_len;
     uint32_t size, mode, mtime, flags;
+    uint32_t child_head, next_sib;           // 1-based inode indices (0 = empty) for O(degree) directory listing
 };
 
 struct SbxVfs {
@@ -45,6 +46,7 @@ struct SbxVfs {
     uint32_t clock;                          // logical mtime
     uint32_t err;                            // sticky: 1 = out of inodes/paths/data
     uint32_t sealed;                         // 1: the /skills namespace is read-only
+    uint32_t root_head;                      // 1-based head of top-level workspace children (0 = empty)
     const uint8_t *base_data;                // optional shared read-only base file data (CoW fork)
     uint64_t base_data_len;                  // offsets < base_data_len read from base_data; >= read from data
 };
@@ -243,14 +245,32 @@ SBX_HD static inline int sbx_vfs_get(SbxVfs *V, const uint8_t *path, uint32_t n,
     for (uint32_t k = 0; k < n; k++) V->paths[V->paths_used++] = path[k];
     I->data_off = 0; I->size = 0; I->mode = dir ? 0755 : 0644; I->mtime = ++V->clock;
     I->flags = SBX_I_USED | (dir ? SBX_I_DIR : 0);
+    I->child_head = 0; I->next_sib = 0;
     V->htab[p] = idx + 1;
+    // Link into parent directory's 1-based child list for O(degree) listing (dead entries stay linked and are skipped).
+    if (n > 0) {
+        int slash = -1;
+        for (uint32_t k = n; k-- > 0;) if (path[k] == '/') { slash = (int)k; break; }
+        if (slash < 0) {
+            if (!SBX_RESERVED(path[0])) { I->next_sib = V->root_head; V->root_head = idx + 1; }
+        } else {
+            int par = sbx_vfs_lookup(V, path, (uint32_t)slash);
+            if (par >= 0) { I->next_sib = V->ino[par].child_head; V->ino[par].child_head = idx + 1; }
+        }
+    }
     return (int)idx;
+}
+
+SBX_HD static inline uint32_t sbx_vfs_child_head(const SbxVfs *V, const uint8_t *dir, uint32_t nd) {
+    if (nd == 0) return V->root_head;
+    int d = sbx_vfs_lookup(V, dir, nd);
+    return d >= 0 ? V->ino[d].child_head : 0u;
 }
 
 SBX_HD static inline int sbx_vfs_get(SbxVfs *V, const uint8_t *path, uint32_t n, bool dir);
 // A fresh workspace: the private /tmp directory exists from the start.
 SBX_HD static inline void sbx_vfs_init(SbxVfs *V) {
-    V->base_data = 0; V->base_data_len = 0;
+    V->base_data = 0; V->base_data_len = 0; V->root_head = 0;
     const uint8_t tmp[4] = {SBX_TMP_MARK, 't', 'm', 'p'};
     sbx_vfs_get(V, tmp, 4, true);
 }
@@ -364,7 +384,7 @@ SBX_HD static inline bool sbx_vfs_clone(SbxVfs *dst, const SbxVfs *src) {
     for (uint64_t i = 0; i < src->data_used; i++) dst->data[i] = src->data[i];
     dst->n_ino = src->n_ino; dst->paths_used = src->paths_used;
     dst->data_used = src->data_used; dst->data_live = src->data_live;
-    dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed;
+    dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head;
     dst->base_data = src->base_data; dst->base_data_len = src->base_data_len;
     return true;
 }
@@ -383,7 +403,7 @@ SBX_HD static inline bool sbx_vfs_clone_cow(SbxVfs *dst, const SbxVfs *src) {
     dst->base_data = src_is_cow ? src->base_data : src->data;
     dst->base_data_len = src_is_cow ? src->base_data_len : src->data_used;
     dst->data_used = copy_data; dst->data_live = src_is_cow ? src->data_live : 0;
-    dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed;
+    dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head;
     return true;
 }
 #ifdef __CUDACC__
@@ -402,7 +422,7 @@ __device__ static inline bool sbx_vfs_clone_block(SbxVfs *dst, const SbxVfs *src
     if (tid == 0) {
         dst->n_ino = src->n_ino; dst->paths_used = src->paths_used;
         dst->data_used = src->data_used; dst->data_live = src->data_live;
-        dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed;
+        dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head;
         dst->base_data = src->base_data; dst->base_data_len = src->base_data_len;
     }
     __syncthreads();
@@ -429,7 +449,7 @@ __device__ static inline bool sbx_vfs_clone_cow_block(SbxVfs *dst, const SbxVfs 
         dst->base_data = src_is_cow ? src->base_data : src->data;
         dst->base_data_len = src_is_cow ? src->base_data_len : src->data_used;
         dst->data_used = copy_data; dst->data_live = src_is_cow ? src->data_live : 0;
-        dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed;
+        dst->clock = src->clock; dst->err = src->err; dst->sealed = src->sealed; dst->root_head = src->root_head;
     }
     __syncthreads();
     return true;

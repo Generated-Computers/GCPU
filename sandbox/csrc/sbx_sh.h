@@ -1057,8 +1057,10 @@ SBX_HD static SBX_NOINLINE int bi_ls(SbxSh *S, int argc, SbxArg *av, SbxIO *io) 
             stack_n--;
             uint8_t *rel = stk[stack_n]; uint32_t r = stkn[stack_n];
             int m = 0;
-            for (uint32_t k = 0; k < V->n_ino; k++) if (sbx_vfs_under(V, (int)k, rel, r, true)) {
+            for (uint32_t ce = sbx_vfs_child_head(V, rel, r); ce && ce <= V->n_ino; ce = V->ino[ce - 1].next_sib) {
+                uint32_t k = ce - 1;
                 const SbxInode &I = V->ino[k];
+                if ((I.flags & (SBX_I_USED | SBX_I_DEAD)) != SBX_I_USED) continue;
                 uint32_t s0 = r ? r + 1 : 0;
                 bool hidden = V->paths[I.path_off + s0] == '.';
                 if (hidden && !all && !almost) continue;
@@ -1186,7 +1188,8 @@ SBX_HD static SBX_NOINLINE int bi_rm(SbxSh *S, int argc, SbxArg *av, SbxIO *io, 
         bool dir = V->ino[e].flags & SBX_I_DIR;
         if (rmdir) {
             bool empty = true;
-            for (uint32_t k = 0; k < V->n_ino; k++) if (sbx_vfs_under(V, (int)k, rel, (uint32_t)r, true)) { empty = false; break; }
+            for (uint32_t ce = sbx_vfs_child_head(V, rel, (uint32_t)r); ce && ce <= V->n_ino; ce = V->ino[ce - 1].next_sib)
+                if ((V->ino[ce - 1].flags & (SBX_I_USED | SBX_I_DEAD)) == SBX_I_USED) { empty = false; break; }
             if (!dir) { sb_s(io->err, "rmdir: failed to remove '"); sb_put(io->err, av[i].p, av[i].n); sb_s(io->err, "': Not a directory\n"); st = 1; continue; }
             if (!empty) { sb_s(io->err, "rmdir: failed to remove '"); sb_put(io->err, av[i].p, av[i].n); sb_s(io->err, "': Directory not empty\n"); st = 1; continue; }
             sbx_vfs_unlink(V, e); continue;

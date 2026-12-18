@@ -99,7 +99,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
     std::map<GlobalVariable *, uint64_t> at;
     std::vector<uint8_t> image;
     std::vector<uint32_t> rel;                          // image offsets whose upper word is the window's
-    unsigned nAccess = 0, nSafe = 0, nCheck = 0, nAlign = 0, nReuse = 0, nAlloca = 0, nUnsafe = 0, nLocal = 0, nFrames = 0, nSites = 0, nCopies = 0, nReports = 0, nFastMem = 0;
+    unsigned nAccess = 0, nSafe = 0, nGepSafe = 0, nSelReuse = 0, nCheck = 0, nAlign = 0, nReuse = 0, nAlloca = 0, nUnsafe = 0, nLocal = 0, nFrames = 0, nSites = 0, nCopies = 0, nReports = 0, nFastMem = 0;
     uint64_t maxFrame = 0; std::string maxFrameFn;
 
     struct FrameInfo { uint64_t size; unsigned align; };
@@ -550,14 +550,46 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             return s;
         };
         Seen s = T.lookup(B0);
+        if (s.generic) {
+            nReuse++;
+        } else if (auto *Sel = dyn_cast<SelectInst>(B0)) {
+            Seen s1 = T.lookup(Sel->getTrueValue()), s2 = T.lookup(Sel->getFalseValue());
+            if (s1.generic && s2.generic) {
+                Value *cond = B.CreateFreeze(Sel->getCondition());
+                s.lo = B.CreateSelect(cond, s1.lo, s2.lo);
+                s.generic = B.CreateSelect(cond, s1.generic, s2.generic);
+                s.glob = B.CreateSelect(cond, s1.glob, s2.glob);
+                s.align = std::min(s1.align, s2.align);
+                nSelReuse++;
+                nReuse++;
+            }
+        }
         if (!s.generic) {
-            // An element of an array: the array's address may be known to be aligned.
+            // An element of an array: the array's address may be known to be aligned,
+            // and if its index range stays within the window guard margin, no check is needed at all.
             Value *V = B0;
             unsigned al = 1;
             if (auto *G = dyn_cast<GetElementPtrInst>(B0)) {
                 int64_t o0;
                 Value *P0 = stripConst(G->getPointerOperand(), o0);
                 if (Seen q = T.lookup(P0); q.generic && std::abs(o0) < MARGIN) {
+                    int64_t glo = 0, ghi = 0;
+                    unsigned gal = 16;
+                    if (!a.len && gepRange(cast<GEPOperator>(G), glo, ghi, gal, /*constOnly=*/false)) {
+                        const int64_t totLo = o0 + glo + off, totHi = o0 + ghi + off;
+                        const unsigned effAl = std::min({q.align, lowBit(o0), gal, lowBit(off)});
+                        if (totLo >= -MARGIN && totHi + (int64_t)a.size <= MARGIN && effAl >= a.align) {
+                            Value *base = isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(a.I) ? q.glob : q.generic;
+                            if (o0) base = B.CreatePtrAdd(base, ConstantInt::getSigned(I64, o0));
+                            SmallVector<Value *, 4> idxs;
+                            for (Value *idx : G->indices()) idxs.push_back(isa<Constant>(idx) ? idx : B.CreateFreeze(idx));
+                            Value *p = B.CreateGEP(G->getSourceElementType(), base, idxs);
+                            if (off) p = B.CreatePtrAdd(p, ConstantInt::getSigned(I64, off));
+                            a.I->setOperand(a.op, p);
+                            nSafe++; nGepSafe++;
+                            return;         // do NOT insert B0 into T: margin bounds must never compound
+                        }
+                    }
                     al = std::min(q.align, lowBit(o0));
                     for (gep_type_iterator t = gep_type_begin(G), E = gep_type_end(G); t != E; ++t)
                         al = std::min(al, t.getStructTypeOrNull() ? lowBit(DL->getStructLayout(t.getStructType())->getElementOffset(cast<ConstantInt>(t.getOperand())->getZExtValue()))
@@ -582,7 +614,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
                 s = make(lo, al);
             }
             nCheck++;
-        } else nReuse++;
+        }
         if (off % (int64_t)a.align != 0) {                            // the alignment is that of base + offset
             Value *x = B.CreateAdd(s.lo, ConstantInt::get(I32, (uint32_t)off));
             note(B.CreateAnd(x, a.align - 1));
@@ -1051,8 +1083,8 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             o << "1 (a call of something that is no function)\n";
             for (FnState &S : fs) o << S.id << " " << S.F->getName() << "\n";
         }
-        errs() << "gcpu-sandbox: " << user.size() << " functions; " << nAccess << " accesses: " << nSafe << " in bounds by construction, "
-               << nReuse << " of an address made safe before, " << nCheck << " new addresses, " << nAlign << " alignments; " << nFastMem << " fast mem/str calls; " << nReports
+        errs() << "gcpu-sandbox: " << user.size() << " functions; " << nAccess << " accesses: " << nSafe << " in bounds by construction (" << nGepSafe << " bounded GEP), "
+               << nReuse << " of an address made safe before (" << nSelReuse << " select), " << nCheck << " new addresses, " << nAlign << " alignments; " << nFastMem << " fast mem/str calls; " << nReports
                << " places to report a wrong one; " << nCopies << " functions with a copy for private arguments; stack variables: " << nAlloca << ", "
                << nUnsafe << " moved, " << nLocal << " of them for a part of one block (" << nFrames << " functions with a second frame, largest "
                << maxFrame << " bytes, " << maxFrameFn << "); " << nSites << " indirect calls of " << tramps.size()

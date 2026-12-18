@@ -216,15 +216,15 @@ SBX_HD static SBX_NOINLINE int sbx_tool_read(SbxCtx *C, const uint8_t *path, uin
     if (I.flags & SBX_I_DIR) {
         sb_s(o, "<type>directory</type>\n<entries>\n");
         int cnt = 0;
-        for (uint32_t k = 0; k < C->V->n_ino; k++)
-            if (sbx_vfs_under(C->V, (int)k, rel, (uint32_t)r, true)) {
-                const SbxInode &J = C->V->ino[k];
-                const uint8_t *pp = C->V->paths + J.path_off;
-                uint32_t s = r ? r + 1 : 0;
-                sb_put(o, pp + s, J.path_len - s);
-                if (J.flags & SBX_I_DIR) sb_c(o, '/');
-                sb_c(o, '\n'); cnt++;
-            }
+        for (uint32_t ce = sbx_vfs_child_head(C->V, rel, (uint32_t)r); ce && ce <= C->V->n_ino; ce = C->V->ino[ce - 1].next_sib) {
+            const SbxInode &J = C->V->ino[ce - 1];
+            if ((J.flags & (SBX_I_USED | SBX_I_DEAD)) != SBX_I_USED) continue;
+            const uint8_t *pp = C->V->paths + J.path_off;
+            uint32_t s = r ? r + 1 : 0;
+            sb_put(o, pp + s, J.path_len - s);
+            if (J.flags & SBX_I_DIR) sb_c(o, '/');
+            sb_c(o, '\n'); cnt++;
+        }
         sb_s(o, "</entries>");
         return 0;
     }

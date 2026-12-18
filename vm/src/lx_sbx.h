@@ -16,13 +16,14 @@ struct WsInode {
     uint64_t data_off;
     uint32_t path_off, path_len;
     uint32_t size, mode, mtime, flags;
+    uint32_t child_head, next_sib;
 };
 struct WsVfs {
     WsInode *ino; uint32_t ino_cap, n_ino;
     uint32_t *htab; uint32_t hcap;
     uint8_t *paths; uint32_t paths_cap, paths_used;
     uint8_t *data; uint64_t data_cap, data_used, data_live;
-    uint32_t clock, err, sealed;
+    uint32_t clock, err, sealed, root_head;
     const uint8_t *base_data;
     uint64_t base_data_len;
 };

@@ -428,11 +428,11 @@ SBX_HD static inline int ps_resolve(SbxPs *P, const PsArg *a, int *out, int cap,
     for (uint32_t q = 0; q < dl; q++) if (rel[q] == '*' || rel[q] == '?' || rel[q] == '[') { P->why = "wildcard directory"; return -1; }
     int m = 0;
     uint64_t work = 0;
-    for (uint32_t k = 0; k < V->n_ino && m < cap; k++) {
-        if (!sbx_vfs_under(V, (int)k, rel, dl, true)) continue;
-        const SbxInode &I = V->ino[k];
+    for (uint32_t c = sbx_vfs_child_head(V, rel, dl); c && m < cap; c = V->ino[c - 1].next_sib) {
+        const SbxInode &I = V->ino[c - 1];
+        if (I.flags & SBX_I_DEAD) continue;
         uint32_t s0 = dl ? dl + 1 : 0;
-        if (sbx_fnmatch(rel + pl, (int)((uint32_t)r - pl), V->paths + I.path_off + s0, (int)(I.path_len - s0), true, &work)) out[m++] = (int)k;
+        if (sbx_fnmatch(rel + pl, (int)((uint32_t)r - pl), V->paths + I.path_off + s0, (int)(I.path_len - s0), true, &work)) out[m++] = (int)(c - 1);
         if (work > SBX_MATCH_WORK) { P->why = "wildcard too expensive"; return -1; }
     }
     return m;
@@ -511,11 +511,13 @@ SBX_HD static SBX_NOINLINE int ps_gci(SbxPs *P, PsBind *B, PsStream *out) {
                 uint32_t dn = d == -2 ? 0 : V->ino[d].path_len;
                 int lvl = 0; for (uint32_t z = rn; z < dn; z++) if (dp[z] == '/') lvl++;
                 int k2 = 0;
-                for (uint32_t k = 0; k < V->n_ino; k++) if (sbx_vfs_under(V, (int)k, dp, dn, true)) {
-                    const SbxInode &I = V->ino[k];
+                uint32_t c0 = d == -2 ? V->root_head : V->ino[d].child_head;
+                for (uint32_t c = c0; c; c = V->ino[c - 1].next_sib) {
+                    const SbxInode &I = V->ino[c - 1];
+                    if (I.flags & SBX_I_DEAD) continue;
                     uint32_t s0 = dn ? dn + 1 : 0;
                     if (!force && V->paths[I.path_off + s0] == '.') continue;   // dot-files are hidden on Unix
-                    ix[k2++] = (int)k;
+                    ix[k2++] = (int)(c - 1);
                 }
                 ps_sort_items(P, ix, k2);
                 for (int k = 0; k < k2; k++) {
@@ -715,7 +717,7 @@ SBX_HD static SBX_NOINLINE int ps_remove(SbxPs *P, PsBind *B) {
             const SbxInode &I = V->ino[ix[t]];
             if (I.flags & SBX_I_DIR) {
                 bool empty = true;
-                for (uint32_t k = 0; k < V->n_ino; k++) if (sbx_vfs_under(V, (int)k, V->paths + I.path_off, I.path_len, true)) { empty = false; break; }
+                for (uint32_t c = I.child_head; c; c = V->ino[c - 1].next_sib) if (!(V->ino[c - 1].flags & SBX_I_DEAD)) { empty = false; break; }
                 if (!empty && !rec) { P->why = "Remove-Item confirmation prompt"; return SBX_UNSUPPORTED; }
                 sh_rm_tree(V, V->paths + I.path_off, I.path_len);
             }

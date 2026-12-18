@@ -744,7 +744,7 @@ template <class H> RV_HD int32_t do_getdents(H& h, uint32_t fd, uint32_t buf, ui
     if (!urange(h, buf, cap)) return -XEFAULT;
     uint32_t ino = kr(h, fa + 4), pos = kr(h, fa + 8), used = 0;
     char dp[256];
-    uint32_t dn = 0, cs = 0, cc = 0;
+    uint32_t dn = 0, cs = 0, cc = 0, ws_head = 0;
     uint8_t drel[260]; int32_t dreln = -1;
     const WsVfs* V = wsv(h);
     if (k == FD_IMGDIR) {
@@ -757,23 +757,35 @@ template <class H> RV_HD int32_t do_getdents(H& h, uint32_t fd, uint32_t buf, ui
         dn = ws_guest_path(h, ino, dp);
         dreln = ws_rel(h, dp, dn, drel);
         cc = V ? V->n_ino : 0;
+        if (V) ws_head = (ino == WS_ROOT_INO) ? V->root_head : (ino < V->n_ino ? V->ino[ino].child_head : 0u);
     } else {
         dn = kr(h, ov(ino) + OF_PLEN);
         for (uint32_t j = 0; j < dn; j++) dp[j] = (char)h.kmem[ov(ino) + OF_PATH + j];
         // an overlay directory that also exists in the workspace lists the workspace children too
         dreln = ws_rel(h, dp, dn, drel);
-        if (dreln >= 0 && ws_lookup(V, drel, (uint32_t)dreln) != -1) { cc = V->n_ino; k = FD_WSDIR; }
+        if (dreln >= 0 && V) {
+            int32_t wsi = ws_lookup(V, drel, (uint32_t)dreln);
+            if (wsi != -1) {
+                cc = V->n_ino;
+                ws_head = (wsi == -2) ? V->root_head : V->ino[wsi].child_head;
+                k = FD_WSDIR;
+            }
+        }
     }
+    // Workspace dirs use pos = 2 + (1-based child inode), walking next_sib directly (O(degree) instead of O(n_ino)).
+    const uint32_t ov_base = (k == FD_WSDIR) ? (3u + cc) : (2u + cc);
     const uint8_t dots[2] = {'.', '.'};
     for (;;) {
         if (pos < 2) {
-            if (!dent(h, buf, cap, used, 1, pos + 1, 4, dots, pos + 1)) break;
-            pos++;
+            uint32_t nxt_pos = (pos == 1 && k == FD_WSDIR) ? (ws_head ? 2u + ws_head : ov_base) : pos + 1;
+            if (!dent(h, buf, cap, used, 1, nxt_pos, 4, dots, pos + 1)) break;
+            pos = nxt_pos;
             continue;
         }
-        if (pos < 2 + cc) {
+        if (pos < ov_base) {
             const uint8_t* name = nullptr; uint32_t nl = 0; bool isd = false; uint64_t dino = 0;
             char cp[256]; uint32_t cpn = 0;
+            uint32_t nxt_pos = pos + 1;
             if (k == FD_IMGDIR) {
                 uint32_t c = cs + pos - 2;
                 uint32_t pl = ent(h.fs, c, E_PLEN), no = ent(h.fs, c, E_NAME);
@@ -781,24 +793,29 @@ template <class H> RV_HD int32_t do_getdents(H& h, uint32_t fd, uint32_t buf, ui
                 for (uint32_t j = 0; j < pl && j < 255; j++) cp[j] = (char)q[j];
                 cpn = pl < 255 ? pl : 255; name = q + no; nl = pl - no; isd = (ent(h.fs, c, E_MODE) & 0170000) == LS_IFDIR; dino = c + 2;
             } else {
-                uint32_t i = pos - 2, s = ws_child(V, i, drel, (uint32_t)dreln);
-                if (s) {
-                    if (s == 0xffffffffu) s = 0;
-                    const uint8_t* q = V->paths + V->ino[i].path_off;
-                    name = q + s; nl = V->ino[i].path_len - s; isd = (V->ino[i].flags & WS_DIR) != 0; dino = 0x200000 + i;
-                    cpn = dn;
-                    for (uint32_t j = 0; j < dn; j++) cp[j] = dp[j];
-                    if (cpn + 1 + nl < 255) { cp[cpn++] = '/'; for (uint32_t j = 0; j < nl; j++) cp[cpn++] = (char)name[j]; }
+                if (pos == 2) { pos = ws_head ? 2u + ws_head : ov_base; continue; }
+                uint32_t i = pos - 3;
+                const WsInode& W = V->ino[i];
+                nxt_pos = (W.next_sib && W.next_sib <= cc) ? (2u + W.next_sib) : ov_base;
+                if ((W.flags & (WS_USED | WS_DEAD)) == WS_USED) {
+                    uint32_t s = dreln > 0 ? (uint32_t)dreln + 1u : 0u;
+                    if (W.path_len > s) {
+                        const uint8_t* q = V->paths + W.path_off;
+                        name = q + s; nl = W.path_len - s; isd = (W.flags & WS_DIR) != 0; dino = 0x200000 + i;
+                        cpn = dn;
+                        for (uint32_t j = 0; j < dn; j++) cp[j] = dp[j];
+                        if (cpn + 1 + nl < 255) { cp[cpn++] = '/'; for (uint32_t j = 0; j < nl; j++) cp[cpn++] = (char)name[j]; }
+                    }
                 }
             }
             // hidden by an overlay whiteout (or replaced by an overlay entry, listed below)?
             if (name && ov_lookup(h, cp, cpn) < 0) {
-                if (!dent(h, buf, cap, used, dino, pos + 1, isd ? 4 : 8, name, nl)) break;
+                if (!dent(h, buf, cap, used, dino, nxt_pos, isd ? 4 : 8, name, nl)) break;
             }
-            pos++;
+            pos = nxt_pos;
             continue;
         }
-        uint32_t slot = pos - 2 - cc;
+        uint32_t slot = pos - ov_base;
         const uint32_t hi = ov_hi(h);
         if (slot >= hi) break;
         uint32_t e = ov(slot), f = kr(h, e + OF_FLAGS), pl = kr(h, e + OF_PLEN);
@@ -816,7 +833,7 @@ template <class H> RV_HD int32_t do_getdents(H& h, uint32_t fd, uint32_t buf, ui
         pos++;
     }
     kw(h, fa + 8, pos);
-    if (used == 0 && pos < 2 + cc + ov_hi(h)) return -XEINVAL;  // buffer too small
+    if (used == 0 && pos < ov_base + ov_hi(h)) return -XEINVAL;  // buffer too small
     return (int32_t)used;
 }
 
@@ -993,13 +1010,17 @@ RV_NOINL int linux_syscall(H& h) {
             int32_t rn = ws_rel(h, p, (uint32_t)m, rel);
             if (rn >= 0 && empty) {
                 const WsVfs* V = wsv(h);
-                for (uint32_t i = 0; i < V->n_ino && empty; i++) {
-                    if (!ws_child(V, i, rel, (uint32_t)rn)) continue;
+                int32_t wsi = ws_lookup(V, rel, (uint32_t)rn);
+                uint32_t ce = (wsi == -2) ? V->root_head : (wsi >= 0 ? V->ino[wsi].child_head : 0u);
+                for (; ce && ce <= V->n_ino && empty; ce = V->ino[ce - 1].next_sib) {
+                    const WsInode& W = V->ino[ce - 1];
+                    if ((W.flags & (WS_USED | WS_DEAD)) != WS_USED) continue;
+                    uint32_t s = rn ? (uint32_t)rn + 1 : 0;
+                    if (W.path_len <= s) continue;
                     // a lower child counts unless the overlay deleted it
                     char cp[256]; uint32_t cpn = (uint32_t)m;
                     for (uint32_t j = 0; j < cpn; j++) cp[j] = p[j];
-                    const uint8_t* q = V->paths + V->ino[i].path_off; uint32_t ql = V->ino[i].path_len;
-                    uint32_t s = rn ? (uint32_t)rn + 1 : 0;
+                    const uint8_t* q = V->paths + W.path_off; uint32_t ql = W.path_len;
                     if (cpn + 1 + (ql - s) < 255) { cp[cpn++] = '/'; for (uint32_t j = s; j < ql; j++) cp[cpn++] = (char)q[j]; }
                     int32_t oi = ov_lookup(h, cp, cpn);
                     if (oi < 0 || !(kr(h, ov(oi) + OF_FLAGS) & OV_WHITEOUT)) empty = false;

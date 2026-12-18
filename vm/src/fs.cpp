@@ -1,5 +1,6 @@
 // rvvm: build the read-only RVFS image (see linux.h) from host directories and files.
 #include <sys/stat.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -143,11 +144,14 @@ void build_ws(WsHost& w, const std::string& dir) {
             if (it->is_directory()) items.push_back({rel, true});
             else if (it->is_regular_file()) items.push_back({rel, false});
         }
+    // Sort workspace entries so every parent directory precedes its children when linking child_head/next_sib.
+    if (items.size() > 1) std::sort(items.begin() + 1, items.end());
     uint32_t cap = 1024;
     while (cap < 2 * items.size() + 64) cap *= 2;
     w.ino.assign(cap / 2, lx::WsInode{});
     w.htab.assign(cap, 0);
     w.paths.clear(); w.data.clear();
+    w.v.root_head = 0;
     uint32_t n = 0, clock = 0;
     for (auto& [rel, isdir] : items) {
         lx::WsInode& I = w.ino[n];
@@ -156,6 +160,7 @@ void build_ws(WsHost& w, const std::string& dir) {
         w.paths.insert(w.paths.end(), rel.begin(), rel.end());
         I.flags = lx::WS_USED | (isdir ? lx::WS_DIR : 0); I.mode = isdir ? 0755 : 0644; I.mtime = ++clock;
         I.data_off = w.data.size(); I.size = 0;
+        I.child_head = 0; I.next_sib = 0;
         if (!isdir) {
             std::ifstream f(fsys::path(dir) / rel, std::ios::binary);
             std::vector<uint8_t> d((std::istreambuf_iterator<char>(f)), {});
@@ -164,7 +169,19 @@ void build_ws(WsHost& w, const std::string& dir) {
         }
         uint32_t s = (uint32_t)(lx::ws_mix64(I.hash) & (cap - 1));
         while (w.htab[s]) s = (s + 1) & (cap - 1);
-        w.htab[s] = ++n;
+        const uint32_t idx = n++;
+        w.htab[s] = idx + 1;
+        // Link into parent's 1-based child list
+        if (!rel.empty()) {
+            size_t sl = rel.rfind('/');
+            if (sl == std::string::npos) {
+                if ((uint8_t)rel[0] >= 0x08) { I.next_sib = w.v.root_head; w.v.root_head = idx + 1; }
+            } else {
+                w.v.ino = w.ino.data(); w.v.n_ino = n; w.v.htab = w.htab.data(); w.v.hcap = cap; w.v.paths = w.paths.data();
+                int32_t par = lx::ws_lookup(&w.v, (const uint8_t*)rel.data(), (uint32_t)sl);
+                if (par >= 0) { I.next_sib = w.ino[par].child_head; w.ino[par].child_head = idx + 1; }
+            }
+        }
     }
     w.data.reserve(w.data.size() + 1);
     w.v.ino = w.ino.data(); w.v.ino_cap = (uint32_t)w.ino.size(); w.v.n_ino = n;

@@ -15,12 +15,12 @@ SBX_HD int bi_git(SbxSh *S, int argc, SbxArg *av, SbxIO *io);
 #include "sbx_tools2.h"   // sed, stat, file, gzip / tar, comm, paste, ... (sbx_tools2_run)
 
 // ------------------------------------------------------------------ VFS transaction (rollback on UNSUPPORTED)
-struct SbxMark { SbxInode *saved; uint32_t n_ino, paths_used, clock; uint64_t data_used, data_live; };
+struct SbxMark { SbxInode *saved; uint32_t n_ino, paths_used, clock, root_head; uint64_t data_used, data_live; };
 SBX_HD static inline bool sbx_vfs_mark(SbxVfs *V, SbxArena *A, SbxMark *M) {
     M->saved = (SbxInode *)sbx_alloc(A, sizeof(SbxInode) * (V->n_ino + 1));
     if (!M->saved) return false;
     for (uint32_t k = 0; k < V->n_ino; k++) M->saved[k] = V->ino[k];
-    M->n_ino = V->n_ino; M->paths_used = V->paths_used; M->clock = V->clock;
+    M->n_ino = V->n_ino; M->paths_used = V->paths_used; M->clock = V->clock; M->root_head = V->root_head;
     M->data_used = V->data_used; M->data_live = V->data_live;
     return true;
 }
@@ -29,7 +29,7 @@ SBX_HD static inline bool sbx_vfs_mark(SbxVfs *V, SbxArena *A, SbxMark *M) {
 SBX_HD static inline void sbx_vfs_rollback(SbxVfs *V, const SbxMark *M) {
     for (uint32_t h = 0; h < V->hcap; h++) if (V->htab[h] > M->n_ino) V->htab[h] = 0;
     for (uint32_t k = 0; k < M->n_ino; k++) V->ino[k] = M->saved[k];
-    V->n_ino = M->n_ino; V->paths_used = M->paths_used; V->clock = M->clock;
+    V->n_ino = M->n_ino; V->paths_used = M->paths_used; V->clock = M->clock; V->root_head = M->root_head;
     V->data_used = M->data_used; V->data_live = M->data_live; V->err = 0;
 }
 
@@ -378,7 +378,8 @@ SBX_HD static SBX_NOINLINE bool find_prim(SbxSh *S, SbxFind *F, const uint8_t *r
     }
     if (sbx_eqs(a.p, a.n, "-empty")) {
         if (!dir) return V->ino[idx].size == 0;
-        for (uint32_t k = 0; k < V->n_ino; k++) if (sbx_vfs_under(V, (int)k, rel, nr, true)) return false;
+        for (uint32_t ce = idx < 0 ? V->root_head : V->ino[idx].child_head; ce && ce <= V->n_ino; ce = V->ino[ce - 1].next_sib)
+            if ((V->ino[ce - 1].flags & (SBX_I_USED | SBX_I_DEAD)) == SBX_I_USED) return false;
         return true;
     }
     if (sbx_eqs(a.p, a.n, "-true")) return true;
@@ -584,7 +585,8 @@ SBX_HD static SBX_NOINLINE int bi_find(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         const SbxInode &I = V->ino[idx];
         if (I.flags & SBX_I_DEAD) continue;
         if (I.flags & SBX_I_DIR) {
-            for (uint32_t q = 0; q < V->n_ino; q++) if (sbx_vfs_under(V, (int)q, V->paths + I.path_off, I.path_len, true)) { S->why = "find -delete of a non-empty directory"; return SBX_UNSUPPORTED; }
+            for (uint32_t ce = I.child_head; ce && ce <= V->n_ino; ce = V->ino[ce - 1].next_sib)
+                if ((V->ino[ce - 1].flags & (SBX_I_USED | SBX_I_DEAD)) == SBX_I_USED) { S->why = "find -delete of a non-empty directory"; return SBX_UNSUPPORTED; }
         }
         sbx_vfs_unlink(V, idx);
     }
@@ -1472,7 +1474,9 @@ SBX_HD static inline void sh_tree_rec(SbxSh *S, SbxBuf *o, const uint8_t *rel, u
     if (!kids) return;
     if (depth > 8) { S->unsup = true; S->why = "tree: nesting too deep for the GPU stack"; return; }
     int m = 0;
-    for (uint32_t k = 0; k < V->n_ino; k++) if (sbx_vfs_under(V, (int)k, rel, nr, true)) {
+    for (uint32_t ce = sbx_vfs_child_head(V, rel, nr); ce && ce <= V->n_ino; ce = V->ino[ce - 1].next_sib) {
+        uint32_t k = ce - 1;
+        if ((V->ino[k].flags & (SBX_I_USED | SBX_I_DEAD)) != SBX_I_USED) continue;
         uint32_t s0 = nr ? nr + 1 : 0;
         if (V->paths[V->ino[k].path_off + s0] == '.') continue;
         kids[m++] = (int)k;

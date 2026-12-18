@@ -97,7 +97,11 @@ SBX_HD static SBX_NOINLINE int bi_stat(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         const bool dir = I.flags & SBX_I_DIR;
         uint64_t size = I.size, nsub = 0, nent = 0;
         if (dir) {
-            for (uint32_t k = 0; k < V->n_ino; k++) if (sbx_vfs_under(V, (int)k, rel, (uint32_t)r, true)) { nent++; if (V->ino[k].flags & SBX_I_DIR) nsub++; }
+            for (uint32_t ce = I.child_head; ce && ce <= V->n_ino; ce = V->ino[ce - 1].next_sib) {
+                const SbxInode &C2 = V->ino[ce - 1];
+                if ((C2.flags & (SBX_I_USED | SBX_I_DEAD)) != SBX_I_USED) continue;
+                nent++; if (C2.flags & SBX_I_DIR) nsub++;
+            }
             size = (nent + 2) * 20;                     // tmpfs: 20 bytes per entry, . and .. included
         }
         const uint64_t blocks = dir ? 0 : (size + 4095) / 4096 * 8;
