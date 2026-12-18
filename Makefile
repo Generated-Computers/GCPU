@@ -15,9 +15,10 @@ HDR = $(wildcard $(S)/*.h $(S)/*.cuh vm/src/*.h) vm/native/npyvm_abi.h core/csrc
 all: core sandbox vm
 
 # Opt-in helper for Blackwell (ARCH=sm_120). Experimental: the sm_120 path is
-# tested on one device only (RTX 5070 Ti, driver 621.47, CUDA 13.1, WSL2).
-# Needs CUDA 13.x for sm_120; the default build (ARCH=sm_80, CUDA 12.8) never
-# builds or loads this helper. See docs/blackwell-sm120.md.
+# tested on two devices (RTX 5090 + RTX 5070 Ti, driver 621.47, WSL2).
+# sm_120 needs nvcc 12.8+ (first CUDA with sm_120 codegen); the default build
+# (ARCH=sm_80, CUDA 12.8) never builds or loads this helper.
+# See docs/blackwell-sm120.md.
 .PHONY: memcpy-fix
 memcpy-fix: core/gcpu_core/adapters/memcpy_fix.cu
 	$(NVCC) -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fPIC -shared -o core/gcpu_core/adapters/memcpy_fix.so.tmp $< -lcuda

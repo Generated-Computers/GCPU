@@ -39,6 +39,9 @@ extern "C" __global__ void gcpu_memcpy_node_kernel(char *dst, char *src,
 //      boot fails loudly via common.py's rc<0 contract.
 // Negative codes: -1..-15 unchanged from v2; -16 = driver symbol unavailable;
 // -17 = nested-graph structure present (kernel-only children not guaranteed).
+// -7 = unsupported memcpy request: pitched/multi-row/non-contiguous, a
+// host-side endpoint, or endpoints that do not both live on the current
+// device (cross-GPU D2D needs peer access the converter cannot verify).
 // ---------------------------------------------------------------------------
 namespace {
 struct Drv {
@@ -50,6 +53,8 @@ struct Drv {
     int (*AddKernelNode)(CUgraphNode *, CUgraph, const CUgraphNode *, size_t, const CUDA_KERNEL_NODE_PARAMS *);
     int (*AddDeps)(CUgraph, const CUgraphNode *, const CUgraphNode *, const CUgraphEdgeData *, size_t);
     int (*DestroyNode)(CUgraphNode);
+    int (*PointerGetAttr)(void *, CUpointer_attribute, CUdeviceptr);
+    int (*CtxGetDevice)(CUdevice *);
 };
 Drv drv = {};
 bool drv_ready = false;
@@ -74,6 +79,8 @@ bool load_driver() {
     bind((void **)&drv.AddKernelNode, "cuGraphAddKernelNode_v2");
     bind((void **)&drv.AddDeps, "cuGraphAddDependencies_v2");
     bind((void **)&drv.DestroyNode, "cuGraphDestroyNode");
+    bind((void **)&drv.PointerGetAttr, "cuPointerGetAttribute");
+    bind((void **)&drv.CtxGetDevice, "cuCtxGetDevice");
     if (!ok) { fprintf(stderr, "convert: live libcuda missing symbol %s\n", bad); return false; }
     drv_ready = true;  // handle intentionally never dlclosed
     return true;
@@ -122,6 +129,27 @@ extern "C" int convert_memcpy_nodes_v2(void *gh, int dump) {
             p.srcXInBytes || p.dstXInBytes || p.srcY || p.dstY || p.srcZ || p.dstZ) {
             fprintf(stderr, "Unsupported memcpy at graph node %zu (w=%zu h=%zu d=%zu)\n",
                     i, p.WidthInBytes, p.Height, p.Depth);
+            return -7;
+        }
+        // Both endpoints must belong to the CURRENT device. A captured
+        // cross-GPU D2D copy looks exactly like a supported one here, but
+        // replaying the kernel copy only works with peer access enabled —
+        // something the converter cannot observe. Reject instead of silently
+        // breaking replay: compare each endpoint's owning device ordinal
+        // against the current context's device.
+        CUdevice cur = -1, sdev = -1, ddev = -1;
+        if (drv.CtxGetDevice(&cur) != CUDA_SUCCESS) {
+            fprintf(stderr, "convert: cuCtxGetDevice failed at graph node %zu\n", i);
+            return -7;
+        }
+        if (drv.PointerGetAttr(&ddev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, p.dstDevice) != CUDA_SUCCESS ||
+            drv.PointerGetAttr(&sdev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, p.srcDevice) != CUDA_SUCCESS) {
+            fprintf(stderr, "convert: memcpy at graph node %zu has an endpoint with no owning device\n", i);
+            return -7;
+        }
+        if (cur < 0 || sdev != cur || ddev != cur) {
+            fprintf(stderr, "convert: memcpy at graph node %zu crosses devices (src dev %d, dst dev %d, current dev %d); D2D copies must be peer-accessible, unsupported\n",
+                    i, (int)sdev, (int)ddev, (int)cur);
             return -7;
         }
         size_t nd = 0, nn = 0;
