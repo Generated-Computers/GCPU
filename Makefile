@@ -1,7 +1,7 @@
 # GCPU build. Needs the CUDA toolkit (nvcc 12.8 tested), g++ and libibverbs-dev (RDMA lanes).
 #   make                      engine, RDMA server/client, agentd (+ python3 / cc kernels), host test libraries, rvvm
 #   make tokenizer MODEL=DIR  GPU tokenizer tables from DIR/tokenizer-compat/tokenizer.json
-#   make python               the GPU-native python3 for the agents, prebuilt (compute capability 8.x; 44 MB download)
+#   make python               the GPU-native python3 for the agents, prebuilt (compute capability 8.x; 51 MB download)
 #   make gpu-tests            GPU shell / tokenizer differential tests
 #   make test                 CPU tests (scripts/test_cpu.sh)
 #   make stack-check          GPU stack budget of the shell (ptxas; ~20 min, or LOG=ptxas.log to reuse a build log)
@@ -96,7 +96,7 @@ tokenizer:
 
 # vm/native/package.py makes the archive. FILE=PATH installs a local copy instead of downloading it.
 PY_PKG = gcpu-python-3.12-sm80.tar.gz
-PY_URL ?= https://github.com/Generated-Computers/GCPU/releases/download/python-3.12-sm80-2/$(PY_PKG)
+PY_URL ?= https://github.com/Generated-Computers/GCPU/releases/download/python-3.12-sm80-3/$(PY_PKG)
 python:
 	@mkdir -p sandbox/data && cd sandbox/data && set -e; \
 	if [ -n "$(FILE)" ]; then cp "$(FILE)" $(PY_PKG); else curl -fL --retry 3 -o $(PY_PKG) $(PY_URL); fi; \

@@ -49,7 +49,7 @@ runs the model, the scheduler and the agents by itself.
 CPython 3.12 with SQLite and pytest, compiled to GPU code. On a GPU of compute capability 8.x (A100, A30, A40, ...):
 
 ```bash
-make python        # a 54 MB download into sandbox/data, checked against vm/native/python.sha256
+make python        # a 51 MB download into sandbox/data, checked against vm/native/python.sha256
 ```
 
 Run it again after you update GCPU: the server and this package must be of the same version, and the server says so if they are
