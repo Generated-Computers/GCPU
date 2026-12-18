@@ -1,5 +1,9 @@
 # CPython cross build for rvvm (riscv32 musl, static, no dlopen)
 ac_cv_buggy_getaddrinfo=no
+# CPython's own getaddrinfo/getnameinfo (Modules/getaddrinfo.c, getnameinfo.c), as in every released build
+ac_cv_func_getaddrinfo=no
+ac_cv_func_getnameinfo=no
+ac_cv_func_gethostbyname_r=no
 ac_cv_file__dev_ptmx=no
 ac_cv_file__dev_ptc=no
 ac_cv_func_dlopen=no
