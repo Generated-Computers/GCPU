@@ -553,43 +553,80 @@ struct Sandbox : PassInfoMixin<Sandbox> {
         if (s.generic) {
             nReuse++;
         } else if (auto *Sel = dyn_cast<SelectInst>(B0)) {
-            Seen s1 = T.lookup(Sel->getTrueValue()), s2 = T.lookup(Sel->getFalseValue());
+            int64_t o1 = 0, o2 = 0;
+            Value *v1 = stripConst(Sel->getTrueValue(), o1), *v2 = stripConst(Sel->getFalseValue(), o2);
+            Seen s1 = T.lookup(v1), s2 = T.lookup(v2);
             if (s1.generic && s2.generic) {
-                Value *cond = B.CreateFreeze(Sel->getCondition());
-                s.lo = B.CreateSelect(cond, s1.lo, s2.lo);
-                s.generic = B.CreateSelect(cond, s1.generic, s2.generic);
-                s.glob = B.CreateSelect(cond, s1.glob, s2.glob);
-                s.align = std::min(s1.align, s2.align);
-                nSelReuse++;
-                nReuse++;
+                if (o1 == 0 && o2 == 0) {
+                    Value *cond = B.CreateFreeze(Sel->getCondition());
+                    s.lo = B.CreateSelect(cond, s1.lo, s2.lo);
+                    s.generic = B.CreateSelect(cond, s1.generic, s2.generic);
+                    s.glob = B.CreateSelect(cond, s1.glob, s2.glob);
+                    s.align = std::min(s1.align, s2.align);
+                    nSelReuse++;
+                    nReuse++;
+                } else if (!a.len &&
+                           o1 + off >= -MARGIN && o1 + off + (int64_t)a.size <= MARGIN &&
+                           o2 + off >= -MARGIN && o2 + off + (int64_t)a.size <= MARGIN &&
+                           std::min({s1.align, lowBit(o1), lowBit(off)}) >= a.align &&
+                           std::min({s2.align, lowBit(o2), lowBit(off)}) >= a.align) {
+                    Value *cond = B.CreateFreeze(Sel->getCondition());
+                    const bool useG = isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(a.I);
+                    Value *b1 = useG ? s1.glob : s1.generic, *b2 = useG ? s2.glob : s2.generic;
+                    if (o1 + off) b1 = B.CreatePtrAdd(b1, ConstantInt::getSigned(I64, o1 + off));
+                    if (o2 + off) b2 = B.CreatePtrAdd(b2, ConstantInt::getSigned(I64, o2 + off));
+                    a.I->setOperand(a.op, B.CreateSelect(cond, b1, b2));
+                    nSafe++; nSelReuse++;
+                    return;         // do NOT insert B0 into T: margin bounds must never compound
+                }
             }
         }
         if (!s.generic) {
-            // An element of an array: the array's address may be known to be aligned,
-            // and if its index range stays within the window guard margin, no check is needed at all.
+            // Multi-level bounded-GEP check elimination: walk up to 4 chained GEPs until reaching a checked base in T.
+            if (!a.len && isa<GetElementPtrInst>(B0)) {
+                SmallVector<std::pair<GetElementPtrInst *, int64_t>, 4> chain;
+                int64_t glo = 0, ghi = 0;
+                unsigned gal = 16;
+                Value *cur = B0;
+                bool ok = true;
+                Seen q;
+                for (int depth = 0; depth < 4; depth++) {
+                    auto *G = dyn_cast<GetElementPtrInst>(cur);
+                    if (!G || !gepRange(cast<GEPOperator>(G), glo, ghi, gal, /*constOnly=*/false)) { ok = false; break; }
+                    int64_t co = 0;
+                    Value *next = stripConst(G->getPointerOperand(), co);
+                    if (std::abs(co) >= MARGIN) { ok = false; break; }
+                    glo += co; ghi += co; gal = std::min(gal, lowBit(co));
+                    chain.push_back({G, co});
+                    if (Seen cand = T.lookup(next); cand.generic) { q = cand; break; }
+                    cur = next;
+                }
+                if (ok && q.generic) {
+                    const int64_t totLo = glo + off, totHi = ghi + off;
+                    const unsigned effAl = std::min({q.align, gal, lowBit(off)});
+                    if (totLo >= -MARGIN && totHi + (int64_t)a.size <= MARGIN && effAl >= a.align) {
+                        Value *p = isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(a.I) ? q.glob : q.generic;
+                        for (int k = (int)chain.size() - 1; k >= 0; k--) {
+                            GetElementPtrInst *G = chain[k].first;
+                            if (chain[k].second) p = B.CreatePtrAdd(p, ConstantInt::getSigned(I64, chain[k].second));
+                            SmallVector<Value *, 4> idxs;
+                            for (Value *idx : G->indices()) idxs.push_back(isa<Constant>(idx) ? idx : B.CreateFreeze(idx));
+                            p = B.CreateGEP(G->getSourceElementType(), p, idxs);
+                        }
+                        if (off) p = B.CreatePtrAdd(p, ConstantInt::getSigned(I64, off));
+                        a.I->setOperand(a.op, p);
+                        nSafe++; nGepSafe++;
+                        return;     // do NOT insert B0 into T: margin bounds must never compound
+                    }
+                }
+            }
+            // An element of an array: the array's address may be known to be aligned.
             Value *V = B0;
             unsigned al = 1;
             if (auto *G = dyn_cast<GetElementPtrInst>(B0)) {
                 int64_t o0;
                 Value *P0 = stripConst(G->getPointerOperand(), o0);
                 if (Seen q = T.lookup(P0); q.generic && std::abs(o0) < MARGIN) {
-                    int64_t glo = 0, ghi = 0;
-                    unsigned gal = 16;
-                    if (!a.len && gepRange(cast<GEPOperator>(G), glo, ghi, gal, /*constOnly=*/false)) {
-                        const int64_t totLo = o0 + glo + off, totHi = o0 + ghi + off;
-                        const unsigned effAl = std::min({q.align, lowBit(o0), gal, lowBit(off)});
-                        if (totLo >= -MARGIN && totHi + (int64_t)a.size <= MARGIN && effAl >= a.align) {
-                            Value *base = isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(a.I) ? q.glob : q.generic;
-                            if (o0) base = B.CreatePtrAdd(base, ConstantInt::getSigned(I64, o0));
-                            SmallVector<Value *, 4> idxs;
-                            for (Value *idx : G->indices()) idxs.push_back(isa<Constant>(idx) ? idx : B.CreateFreeze(idx));
-                            Value *p = B.CreateGEP(G->getSourceElementType(), base, idxs);
-                            if (off) p = B.CreatePtrAdd(p, ConstantInt::getSigned(I64, off));
-                            a.I->setOperand(a.op, p);
-                            nSafe++; nGepSafe++;
-                            return;         // do NOT insert B0 into T: margin bounds must never compound
-                        }
-                    }
                     al = std::min(q.align, lowBit(o0));
                     for (gep_type_iterator t = gep_type_begin(G), E = gep_type_end(G); t != E; ++t)
                         al = std::min(al, t.getStructTypeOrNull() ? lowBit(DL->getStructLayout(t.getStructType())->getElementOffset(cast<ConstantInt>(t.getOperand())->getZExtValue()))

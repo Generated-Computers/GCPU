@@ -786,7 +786,31 @@
      if (tp->tp_hash != NULL)
          return (*tp->tp_hash)(v);
      /* To keep to the general practice that inheriting
-@@ -2619,6 +2645,9 @@
+@@ -1057,6 +1083,11 @@
+ 
+     PyObject* result = NULL;
+     if (tp->tp_getattro != NULL) {
++#ifdef __NVPTX__
++        if (tp->tp_getattro == PyObject_GenericGetAttr) {
++            result = PyObject_GenericGetAttr(v, name);
++        } else
++#endif
+         result = (*tp->tp_getattro)(v, name);
+     }
+     else if (tp->tp_getattr != NULL) {
+@@ -1189,6 +1220,11 @@
+     PyInterpreterState *interp = _PyInterpreterState_GET();
+     _PyUnicode_InternMortal(interp, &name);
+     if (tp->tp_setattro != NULL) {
++#ifdef __NVPTX__
++        if (tp->tp_setattro == PyObject_GenericSetAttr) {
++            err = PyObject_GenericSetAttr(v, name, value);
++        } else
++#endif
+         err = (*tp->tp_setattro)(v, name, value);
+         Py_DECREF(name);
+         return err;
+@@ -2619,6 +2655,9 @@
  }
  
  
@@ -796,7 +820,7 @@
  void
  _Py_Dealloc(PyObject *op)
  {
-@@ -2637,6 +2666,21 @@
+@@ -2637,6 +2676,21 @@
  #ifdef Py_TRACE_REFS
      _Py_ForgetReference(op);
  #endif
@@ -898,7 +922,7 @@
  
  
  /* Add the absolute values of two integers. */
-@@ -6262,6 +6316,26 @@
+@@ -6262,6 +6316,68 @@
  >>> int('0b100', base=0)\n\
  4");
  
@@ -918,6 +942,48 @@
 +    case offsetof(PyNumberMethods, nb_xor):          return long_xor(v, w);
 +    case offsetof(PyNumberMethods, nb_or):           return long_or(v, w);
 +    default:                                         return NULL;
++    }
++}
++#include "opcode.h"
++__attribute__((noinline)) PyObject *_gcpu_long_binop_oparg(PyObject *v, PyObject *w, int oparg) {
++    PyLongObject *a = (PyLongObject *)v, *b = (PyLongObject *)w;
++    if (_PyLong_IsCompact(a) && _PyLong_IsCompact(b)) {
++        stwodigits x = medium_value(a), y = medium_value(b);
++        switch (oparg) {
++        case NB_XOR: case NB_INPLACE_XOR: return _PyLong_FromSTwoDigits(x ^ y);
++        case NB_AND: case NB_INPLACE_AND: return _PyLong_FromSTwoDigits(x & y);
++        case NB_OR:  case NB_INPLACE_OR:  return _PyLong_FromSTwoDigits(x | y);
++        case NB_ADD: case NB_INPLACE_ADD: return _PyLong_FromSTwoDigits(x + y);
++        case NB_SUBTRACT: case NB_INPLACE_SUBTRACT: return _PyLong_FromSTwoDigits(x - y);
++        case NB_MULTIPLY: case NB_INPLACE_MULTIPLY: return _PyLong_FromSTwoDigits(x * y);
++        case NB_RSHIFT: case NB_INPLACE_RSHIFT:
++            if (x >= 0 && y >= 0) return _PyLong_FromSTwoDigits(y >= 31 ? 0 : (stwodigits)((uint32_t)x >> (uint32_t)y));
++            break;
++        case NB_LSHIFT: case NB_INPLACE_LSHIFT:
++            if (x >= 0 && y >= 0 && y <= 30) return _PyLong_FromSTwoDigits((stwodigits)((uint64_t)x << (uint32_t)y));
++            break;
++        case NB_FLOOR_DIVIDE: case NB_INPLACE_FLOOR_DIVIDE:
++            if (x >= 0 && y > 0) return _PyLong_FromSTwoDigits((stwodigits)((uint32_t)x / (uint32_t)y));
++            break;
++        case NB_REMAINDER: case NB_INPLACE_REMAINDER:
++            if (x >= 0 && y > 0) return _PyLong_FromSTwoDigits((stwodigits)((uint32_t)x % (uint32_t)y));
++            break;
++        }
++    }
++    switch (oparg) {
++    case NB_ADD: case NB_INPLACE_ADD: return long_add(a, b);
++    case NB_SUBTRACT: case NB_INPLACE_SUBTRACT: return long_sub(a, b);
++    case NB_MULTIPLY: case NB_INPLACE_MULTIPLY: return long_mul(a, b);
++    case NB_XOR: case NB_INPLACE_XOR: return long_xor(v, w);
++    case NB_AND: case NB_INPLACE_AND: return long_and(v, w);
++    case NB_OR:  case NB_INPLACE_OR:  return long_or(v, w);
++    case NB_RSHIFT: case NB_INPLACE_RSHIFT: return long_rshift(v, w);
++    case NB_LSHIFT: case NB_INPLACE_LSHIFT: return long_lshift(v, w);
++    case NB_FLOOR_DIVIDE: case NB_INPLACE_FLOOR_DIVIDE: return long_div(v, w);
++    case NB_REMAINDER: case NB_INPLACE_REMAINDER: return long_mod(v, w);
++    case NB_TRUE_DIVIDE: case NB_INPLACE_TRUE_DIVIDE: return long_true_divide(v, w);
++    case NB_POWER: case NB_INPLACE_POWER: return long_pow(v, w, Py_None);
++    default: return NULL;
 +    }
 +}
 +#endif
@@ -1007,6 +1073,66 @@
  static PyObject *
  list_repr(PyListObject *v)
  {
+@@ -1138,7 +1145,11 @@
+  * Returns -1 on error, 1 if x < y, 0 if x >= y.
+  */
+ 
++#ifdef __NVPTX__
++#define ISLT(X, Y) _gcpu_timsort_lt((X), (Y), ms)
++#else
+ #define ISLT(X, Y) (*(ms->key_compare))(X, Y, ms)
++#endif
+ 
+ /* Compare X to Y via "<".  Goto "fail" if the comparison raises an
+    error.  Else "k" is set to true iff X<Y, and an "if (k)" block is
+@@ -1230,6 +1241,25 @@
+    Even in case of error, the output slice will be some permutation of
+    the input (nothing is lost or duplicated).
+ */
++#ifdef __NVPTX__
++static __attribute__((noinline)) int unsafe_latin_compare(PyObject *v, PyObject *w, MergeState *ms);
++static int unsafe_long_compare(PyObject *v, PyObject *w, MergeState *ms);
++static int unsafe_float_compare(PyObject *v, PyObject *w, MergeState *ms);
++static __attribute__((noinline)) int unsafe_tuple_compare(PyObject *v, PyObject *w, MergeState *ms);
++static __attribute__((noinline)) int unsafe_object_compare(PyObject *v, PyObject *w, MergeState *ms);
++static __attribute__((noinline)) int safe_object_compare(PyObject *v, PyObject *w, MergeState *ms);
++static __attribute__((noinline)) int _gcpu_timsort_lt(PyObject *a, PyObject *b, MergeState *ms) {
++    int (*fn)(PyObject *, PyObject *, MergeState *) = ms->key_compare;
++    if (fn == unsafe_long_compare) return _PyLong_CompactValue((PyLongObject *)a) < _PyLong_CompactValue((PyLongObject *)b);
++    if (fn == unsafe_latin_compare) return unsafe_latin_compare(a, b, ms);
++    if (fn == unsafe_float_compare) return PyFloat_AS_DOUBLE(a) < PyFloat_AS_DOUBLE(b);
++    if (fn == unsafe_tuple_compare) return unsafe_tuple_compare(a, b, ms);
++    if (fn == unsafe_object_compare) return unsafe_object_compare(a, b, ms);
++    if (fn == safe_object_compare) return safe_object_compare(a, b, ms);
++    return fn(a, b, ms);
++}
++#endif
++
+ static int
+ binarysort(MergeState *ms, sortslice lo, PyObject **hi, PyObject **start)
+ {
+@@ -2217,8 +2247,20 @@
+     if (i >= vlen || i >= wlen)
+         return vlen < wlen;
+ 
+-    if (i == 0)
++    if (i == 0) {
++#ifdef __NVPTX__
++        int (*efn)(PyObject *, PyObject *, MergeState *) = ms->tuple_elem_compare;
++        PyObject *ea = vt->ob_item[0], *eb = wt->ob_item[0];
++        if (efn == unsafe_long_compare) return _PyLong_CompactValue((PyLongObject *)ea) < _PyLong_CompactValue((PyLongObject *)eb);
++        if (efn == unsafe_latin_compare) return unsafe_latin_compare(ea, eb, ms);
++        if (efn == unsafe_float_compare) return PyFloat_AS_DOUBLE(ea) < PyFloat_AS_DOUBLE(eb);
++        if (efn == unsafe_object_compare) return unsafe_object_compare(ea, eb, ms);
++        if (efn == safe_object_compare) return safe_object_compare(ea, eb, ms);
++        return efn(ea, eb, ms);
++#else
+         return ms->tuple_elem_compare(vt->ob_item[i], wt->ob_item[i], ms);
++#endif
++    }
+     else
+         return PyObject_RichCompareBool(vt->ob_item[i], wt->ob_item[i], Py_LT);
+ }
 --- Python-3.12.16/Objects/dictobject.c
 +++ Python-3.12.16/Objects/dictobject.c
 @@ -2390,11 +2390,18 @@
@@ -1058,3 +1184,21 @@
      binaryfunc slotv;
      if (Py_TYPE(v)->tp_as_number != NULL) {
          slotv = NB_BINOP(Py_TYPE(v)->tp_as_number, op_slot);
+--- Python-3.12.16/Python/generated_cases.c.h
++++ Python-3.12.16/Python/generated_cases.c.h
+@@ -4667,6 +4667,15 @@
+             assert(0 <= oparg);
+             assert((unsigned)oparg < Py_ARRAY_LENGTH(binary_ops));
+             assert(binary_ops[oparg]);
++#ifdef __NVPTX__
++            if (Py_IS_TYPE(lhs, &PyLong_Type) && Py_IS_TYPE(rhs, &PyLong_Type)) {
++                extern PyObject *_gcpu_long_binop_oparg(PyObject *, PyObject *, int);
++                res = _gcpu_long_binop_oparg(lhs, rhs, oparg);
++                if (res == NULL && !PyErr_Occurred()) {
++                    res = binary_ops[oparg](lhs, rhs);
++                }
++            } else
++#endif
+             res = binary_ops[oparg](lhs, rhs);
+             #line 4672 "Python/generated_cases.c.h"
+             Py_DECREF(lhs);
