@@ -86,16 +86,20 @@ where the structure cannot exist; skips and failures both exit nonzero.
 | A100 (maintainer) | sm_80, nvcc 12.8 | 570.xx | 17 checks | 17/17 PASS; default build unchanged; Qwen3-8B 64/64 vLLM-identical with converter live |
 | hub WSL2, **RTX 5090** (`CUDA_VISIBLE_DEVICES=0`) | **sm_120, nvcc 13.1** | 621.47 (WSL) | 17 checks | 17/17 PASS (2026-12-17) |
 | hub WSL2, **RTX 5070 Ti** (`CUDA_VISIBLE_DEVICES=1`) | **sm_120, nvcc 13.1** | 621.47 (WSL) | 17 checks | 17/17 PASS (2026-12-17) |
+| hub WSL2, both Blackwell GPUs visible | **sm_120, nvcc 13.1** | 621.47 (WSL) | 18 checks | **18/18 PASS, N5 live** (2026-12-18, rebased tip) |
+| hub WSL2, each Blackwell GPU pinned | **sm_120, nvcc 13.1** | 621.47 (WSL) | 18 checks | 17/17 PASS, 1 n/a (N5 needs 2 GPUs), exit 0 (2026-12-18) |
 
-Evidence for the Blackwell rows (fresh from the PR branch): `memcpy_fix.so`
-sha256 prefix `243c2ccaaff94dd2`, built with `nvcc 13.1 -arch=sm_120` on
-WSL2 Ubuntu 24.04; each device pinned explicitly via `CUDA_VISIBLE_DEVICES`
-(the suite uses device 0 of the visible set; earlier un-pinned hub runs
-enumerated the RTX 5090 first, so those also ran on the 5090). Live-engine
-confirmation: our sm_86/sm_89 WSL lanes boot Qwen3-8B-class models through
-converted graphs (boot battery: swarm4 4/4 exact, decode step latency
-unchanged), and the maintainer's A100 run reproduced 64/64 vLLM-identical
-tokens with all 6,386 decode steps through the converted graph.
+Evidence for the Blackwell rows: current battery run (2026-12-18, from the
+rebased PR branch) `memcpy_fix.so` sha256 prefix `a04d43e17e4f9f3b`, built
+with `nvcc 13.1 -arch=sm_120` on WSL2 Ubuntu 24.04; earlier pinned-device
+runs (2026-12-17, pre-N5 battery) used sha256 prefix `243c2ccaaff94dd2`.
+Devices are pinned explicitly via `CUDA_VISIBLE_DEVICES` (the suite uses
+device 0 of the visible set; earlier un-pinned hub runs enumerated the RTX
+5090 first, so those also ran on the 5090). Live-engine confirmation: our
+sm_86/sm_89 WSL lanes boot Qwen3-8B-class models through converted graphs
+(boot battery: swarm4 4/4 exact, decode step latency unchanged), and the
+maintainer's A100 run reproduced 64/64 vLLM-identical tokens with all 6,386
+decode steps through the converted graph.
 
 ## Out of scope
 
