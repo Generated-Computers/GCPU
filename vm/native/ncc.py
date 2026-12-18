@@ -12,7 +12,8 @@ L = N + "/llvm/bin"
 SR = os.environ.get("NCC_SYSROOT", N + "/sysroot")
 _CLANG_INC = sorted(glob.glob(N + "/llvm/lib/clang/*/include"))
 _CLANG_INC_DIR = _CLANG_INC[-1] if _CLANG_INC else (N + "/llvm/lib/clang/23/include")
-BASE = [L + "/clang", "--target=nvptx64-nvidia-cuda", "-march=sm_80", "-nogpulib", "-nostdinc",
+ARCH = os.environ.get("GCPU_ARCH", os.environ.get("ARCH", "sm_80"))
+BASE = [L + "/clang", "--target=nvptx64-nvidia-cuda", f"-march={ARCH}", "-nogpulib", "-nostdinc",
         "-isystem", SR + "/include", "-idirafter", _CLANG_INC_DIR, "-D__linux__", "-Dlinux", "-D__unix__", "-Dunix", "-D__gnu_linux__",
         "-fno-builtin-printf", "-fmath-errno", "-Wno-unused-command-line-argument"]
 RUNTIME_OK = ("__gcpu_", "llvm.", "__nvvm_")

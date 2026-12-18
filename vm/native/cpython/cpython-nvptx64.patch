@@ -687,3 +687,204 @@
      OMState *state = get_state();
      if (UNLIKELY(!pymalloc_free(state, ctx, p))) {
          /* pymalloc didn't allocate this address */
+--- Python-3.12.16/Objects/object.c
++++ Python-3.12.16/Objects/object.c
+@@ -903,10 +903,21 @@
+     return -1;
+ }
+ 
++#ifdef __NVPTX__
++__attribute__((noinline))
++#endif
+ Py_hash_t
+ PyObject_Hash(PyObject *v)
+ {
+     PyTypeObject *tp = Py_TYPE(v);
++#ifdef __NVPTX__
++    extern Py_hash_t _gcpu_hash_unicode(PyObject *);
++    extern Py_hash_t _gcpu_hash_long(PyObject *);
++    extern Py_hash_t _gcpu_hash_tuple(PyObject *);
++    if (tp == &PyUnicode_Type) return _gcpu_hash_unicode(v);
++    if (tp == &PyLong_Type)    return _gcpu_hash_long(v);
++    if (tp == &PyTuple_Type)   return _gcpu_hash_tuple(v);
++#endif
+     if (tp->tp_hash != NULL)
+         return (*tp->tp_hash)(v);
+     /* To keep to the general practice that inheriting
+@@ -2619,6 +2630,9 @@
+ }
+ 
+ 
++#ifdef __NVPTX__
++__attribute__((noinline))
++#endif
+ void
+ _Py_Dealloc(PyObject *op)
+ {
+@@ -2637,6 +2651,21 @@
+ #ifdef Py_TRACE_REFS
+     _Py_ForgetReference(op);
+ #endif
++#ifdef __NVPTX__
++    extern void _gcpu_dealloc_long(PyObject *);
++    extern void _gcpu_dealloc_unicode(PyObject *);
++    extern void _gcpu_dealloc_tuple(PyObject *);
++    extern void _gcpu_dealloc_list(PyObject *);
++    extern void _gcpu_dealloc_dict(PyObject *);
++    extern void _gcpu_dealloc_float(PyObject *);
++    if (type == &PyLong_Type)         _gcpu_dealloc_long(op);
++    else if (type == &PyUnicode_Type) _gcpu_dealloc_unicode(op);
++    else if (type == &PyTuple_Type)   _gcpu_dealloc_tuple(op);
++    else if (type == &PyList_Type)    _gcpu_dealloc_list(op);
++    else if (type == &PyDict_Type)    _gcpu_dealloc_dict(op);
++    else if (type == &PyFloat_Type)   _gcpu_dealloc_float(op);
++    else
++#endif
+     (*dealloc)(op);
+ 
+ #ifdef Py_DEBUG
+--- Python-3.12.16/Objects/longobject.c
++++ Python-3.12.16/Objects/longobject.c
+@@ -3339,9 +3339,16 @@
+             }
+         }
+     }
++#ifdef __NVPTX__
++    if (Py_TYPE(self)->tp_free == PyObject_Free) { PyObject_Free(self); return; }
++#endif
+     Py_TYPE(self)->tp_free(self);
+ }
+ 
++#ifdef __NVPTX__
++void _gcpu_dealloc_long(PyObject *op) { long_dealloc(op); }
++#endif
++
+ static Py_hash_t
+ long_hash(PyLongObject *v)
+ {
+@@ -3396,6 +3403,9 @@
+         x = (Py_uhash_t)-2;
+     return (Py_hash_t)x;
+ }
++#ifdef __NVPTX__
++Py_hash_t _gcpu_hash_long(PyObject *op) { return long_hash((PyLongObject *)op); }
++#endif
+ 
+ 
+ /* Add the absolute values of two integers. */
+--- Python-3.12.16/Objects/unicodeobject.c
++++ Python-3.12.16/Objects/unicodeobject.c
+@@ -1778,9 +1778,16 @@
+         PyObject_Free(_PyUnicode_DATA_ANY(unicode));
+     }
+ 
++#ifdef __NVPTX__
++    if (Py_TYPE(unicode)->tp_free == PyObject_Free) { PyObject_Free(unicode); return; }
++#endif
+     Py_TYPE(unicode)->tp_free(unicode);
+ }
+ 
++#ifdef __NVPTX__
++__attribute__((noinline)) void _gcpu_dealloc_unicode(PyObject *op) { unicode_dealloc(op); }
++#endif
++
+ #ifdef Py_DEBUG
+ static int
+ unicode_is_singleton(PyObject *unicode)
+@@ -11403,6 +11410,9 @@
+     _PyUnicode_HASH(self) = x;
+     return x;
+ }
++#ifdef __NVPTX__
++Py_hash_t _gcpu_hash_unicode(PyObject *op) { return unicode_hash(op); }
++#endif
+ 
+ PyDoc_STRVAR(index__doc__,
+              "S.index(sub[, start[, end]]) -> int\n\
+--- Python-3.12.16/Objects/tupleobject.c
++++ Python-3.12.16/Objects/tupleobject.c
+@@ -207,12 +207,19 @@
+     }
+     // This will abort on the empty singleton (if there is one).
+     if (!maybe_freelist_push(op)) {
++#ifdef __NVPTX__
++        if (Py_TYPE(op)->tp_free == PyObject_GC_Del) { PyObject_GC_Del(op); } else
++#endif
+         Py_TYPE(op)->tp_free((PyObject *)op);
+     }
+ 
+     Py_TRASHCAN_END
+ }
+ 
++#ifdef __NVPTX__
++__attribute__((noinline)) void _gcpu_dealloc_tuple(PyObject *op) { tupledealloc((PyTupleObject *)op); }
++#endif
++
+ static PyObject *
+ tuplerepr(PyTupleObject *v)
+ {
+@@ -340,6 +347,9 @@
+     }
+     return acc;
+ }
++#ifdef __NVPTX__
++__attribute__((noinline)) Py_hash_t _gcpu_hash_tuple(PyObject *op) { return tuplehash((PyTupleObject *)op); }
++#endif
+ 
+ static Py_ssize_t
+ tuplelength(PyTupleObject *a)
+--- Python-3.12.16/Objects/listobject.c
++++ Python-3.12.16/Objects/listobject.c
+@@ -370,11 +370,18 @@
+     else
+ #endif
+     {
++#ifdef __NVPTX__
++        if (Py_TYPE(op)->tp_free == PyObject_GC_Del) { PyObject_GC_Del(op); } else
++#endif
+         Py_TYPE(op)->tp_free((PyObject *)op);
+     }
+     Py_TRASHCAN_END
+ }
+ 
++#ifdef __NVPTX__
++__attribute__((noinline)) void _gcpu_dealloc_list(PyObject *op) { list_dealloc((PyListObject *)op); }
++#endif
++
+ static PyObject *
+ list_repr(PyListObject *v)
+ {
+--- Python-3.12.16/Objects/dictobject.c
++++ Python-3.12.16/Objects/dictobject.c
+@@ -2390,11 +2390,18 @@
+     else
+ #endif
+     {
++#ifdef __NVPTX__
++        if (Py_TYPE(mp)->tp_free == PyObject_GC_Del) { PyObject_GC_Del(mp); } else
++#endif
+         Py_TYPE(mp)->tp_free((PyObject *)mp);
+     }
+     Py_TRASHCAN_END
+ }
+ 
++#ifdef __NVPTX__
++__attribute__((noinline)) void _gcpu_dealloc_dict(PyObject *op) { dict_dealloc((PyDictObject *)op); }
++#endif
++
+ 
+ static PyObject *
+ dict_repr(PyDictObject *mp)
+--- Python-3.12.16/Objects/floatobject.c
++++ Python-3.12.16/Objects/floatobject.c
+@@ -290,6 +290,10 @@
+     }
+ }
+ 
++#ifdef __NVPTX__
++__attribute__((noinline)) void _gcpu_dealloc_float(PyObject *op) { float_dealloc(op); }
++#endif
++
+ double
+ PyFloat_AsDouble(PyObject *op)
+ {

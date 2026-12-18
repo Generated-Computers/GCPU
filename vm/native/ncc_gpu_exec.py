@@ -29,7 +29,8 @@ def compile_c_to_cubin(c_files: list[str], out_cubin: str, npy_root: str, cuda_d
     glue = os.path.join(HERE, "ncc_main_glue.c")
     rt_bc = os.path.join(npy_root, "obj", "gcpu_rt.bc")
     libc_bc = os.path.join(npy_root, "sysroot", "bc", "libc.bc")
-    env = dict(os.environ, GCPU_NPY_ROOT=npy_root, NPY=npy_root)
+    env = dict(os.environ, GCPU_NPY_ROOT=npy_root, NPY=npy_root, GCPU_ARCH=arch)
+    ptx_attr = "+ptx86" if arch.startswith("sm_10") or arch.startswith("sm_12") else ("+ptx80" if arch.startswith("sm_9") else "+ptx78")
 
     with tempfile.TemporaryDirectory(prefix="gcpu_ncc_") as td:
         bcs = []
@@ -49,7 +50,7 @@ def compile_c_to_cubin(c_files: list[str], out_cubin: str, npy_root: str, cuda_d
         subprocess.run([os.path.join(llvm_bin, "llvm-link"), "-o", prog_bc] + bcs + [rt_bc], check=True)
         subprocess.run([os.path.join(llvm_bin, "llvm-link"), "-o", linked_bc, prog_bc, "--only-needed", libc_bc], check=True)
         api = (["-internalize-public-api-list=gcpu_" + s for s in
-                "entry serve dispatch ctl fault win_hi stack_over stack_end stack_soft usp image rel image_bytes rel_n data_end".split()] +
+                "entry serve probe_sp dispatch ctl fault win_hi stack_over stack_end stack_soft stack_top usp image rel image_bytes rel_n data_end".split()] +
                ["-internalize-public-api-list=__gcpu_" + s for s in
                 "memcpy memmove memset memcmp memchr strlen strcmp strncmp".split()])
         subprocess.run([os.path.join(llvm_bin, "opt"), *api, "-expand-variadics-override=lowering",
@@ -61,7 +62,7 @@ def compile_c_to_cubin(c_files: list[str], out_cubin: str, npy_root: str, cuda_d
         subprocess.run([os.path.join(llvm_bin, "llvm-as"), "-o", nc_bc, nc_ll], check=True)
         subprocess.run([
             os.path.join(llvm_bin, "llc"), f"-{opt_level}", "-mtriple=nvptx64-nvidia-cuda",
-            f"-mcpu={arch}", "-mattr=+ptx78", "-o", ptx, nc_bc,
+            f"-mcpu={arch}", f"-mattr={ptx_attr}", "-o", ptx, nc_bc,
         ], check=True)
         subprocess.run([os.path.join(cuda_dir, "bin", "ptxas"), f"-arch={arch}", "-O3", "-o", out_cubin, ptx], check=True)
     return time.monotonic() - t0
@@ -85,16 +86,21 @@ def main():
     ap.add_argument("--gpu", default="0")
     ap.add_argument("--npy-root", default=os.environ.get("GCPU_NPY_ROOT", "/opt/gcpu-data/npy"))
     ap.add_argument("--out-cubin", default=None)
+    ap.add_argument("--arch", default=os.environ.get("GCPU_ARCH", os.environ.get("ARCH", "sm_80")))
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--ws", default=None)
-    ap.add_argument("prog_args", nargs="*")
-    a = ap.parse_args()
+    argv = sys.argv[1:]
+    if "--" in argv:
+        idx = argv.index("--")
+        own_argv, prog_args = argv[:idx], argv[idx + 1:]
+    else:
+        own_argv, prog_args = argv, []
+    a = ap.parse_args(own_argv)
 
-    # Split c_files and prog_args if `--` was used
     with tempfile.TemporaryDirectory(prefix="gcpu_ncc_out_") as td:
         cubin = a.out_cubin or os.path.join(td, "prog.cubin")
-        t_compile = compile_c_to_cubin(a.c_files, cubin, a.npy_root)
-        r = run_cubin(cubin, a.npy_root, gpu=a.gpu, prog_args=a.prog_args, ws_dir=a.ws, reps=a.reps)
+        t_compile = compile_c_to_cubin(a.c_files, cubin, a.npy_root, arch=a.arch)
+        r = run_cubin(cubin, a.npy_root, gpu=a.gpu, prog_args=prog_args, ws_dir=a.ws, reps=a.reps)
         sys.stderr.write(f"[ncc_gpu_exec] compiled native nvptx64 cubin in {t_compile:.2f} s ({os.path.getsize(cubin) / 1024:.1f} KiB)\n")
         if r.stderr:
             sys.stderr.write(r.stderr)

@@ -53,7 +53,7 @@ enum : uint32_t { KSIZE = 128u << 10, KMAGIC = 0x4c4e5856u };
 // kernel area layout (offsets in h.kmem)
 enum : uint32_t {
     K_MAGIC = 0, K_CWDLEN = 4, K_RNG0 = 8, K_RNG1 = 12, K_MLOW = 16, K_MTOP = 20, K_SINPOS = 24, K_NSYS = 28,
-    K_REQDONE = 32,
+    K_REQDONE = 32, K_OVL_HI = 36,        // K_OVL_HI: 0 = legacy (scan NOVL), v >= 1 => v - 1 high-water overlay slots
     K_CWD = 64, CWD_MAX = 440,
     K_FD = 512, NFD = 64,                 // 16 bytes each: kind, ino, pos, flags
     K_STAT = 1536, NSTAT = 64,            // unknown syscalls: (nr + 1, count) pairs
@@ -109,17 +109,25 @@ template <class H> RV_HD void wr64(H& h, uint32_t a, uint64_t v) { wr32(h, a, (u
 template <class H> RV_HD uint32_t kr(H& h, uint32_t off) { return *(const uint32_t*)(h.kmem + off); }
 template <class H> RV_HD void kw(H& h, uint32_t off, uint32_t v) { *(uint32_t*)(h.kmem + off) = v; }
 template <class H> RV_HD bool urange(H& h, uint32_t a, uint32_t n) { return n <= h.ram_size && a <= h.ram_size - n; }
+struct alignas(16) u128 { uint64_t a, b; };
 template <class H> RV_HD void uzero(H& h, uint32_t a, uint32_t n) {
     uint8_t* d = h.p(a);
     uint32_t i = 0;
     if (n >= 16) {
         uint32_t lead = (uint32_t)((8u - ((uintptr_t)d & 7u)) & 7u);
         for (; i < lead; i++) d[i] = 0;
+        if (i + 16 <= n && (((uintptr_t)(d + i)) & 15u) == 8u) { *(uint64_t*)(d + i) = 0; i += 8; }
+        const u128 z{0, 0};
+        for (; i + 64 <= n; i += 64) {
+            u128* p = (u128*)(d + i);
+            p[0] = z; p[1] = z; p[2] = z; p[3] = z;
+        }
+        for (; i + 16 <= n; i += 16) *(u128*)(d + i) = z;
         for (; i + 8 <= n; i += 8) *(uint64_t*)(d + i) = 0;
     }
     for (; i < n; i++) d[i] = 0;
 }
-// Fast alignment-safe byte copy (8-byte aligned stores & loads for arbitrary alignment)
+// Fast alignment-safe byte copy with 4x MLP unrolling (hides GPU single-thread memory latency)
 RV_HD void fast_cpy8(uint8_t* dst, const uint8_t* src, uint32_t n) {
     if (n < 16) {
         for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
@@ -130,17 +138,40 @@ RV_HD void fast_cpy8(uint8_t* dst, const uint8_t* src, uint32_t n) {
     dst += lead; src += lead; n -= lead;
     const uint32_t srem = (uint32_t)((uintptr_t)src & 7u);
     if (srem == 0) {
+        if (n >= 32 && (((uintptr_t)dst ^ (uintptr_t)src) & 15u) == 0) {
+            if ((uintptr_t)dst & 8u) { *(uint64_t*)dst = *(const uint64_t*)src; dst += 8; src += 8; n -= 8; }
+            u128* d16 = (u128*)dst; const u128* s16 = (const u128*)src;
+            uint32_t q = n >> 4, i = 0;
+            for (; i + 4 <= q; i += 4) {
+                u128 v0 = s16[i], v1 = s16[i + 1], v2 = s16[i + 2], v3 = s16[i + 3];
+                d16[i] = v0; d16[i + 1] = v1; d16[i + 2] = v2; d16[i + 3] = v3;
+            }
+            for (; i < q; i++) d16[i] = s16[i];
+            uint32_t done = q << 4; dst += done; src += done; n -= done;
+        }
         uint64_t* d8 = (uint64_t*)dst; const uint64_t* s8 = (const uint64_t*)src;
-        uint32_t q = n >> 3;
-        for (uint32_t i = 0; i < q; i++) d8[i] = s8[i];
+        uint32_t q = n >> 3, i = 0;
+        for (; i + 4 <= q; i += 4) {
+            uint64_t v0 = s8[i], v1 = s8[i + 1], v2 = s8[i + 2], v3 = s8[i + 3];
+            d8[i] = v0; d8[i + 1] = v1; d8[i + 2] = v2; d8[i + 3] = v3;
+        }
+        for (; i < q; i++) d8[i] = s8[i];
         uint32_t done = q << 3; dst += done; src += done; n -= done;
     } else if (n >= 16) {
         const uint64_t* s8 = (const uint64_t*)(src - srem);
         uint64_t* d8 = (uint64_t*)dst;
         const uint32_t shl = srem * 8u, shr = 64u - shl;
         uint64_t cur = s8[0];
-        uint32_t q = (n - 8u) >> 3;
-        for (uint32_t i = 0; i < q; i++) {
+        uint32_t q = (n - 8u) >> 3, i = 0;
+        for (; i + 4 <= q; i += 4) {
+            uint64_t a1 = s8[i + 1], a2 = s8[i + 2], a3 = s8[i + 3], a4 = s8[i + 4];
+            d8[i]     = (cur >> shl) | (a1 << shr);
+            d8[i + 1] = (a1  >> shl) | (a2 << shr);
+            d8[i + 2] = (a2  >> shl) | (a3 << shr);
+            d8[i + 3] = (a3  >> shl) | (a4 << shr);
+            cur = a4;
+        }
+        for (; i < q; i++) {
             uint64_t nxt = s8[i + 1];
             d8[i] = (cur >> shl) | (nxt << shr);
             cur = nxt;
@@ -269,6 +300,12 @@ template <class H> RV_HD uint32_t ws_guest_path(H& h, uint32_t ino, char* out) {
 
 // ------------------------------------------------------------------ overlay
 RV_HD uint32_t ov(uint32_t i) { return K_OVL + i * OVL_SZ; }
+RV_HD uint32_t ov_count_raw(uint32_t raw) {
+    if (!raw) return NOVL;
+    uint32_t n = raw - 1u;
+    return n < NOVL ? n : NOVL;
+}
+template <class H> RV_HD uint32_t ov_hi(H& h) { return ov_count_raw(kr(h, K_OVL_HI)); }
 template <class H> RV_HD bool ov_match(H& h, uint32_t i, const char* p, uint32_t n) {
     uint32_t e = ov(i);
     if (!(kr(h, e + OF_FLAGS) & OV_USED) || kr(h, e + OF_PLEN) != n) return false;
@@ -278,7 +315,8 @@ template <class H> RV_HD bool ov_match(H& h, uint32_t i, const char* p, uint32_t
     return true;
 }
 template <class H> RV_HD int32_t ov_lookup(H& h, const char* p, uint32_t n) {
-    for (uint32_t i = 0; i < NOVL; i++)
+    const uint32_t hi = ov_hi(h);
+    for (uint32_t i = 0; i < hi; i++)
         if (ov_match(h, i, p, n)) return (int32_t)i;
     return -1;
 }
@@ -290,6 +328,8 @@ template <class H> RV_HD int32_t ov_new(H& h, const char* p, uint32_t n, uint32_
         kw(h, e + OF_FLAGS, OV_USED | flags); kw(h, e + OF_ADDR, 0); kw(h, e + OF_SIZE, 0); kw(h, e + OF_CAP, 0);
         kw(h, e + OF_MTIME, (uint32_t)(h.icount / 100000000ull)); kw(h, e + OF_PLEN, n);
         for (uint32_t k = 0; k < n; k++) h.kmem[e + OF_PATH + k] = (uint8_t)p[k];
+        const uint32_t cur = kr(h, K_OVL_HI);
+        if (cur && i + 2u > cur) kw(h, K_OVL_HI, i + 2u);
         return (int32_t)i;
     }
     return -XENOSPC;
@@ -347,6 +387,7 @@ template <class H> RV_HD void kinit(H& h) {
     kw(h, K_RNG0, 0x9e3779b9u ^ (h.hart * 0x85ebca6bu)); kw(h, K_RNG1, 0x7f4a7c15u + h.hart);
     kw(h, K_MTOP, h.brk_hi & ~(PG - 1));
     kw(h, K_MLOW, h.brk_hi & ~(PG - 1));
+    kw(h, K_OVL_HI, 1u);   // 0 active overlay slots (1-based; 0 reserved for legacy cubins)
     kw(h, K_FD + 0, FD_STDIN); kw(h, K_FD + 16, FD_OUT); kw(h, K_FD + 32, FD_OUT);
     kw(h, K_FD + 16 + 4, 1); kw(h, K_FD + 32 + 4, 2);       // stream ids
     kw(h, K_FD + 0 + 12, 0); kw(h, K_FD + 16 + 12, 1); kw(h, K_FD + 32 + 12, 1);
@@ -758,7 +799,8 @@ template <class H> RV_HD int32_t do_getdents(H& h, uint32_t fd, uint32_t buf, ui
             continue;
         }
         uint32_t slot = pos - 2 - cc;
-        if (slot >= NOVL) break;
+        const uint32_t hi = ov_hi(h);
+        if (slot >= hi) break;
         uint32_t e = ov(slot), f = kr(h, e + OF_FLAGS), pl = kr(h, e + OF_PLEN);
         bool child = (f & OV_USED) && !(f & OV_WHITEOUT) && pl > dn + 1;
         const uint8_t* q = h.kmem + e + OF_PATH;
@@ -774,7 +816,7 @@ template <class H> RV_HD int32_t do_getdents(H& h, uint32_t fd, uint32_t buf, ui
         pos++;
     }
     kw(h, fa + 8, pos);
-    if (used == 0 && pos < 2 + cc + NOVL) return -XEINVAL;  // buffer too small
+    if (used == 0 && pos < 2 + cc + ov_hi(h)) return -XEINVAL;  // buffer too small
     return (int32_t)used;
 }
 
@@ -937,7 +979,8 @@ RV_NOINL int linux_syscall(H& h) {
         if (d.dir != rmdir) { r = d.dir ? -XEISDIR : -XENOTDIR; break; }
         if (d.dir) {  // must be empty: no live overlay children and no visible lower children
             bool empty = true;
-            for (uint32_t i = 0; i < NOVL && empty; i++) {
+            const uint32_t hi = ov_hi(h);
+            for (uint32_t i = 0; i < hi && empty; i++) {
                 uint32_t e = ov(i), f = kr(h, e + OF_FLAGS), pl = kr(h, e + OF_PLEN);
                 if (!(f & OV_USED) || (f & OV_WHITEOUT) || pl <= (uint32_t)m + 1) continue;
                 const uint8_t* q = h.kmem + e + OF_PATH;

@@ -319,8 +319,10 @@ __global__ void mps_proxy_kernel(ProxySlot *slots, uint32_t nslots) {
         warp_cpy(P.bout1, lj->obuf[1], n1, lane);
 
         namespace lx = rv::lx;
-        uint32_t oo = 4, on = 0;
-        for (uint32_t i = 0; i < lx::NOVL; i++) {
+        uint32_t oo = 4, on = 0, ohi = 0;
+        if (lane == 0) ohi = lx::ov_count_raw(*(const uint32_t *)(lj->kmem + lx::K_OVL_HI));
+        ohi = __shfl_sync(m, ohi, 0);
+        for (uint32_t i = 0; i < ohi; i++) {
             uint8_t *fdst = nullptr; const uint8_t *fsrc = nullptr; uint32_t flen = 0;
             uint32_t stop_ov = 0;
             if (lane == 0) {

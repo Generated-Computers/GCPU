@@ -15,7 +15,7 @@ int gcpu_main_init(void) {
 int gcpu_main_call(void) {
     static char req[65536];
     static char *argv[128];
-    int fd = open("/dev/gcpu_req", O_RDONLY);
+    int fd = open("/dev/gcpu-request", O_RDONLY);
     int argc = 1;
     argv[0] = (char *)"prog";
     if (fd >= 0) {

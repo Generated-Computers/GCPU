@@ -201,6 +201,9 @@ static void *prepare_slots(uint32_t nslots, uint64_t budget) {
     PyJob *dj; NCK(npy_alloc((CUdeviceptr *)&dj, sizeof(PyJob) * nslots));
     H.jobs = dj;
     NCK(npy_alloc((CUdeviceptr *)&g_dctl, sizeof(PyCtl)));
+    // INIT and CALL need the stack the program was told about (agentd.cu does not lower it afterwards).
+    NCK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, npy_stack));
+    g_stack = npy_stack;
     // 1. every slot: load the module, allocate its process, start INIT (all slots in parallel)
     std::vector<CUstream> st(nslots);
     for (uint32_t k = 0; k < nslots; k++) {
@@ -225,9 +228,6 @@ static void *prepare_slots(uint32_t nslots, uint64_t budget) {
         NCK(npy_env((CUdeviceptr)J.ram, env, "/usr/bin/python3", &c.envp, &c.argv0));
         NCK(cuMemcpyHtoD(M.ctl, &c, sizeof c));
     }
-    // INIT and CALL need the stack the program was told about (agentd.cu does not lower it afterwards).
-    NCK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, npy_stack));
-    g_stack = npy_stack;
     NCK(cuMemcpyHtoD((CUdeviceptr)dj, jobs.data(), sizeof(PyJob) * nslots));
     for (uint32_t k = 0; k < nslots; k++) {
         NCK(cuStreamCreate(&st[k], CU_STREAM_NON_BLOCKING));

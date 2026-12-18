@@ -203,7 +203,8 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             if (auto *II = dyn_cast<IntrinsicInst>(CB)) {
                 switch (II->getIntrinsicID()) {
                 case Intrinsic::lifetime_start: case Intrinsic::lifetime_end: case Intrinsic::assume: case Intrinsic::trap:
-                case Intrinsic::experimental_noalias_scope_decl: case Intrinsic::fake_use: return;
+                case Intrinsic::experimental_noalias_scope_decl: case Intrinsic::fake_use:
+                case Intrinsic::prefetch: case Intrinsic::invariant_start: case Intrinsic::invariant_end: return;
                 default: die("unknown intrinsic that touches memory", I);
                 }
             }
@@ -276,7 +277,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
                 for (auto &[CB, k] : cs) want[CB].insert(k);
             };
             for (Instruction &I : instructions(*F))
-                if (auto *A = dyn_cast<AllocaInst>(&I); A && A->isStaticAlloca()) take(A, A->getAllocationSize(*DL)->getFixedValue(), lim(A->getAlign()));
+                if (auto *A = dyn_cast<AllocaInst>(&I); A && A->isStaticAlloca() && A->getAlign().value() <= 16) take(A, A->getAllocationSize(*DL)->getFixedValue(), lim(A->getAlign()));
             for (Argument &A : F->args()) if (A.hasByValAttr()) take(&A, DL->getTypeStoreSize(A.getParamByValType()).getFixedValue(), lim(A.getParamAlign().valueOrOne()));
             if (auto it = privateArgs.find(F); it != privateArgs.end()) for (auto &[k, fi] : it->second) take(F->getArg(k), fi.size, fi.align);
             for (auto &[CB, ks] : want) {
@@ -347,7 +348,9 @@ struct Sandbox : PassInfoMixin<Sandbox> {
         params(F, F.arg_size(), [&](unsigned k) { return F.hasParamAttribute(k, Attribute::ByVal); });
         for (Instruction &I : make_early_inc_range(instructions(F))) {
             if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
-                if (II->getIntrinsicID() == Intrinsic::assume) { II->eraseFromParent(); continue; }
+                if (II->getIntrinsicID() == Intrinsic::assume || II->getIntrinsicID() == Intrinsic::prefetch) { II->eraseFromParent(); continue; }
+                if (II->getIntrinsicID() == Intrinsic::invariant_end) { II->eraseFromParent(); continue; }
+                if (II->getIntrinsicID() == Intrinsic::invariant_start) { II->replaceAllUsesWith(PoisonValue::get(II->getType())); II->eraseFromParent(); continue; }
                 if (II->getIntrinsicID() == Intrinsic::trap) { IRBuilder<> B(II); faultCall(B, 0); II->eraseFromParent(); continue; }
                 if (isa<MemIntrinsic>(II)) continue;              // (its align attributes say how it is expanded)
             }
@@ -399,7 +402,7 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             auto *A = dyn_cast<AllocaInst>(&I);
             if (!A || A == S.wrong) continue;
             if (!A->isStaticAlloca()) die("a stack variable without a fixed size", A);
-            if (A->getAlign().value() > 16) die("alignment of a stack variable", A);
+            if (A->getAlign().value() > 4096) die("alignment of a stack variable", A);
             nAlloca++;
             const uint64_t size = A->getAllocationSize(*DL)->getFixedValue();
             if (stays.count(A)) { S.frames[A] = {size, lim(A->getAlign())}; continue; }
@@ -456,19 +459,26 @@ struct Sandbox : PassInfoMixin<Sandbox> {
     }
     // Room on the second stack for these variables, made before `at`. Returns the stack pointer to restore.
     Value *frame(FnState &S, ArrayRef<AllocaInst *> as, Instruction *at) {
-        uint64_t total = 0;
+        uint64_t total = 0, maxAl = 16;
         SmallVector<uint64_t, 16> offs;
         for (AllocaInst *A : as) {
-            offs.push_back(total = alignTo(total, std::max<uint64_t>(A->getAlign().value(), 8)));
+            const uint64_t al = std::max<uint64_t>(A->getAlign().value(), 8);
+            maxAl = std::max(maxAl, al);
+            offs.push_back(total = alignTo(total, al));
             total += A->getAllocationSize(*DL)->getFixedValue();
         }
-        total = alignTo(total, 16);
+        total = alignTo(total, maxAl);
         if (total > maxFrame) { maxFrame = total; maxFrameFn = S.F->getName().str(); }
         if (total > 256 << 10) die("the stack variables of one function are too big", S.F);
         IRBuilder<> B(at);
         Value *old = B.CreateLoad(I32, Usp, "usp");
         Value *nw = B.CreateSub(old, ConstantInt::get(I32, total));
-        Value *over = B.CreateICmpULT(old, ConstantInt::get(I32, NPY_USTACK_LO + total));
+        uint64_t need = total;
+        if (maxAl > 16) {
+            nw = B.CreateAnd(nw, ConstantInt::get(I32, ~(uint32_t)(maxAl - 1)));
+            need += maxAl - 1;
+        }
+        Value *over = B.CreateICmpULT(old, ConstantInt::get(I32, NPY_USTACK_LO + need));
         splits.push_back({cast<Instruction>(B.CreateStore(nw, Usp)), over, true});
         Value *base = winPtr(S, B, nw);
         S.frames[base] = {total, 16};
@@ -559,9 +569,18 @@ struct Sandbox : PassInfoMixin<Sandbox> {
                 }
             }
             // (frozen: one value, whatever the optimizer knows or assumes about it)
+            // Keep checks 32-bit so ptxas fuses (hi ^ hi32) | (lo & (align-1)) into SM80 LOP3.LUT.
             Value *X = B.CreatePtrToInt(B.CreateFreeze(V), I64);
-            note(B.CreateXor(B.CreateTrunc(B.CreateLShr(X, 32), I32), S.hi32));
-            s = make(B.CreateTrunc(X, I32), al);
+            Value *hi = B.CreateXor(B.CreateTrunc(B.CreateLShr(X, 32), I32), S.hi32);
+            Value *lo = B.CreateTrunc(X, I32);
+            if (off % (int64_t)a.align == 0 && al < a.align) {
+                note(B.CreateOr(hi, B.CreateAnd(lo, a.align - 1)));
+                s = make(B.CreateAnd(lo, ~(a.align - 1)), a.align);
+                nAlign++;
+            } else {
+                note(hi);
+                s = make(lo, al);
+            }
             nCheck++;
         } else nReuse++;
         if (off % (int64_t)a.align != 0) {                            // the alignment is that of base + offset
@@ -821,6 +840,11 @@ struct Sandbox : PassInfoMixin<Sandbox> {
             for (unsigned k = 0; k < K->getNumOperands(); k++) emit(cast<Constant>(K->getOperand(k)), off + k * s);
             return;
         }
+        if (isa<ConstantVector>(K)) {
+            const uint64_t s = DL->getTypeAllocSize(cast<FixedVectorType>(T)->getElementType()).getFixedValue();
+            for (unsigned k = 0; k < K->getNumOperands(); k++) emit(cast<Constant>(K->getOperand(k)), off + k * s);
+            return;
+        }
         uint64_t v;
         const unsigned n = (unsigned)DL->getTypeStoreSize(T).getFixedValue();
         if (eval(K, v) == WIN) {
@@ -1002,8 +1026,9 @@ struct Sandbox : PassInfoMixin<Sandbox> {
         std::vector<Constant *> fp(fns.begin(), fns.end());
         const unsigned kindBytes = tramps.size() < 255 ? 1u : 2u;
         if (tramps.size() >= 65535) die("too many indirect call signatures");
-        if (fp.size() * (8 + kindBytes) > 60000) die("too many functions for a table in constant memory");
-        define("gcpu_fntab", ConstantArray::get(ArrayType::get(Ptr, fp.size()), fp), 8, 4);
+        // Constant memory (addrspace 4) is capped at 64 KiB; spill large tables automatically to global read-only memory (addrspace 1).
+        const unsigned tabAs = fp.size() * (8 + kindBytes) <= 60000 ? 4u : 1u;
+        define("gcpu_fntab", ConstantArray::get(ArrayType::get(Ptr, fp.size()), fp), 8, tabAs);
         auto findKind = [&](Function *F) -> uint16_t {
             FunctionType *T = F->getFunctionType();
             AttributeList A = abiAttrs(F);
@@ -1013,11 +1038,11 @@ struct Sandbox : PassInfoMixin<Sandbox> {
         if (kindBytes == 1) {
             std::vector<uint8_t> fk; fk.reserve(fns.size());
             for (Function *F : fns) fk.push_back((uint8_t)findKind(F));
-            define("gcpu_fnkind", ConstantDataArray::get(*C, ArrayRef<uint8_t>(fk)), 1, 4);
+            define("gcpu_fnkind", ConstantDataArray::get(*C, ArrayRef<uint8_t>(fk)), 1, tabAs);
         } else {
             std::vector<uint16_t> fk; fk.reserve(fns.size());
             for (Function *F : fns) fk.push_back(findKind(F));
-            define("gcpu_fnkind", ConstantDataArray::get(*C, ArrayRef<uint16_t>(fk)), 2, 4);
+            define("gcpu_fnkind", ConstantDataArray::get(*C, ArrayRef<uint16_t>(fk)), 2, tabAs);
         }
         trampolineBodies(M->getGlobalVariable("gcpu_fntab", true), M->getGlobalVariable("gcpu_fnkind", true), kindBytes);
         for (Function *F : user) F->removeDeadConstantUsers();

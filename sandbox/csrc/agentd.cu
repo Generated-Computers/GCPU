@@ -296,8 +296,9 @@ __device__ __noinline__ bool agd_py_commit(SbxVfs *V, SbxArena *A, const PyJob *
     namespace lx = rv::lx;
     uint8_t *rel = sbx_tmp(A, SBX_PATH_MAX);
     bool ok = true;
+    const uint32_t ohi = lx::ov_count_raw(*(const uint32_t *)(J->kmem + lx::K_OVL_HI));
     for (int pass = 0; pass < 2; pass++)            // directories first, then files and deletions
-        for (uint32_t i = 0; i < lx::NOVL; i++) {
+        for (uint32_t i = 0; i < ohi; i++) {
             const uint8_t *e = J->kmem + lx::ov(i);
             const uint32_t fl = *(const uint32_t *)(e + lx::OF_FLAGS), pl = *(const uint32_t *)(e + lx::OF_PLEN);
             if (!(fl & lx::OV_USED) || ((fl & lx::OV_DIR) && !(fl & lx::OV_WHITEOUT)) != (pass == 0)) continue;
@@ -419,7 +420,11 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     }
     // request: cwd NUL argc NUL argv... env...  (see vm/guests/python/_gcpu_zygote.py)
     uint8_t *q = J->reqbuf; uint32_t n = 0; const uint32_t cap = J->reqcap - 16;
-    auto put = [&](const uint8_t *p, uint32_t m) { for (uint32_t k = 0; k < m && n < cap; k++) q[n++] = p[k]; };
+    auto put = [&](const uint8_t *p, uint32_t m) {
+        if (n >= cap) return;
+        uint32_t k = m < cap - n ? m : cap - n;
+        if (k) { sbx_cpy_fast(q + n, p, k); n += k; }
+    };
     auto puts_ = [&](const char *t) { put((const uint8_t *)t, sbx_strlen(t)); };
     if (S->ncwd && S->cwd[0] == SBX_TMP_MARK) { puts_("/"); put(S->cwd + 1, S->ncwd - 1); }
     else { puts_("/workspace"); if (S->ncwd && !SBX_RESERVED(S->cwd[0])) { puts_("/"); put(S->cwd, S->ncwd); } }
@@ -536,9 +541,9 @@ __device__ __noinline__ bool agd_event2(Agd *D, uint64_t task, uint32_t kind, ui
     uint32_t cap = c->ev_bytes - sizeof(AgdEvent);
     uint32_t mh = hn < cap ? hn : cap;
     uint32_t m = n < cap - mh ? n : cap - mh;
-    volatile uint8_t *pl = slot + sizeof(AgdEvent);
-    for (uint32_t k = 0; k < mh; k++) pl[k] = h[k];
-    for (uint32_t k = 0; k < m; k++) pl[mh + k] = p[k];
+    uint8_t *pl = slot + sizeof(AgdEvent);
+    if (mh) sbx_cpy_fast(pl, h, mh);
+    if (m) sbx_cpy_fast(pl + mh, p, m);
     e->task_id = task; e->kind = kind; e->turn = turn; e->call = call; e->place = place; e->verdict = verdict;
     e->exit = exit; e->len = mh + m; e->total = hn + n;
     __threadfence_system();

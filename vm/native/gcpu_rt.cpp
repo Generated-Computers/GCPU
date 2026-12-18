@@ -61,6 +61,7 @@ extern const uint32_t gcpu_rel[], gcpu_image_bytes, gcpu_rel_n, gcpu_data_end;
 //                     and the thread leaves
 extern const __attribute__((address_space(4), visibility("default"))) uint32_t gcpu_stack_soft = npy_stack_soft(64u << 10);
 extern const __attribute__((address_space(4), visibility("default"))) uint32_t gcpu_stack_end = npy_stack_end(64u << 10);
+extern const __attribute__((address_space(4), visibility("default"))) uint32_t gcpu_stack_top = GCPU_STACK_TOP;
 __attribute__((visibility("default"))) uint32_t gcpu_stack_over;
 
 int gcpu_main_init(void);   // the program's hooks (npy_glue.c)
@@ -71,6 +72,7 @@ int fflush(void *);
 }
 
 static inline uint32_t win_hi() { uint32_t v; asm volatile("ld.const.u32 %0, [%1];" : "=r"(v) : "l"(&gcpu_win_hi)); return v; }
+static inline uint32_t stack_top() { uint32_t v; asm volatile("ld.const.u32 %0, [%1];" : "=r"(v) : "l"(&gcpu_stack_top)); return v; }
 struct uint4v { uint32_t x, y, z, w; } __attribute__((aligned(16)));
 static inline void atomicAdd_u64(unsigned long long *p, uint64_t v) { __atomic_fetch_add(p, (unsigned long long)v, __ATOMIC_RELAXED); }
 // The entry kernels reach the program only through gcpu_dispatch (one indirect call). (An attempt to hide the
@@ -327,15 +329,24 @@ extern "C" void *__gcpu_memcpy(void *dst_, const void *src_, size_t n) {
     d += lead; s += lead; n -= lead;
     const size_t srem = (uintptr_t)s & 7u;
     if (srem == 0) {
-        if (((uintptr_t)d & 15u) == 0 && ((uintptr_t)s & 15u) == 0 && n >= 16) {
+        if (n >= 32 && (((uintptr_t)d ^ (uintptr_t)s) & 15u) == 0) {
+            if ((uintptr_t)d & 8u) { *(uint64_t *)d = *(const uint64_t *)s; d += 8; s += 8; n -= 8; }
             uint4v *d16 = (uint4v *)d; const uint4v *s16 = (const uint4v *)s;
-            size_t q = n >> 4;
-            for (size_t i = 0; i < q; i++) d16[i] = s16[i];
+            size_t q = n >> 4, i = 0;
+            for (; i + 4 <= q; i += 4) {
+                uint4v v0 = s16[i], v1 = s16[i + 1], v2 = s16[i + 2], v3 = s16[i + 3];
+                d16[i] = v0; d16[i + 1] = v1; d16[i + 2] = v2; d16[i + 3] = v3;
+            }
+            for (; i < q; i++) d16[i] = s16[i];
             size_t done = q << 4; d += done; s += done; n -= done;
         }
         uint64_t *d8 = (uint64_t *)d; const uint64_t *s8 = (const uint64_t *)s;
-        size_t q = n >> 3;
-        for (size_t i = 0; i < q; i++) d8[i] = s8[i];
+        size_t q = n >> 3, i = 0;
+        for (; i + 4 <= q; i += 4) {
+            uint64_t v0 = s8[i], v1 = s8[i + 1], v2 = s8[i + 2], v3 = s8[i + 3];
+            d8[i] = v0; d8[i + 1] = v1; d8[i + 2] = v2; d8[i + 3] = v3;
+        }
+        for (; i < q; i++) d8[i] = s8[i];
         size_t done = q << 3; d += done; s += done; n -= done;
     } else if (n >= 16) {
         // s - srem is aligned to 8 and within [w - NPY_WIN_MARGIN, w + 4 GiB)
@@ -343,8 +354,16 @@ extern "C" void *__gcpu_memcpy(void *dst_, const void *src_, size_t n) {
         uint64_t *d8 = (uint64_t *)d;
         const unsigned shl = (unsigned)(srem * 8u), shr = 64u - shl;
         uint64_t cur = s8[0];
-        size_t q = (n - 8u) >> 3;
-        for (size_t i = 0; i < q; i++) {
+        size_t q = (n - 8u) >> 3, i = 0;
+        for (; i + 4 <= q; i += 4) {
+            uint64_t a1 = s8[i + 1], a2 = s8[i + 2], a3 = s8[i + 3], a4 = s8[i + 4];
+            d8[i]     = (cur >> shl) | (a1 << shr);
+            d8[i + 1] = (a1  >> shl) | (a2 << shr);
+            d8[i + 2] = (a2  >> shl) | (a3 << shr);
+            d8[i + 3] = (a3  >> shl) | (a4 << shr);
+            cur = a4;
+        }
+        for (; i < q; i++) {
             uint64_t nxt = s8[i + 1];
             d8[i] = (cur >> shl) | (nxt << shr);
             cur = nxt;
@@ -392,8 +411,9 @@ extern "C" void *__gcpu_memset(void *dst_, int c, size_t n) {
         if ((uintptr_t)d & 8u) { *(uint64_t *)d = w64; d += 8; n -= 8; }
         uint4v *d16 = (uint4v *)d;
         const uint4v v16{w32, w32, w32, w32};
-        size_t q = n >> 4;
-        for (size_t i = 0; i < q; i++) d16[i] = v16;
+        size_t q = n >> 4, i = 0;
+        for (; i + 4 <= q; i += 4) { d16[i] = v16; d16[i + 1] = v16; d16[i + 2] = v16; d16[i + 3] = v16; }
+        for (; i < q; i++) d16[i] = v16;
         size_t done = q << 4; d += done; n -= done;
     }
     while (n >= 8) { *(uint64_t *)d = w64; d += 8; n -= 8; }
@@ -547,12 +567,20 @@ static void watch_entry() {
         asm volatile("nanosleep.u32 %0;" :: "r"(100000) : "memory");
     }
 }
+extern "C" [[clang::nvptx_kernel]] void gcpu_probe_sp(uint32_t *out) {
+    if (__nvvm_read_ptx_sreg_tid_x() == 0) {
+        uint32_t sp;
+        asm volatile("stacksave.u32 %0;" : "=r"(sp));
+        *out = sp;
+    }
+}
 extern "C" [[clang::nvptx_kernel]] void gcpu_entry() {
     if (__nvvm_read_ptx_sreg_tid_x() != 0) { watch_entry(); return; }
     NCtl &c = gcpu_ctl;
     c.t0 = gt_ns();
+    const uint32_t stop = stack_top();
     uint32_t sp; asm volatile("stacksave.u32 %0;" : "=r"(sp));
-    if (sp > GCPU_STACK_TOP || sp < GCPU_STACK_TOP - 4096) { c.state = 5; c.left = 1; return; }      // another layout: the guards would not work
+    if (sp > stop || sp < stop - 4096) { c.state = 5; c.left = 1; return; }      // another layout: the guards would not work
     if ((uint32_t)(uint64_t)c.ram || (uint32_t)((uint64_t)c.ram >> 32) != win_hi()) { c.state = 6; c.left = 1; return; }   // no window
     c.state = 0; c.nsys = 0; c.sys_ns = 0; c.killed = 0; gcpu_fault = 0; gcpu_stack_over = 0;
     if (c.op == 1) {
@@ -560,6 +588,26 @@ extern "C" [[clang::nvptx_kernel]] void gcpu_entry() {
         dispatch(D_INIT_LIBC);
         dispatch(D_LIBC_START);
         c.ret = dispatch(D_MAIN_INIT);
+        // Scrub freed mmap pages once at the end of INIT and tighten K_MLOW so the snapshot starts with
+        // clean zeroed free pages (avoiding single-thread page zeroing on every subsequent CALL).
+        if (c.ret == 0 && *(const uint32_t *)(c.kmem + lx::K_MAGIC) == lx::KMAGIC) {
+            const uint32_t top = *(const uint32_t *)(c.kmem + lx::K_MTOP) / lx::PG;
+            const uint32_t lo = *(const uint32_t *)(c.kmem + lx::K_MLOW) / lx::PG;
+            uint32_t new_lo = top;
+            const uint4v z{0, 0, 0, 0};
+            for (uint32_t pg = lo; pg < top; pg++) {
+                const uint32_t w = (pg >> 5) * 4, bit = 1u << (pg & 31);
+                const uint32_t used = *(const uint32_t *)(c.kmem + lx::K_USED + w);
+                if (used & bit) { if (pg < new_lo) new_lo = pg; continue; }
+                const uint32_t dirty = *(const uint32_t *)(c.kmem + lx::K_DIRTY + w);
+                if (dirty & bit) {
+                    uint4v *p = (uint4v *)(c.ram + pg * lx::PG);
+                    for (uint32_t k = 0; k < lx::PG / 16; k++) p[k] = z;
+                    *(uint32_t *)(c.kmem + lx::K_DIRTY + w) = dirty & ~bit;
+                }
+            }
+            *(uint32_t *)(c.kmem + lx::K_MLOW) = new_lo * lx::PG;
+        }
     } else {
         c.ret = dispatch(D_MAIN_CALL);
     }

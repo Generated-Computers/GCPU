@@ -19,6 +19,8 @@
 set -e
 NPY=${NPY:-/opt/gcpu-data/npy}
 PYRV=${PYRV:-/opt/gcpu-data/pyrv}
+ARCH=${ARCH:-sm_80}
+PTX_ATTR=${PTX_ATTR:-+ptx78}
 L=$NPY/llvm/bin
 CUDA=${CUDA:-/usr/local/cuda-12.8}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -29,7 +31,7 @@ toolchain)
   # headers of the same LLVM, for sandbox_pass.cpp
   MAMBA_ROOT_PREFIX=$NPY/mamba ~/bin/micromamba create -y -p $NPY/llvmdev -c conda-forge "llvmdev=$($L/opt --version | sed -n 's/.*LLVM version //p')"
   cp $HERE/ncc.py $NPY/bin/ncc.py && chmod +x $NPY/bin/ncc.py
-  printf '#!/bin/sh\nexec %s/clang --target=nvptx64-nvidia-cuda -march=sm_80 -nogpulib -emit-llvm "$@"\n' $L > $NPY/bin/ncc
+  printf '#!/bin/sh\nexec %s/clang --target=nvptx64-nvidia-cuda -march=%s -nogpulib -emit-llvm "$@"\n' $L $ARCH > $NPY/bin/ncc
   chmod +x $NPY/bin/ncc ;;
 musl)
   M=$NPY/src/musl-1.2.5
@@ -109,7 +111,7 @@ pass)
   g++ -O2 -fPIC -shared -fno-rtti -Wall -Wno-unused-parameter $($NPY/llvmdev/bin/llvm-config --cxxflags) -I$HERE \
     -o $NPY/bin/gcpu_sandbox.so.tmp $HERE/sandbox_pass.cpp && mv -f $NPY/bin/gcpu_sandbox.so.tmp $NPY/bin/gcpu_sandbox.so ;;
 rt)
-  $L/clang -x c++ --target=nvptx64-nvidia-cuda -march=sm_80 -nogpulib -ffreestanding -fno-exceptions -fno-rtti -std=c++17 \
+  $L/clang -x c++ --target=nvptx64-nvidia-cuda -march=$ARCH -nogpulib -ffreestanding -fno-exceptions -fno-rtti -std=c++17 \
     -O2 -emit-llvm -c -o $NPY/obj/gcpu_rt.0.bc $HERE/gcpu_rt.cpp
   $L/opt -load-pass-plugin=$NPY/bin/gcpu_sandbox.so -passes=gcpu-mark -o $NPY/obj/gcpu_rt.bc $NPY/obj/gcpu_rt.0.bc ;;
 cubin)
@@ -118,7 +120,7 @@ cubin)
   $L/llvm-link -o $OUT.prog.bc $PROG $NPY/obj/gcpu_rt.bc
   $L/llvm-link -o $OUT.linked.bc $OUT.prog.bc --only-needed $NPY/sysroot/bc/libc.bc
   API=
-  for s in entry serve dispatch ctl fault win_hi stack_over stack_end stack_soft usp image rel image_bytes rel_n data_end; do
+  for s in entry serve probe_sp dispatch ctl fault win_hi stack_over stack_end stack_soft stack_top usp image rel image_bytes rel_n data_end; do
     API="$API -internalize-public-api-list=gcpu_$s"
   done
   for s in memcpy memmove memset memcmp memchr strlen strcmp strncmp; do
@@ -143,9 +145,9 @@ cubin)
   # shared machine: every ptxas / nvlink is capped (MEMCAP_KB, default 64 GiB of virtual memory)
   MEMCAP_KB=${MEMCAP_KB:-67108864}
   ls $SD | grep -E '^part[0-9]+$' | xargs -P ${NJOBS:-16} -I{} sh -c \
-    "ulimit -v $MEMCAP_KB; $L/llc -O2 -mtriple=nvptx64-nvidia-cuda -mcpu=sm_80 -mattr=+ptx78 -o $SD/{}.ptx $SD/{} && \
-     $CUDA/bin/ptxas -c -arch=sm_80 ${PTXAS_OPT:--O3} --disable-optimizer-constants -o $SD/{}.o $SD/{}.ptx || echo FAILED {}" | grep FAILED && exit 1
-  (ulimit -v $MEMCAP_KB; timeout ${NVLINK_TIMEOUT:-7200} $CUDA/bin/nvlink -arch=sm_80 --suppress-stack-size-warning -o $OUT.cubin.tmp $SD/part*.o) && mv -f $OUT.cubin.tmp $OUT.cubin
+    "ulimit -v $MEMCAP_KB; $L/llc -O2 -mtriple=nvptx64-nvidia-cuda -mcpu=$ARCH -mattr=$PTX_ATTR -o $SD/{}.ptx $SD/{} && \
+     $CUDA/bin/ptxas -c -arch=$ARCH ${PTXAS_OPT:--O3} --disable-optimizer-constants -o $SD/{}.o $SD/{}.ptx || echo FAILED {}" | grep FAILED && exit 1
+  (ulimit -v $MEMCAP_KB; timeout ${NVLINK_TIMEOUT:-7200} $CUDA/bin/nvlink -arch=$ARCH --suppress-stack-size-warning -o $OUT.cubin.tmp $SD/part*.o) && mv -f $OUT.cubin.tmp $OUT.cubin
   ls -la $OUT.cubin ;;
 harness)
   $CUDA/bin/nvcc -O2 -std=c++17 -I$HERE/../src -o $NPY/bin/npy_run $HERE/npy_run.cpp $HERE/../src/fs.cpp -lcuda ;;

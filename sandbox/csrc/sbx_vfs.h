@@ -341,7 +341,10 @@ SBX_HD static inline uint64_t sbx_vfs_compact(SbxVfs *V, uint32_t *idx) {
     for (uint32_t k = 0; k < n; k++) {
         SbxInode &I = V->ino[idx[k]];
         const uint64_t rel = I.data_off - base;
-        if (rel != dst) for (uint32_t b = 0; b < I.size; b++) V->data[dst + b] = V->data[rel + b];
+        if (rel != dst) {
+            if (rel - dst >= 16) sbx_cpy_fast(V->data + dst, V->data + rel, I.size);
+            else for (uint32_t b = 0; b < I.size; b++) V->data[dst + b] = V->data[rel + b];
+        }
         I.data_off = base + dst; dst += I.size;
     }
     const uint64_t freed = V->data_used - dst;

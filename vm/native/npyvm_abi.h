@@ -4,13 +4,16 @@
 #include <stdint.h>
 
 // ---- the stack. A thread that runs over its stack faults, and a fault ends every process that shares the GPU; so the program
-// is told where the stack ends.
-#define GCPU_STACK_TOP 0xFFFE00u       // local memory address where a thread's stack starts (sm_8x)
+// is told where the stack ends. GCPU_STACK_TOP is the sm_8x fallback; npy_set_limits() probes the live GPU's actual stack top
+// via gcpu_probe_sp so Ada/Hopper/Blackwell architectures work without hardcoding.
+#define GCPU_STACK_TOP 0xFFFE00u       // local memory address where a thread's stack starts (sm_8x fallback)
 
 // the guards need 2 KiB below them: the frames of functions without a guard, and register saves
-static constexpr uint32_t npy_stack_end(uint32_t bytes) { return GCPU_STACK_TOP - bytes + 2048u; }
+static constexpr uint32_t npy_stack_end_from(uint32_t top, uint32_t bytes) { return top - bytes + 2048u; }
 // RecursionError: early enough for what may follow (the tokenizer, realpath and others need 17-20 KiB)
-static constexpr uint32_t npy_stack_soft(uint32_t bytes) { return GCPU_STACK_TOP - bytes + (bytes >= (192u << 10) ? 48u << 10 : bytes / 6u); }
+static constexpr uint32_t npy_stack_soft_from(uint32_t top, uint32_t bytes) { return top - bytes + (bytes >= (192u << 10) ? 48u << 10 : bytes / 6u); }
+static constexpr uint32_t npy_stack_end(uint32_t bytes) { return npy_stack_end_from(GCPU_STACK_TOP, bytes); }
+static constexpr uint32_t npy_stack_soft(uint32_t bytes) { return npy_stack_soft_from(GCPU_STACK_TOP, bytes); }
 
 // ---- the window: 4 GiB of addresses, aligned to 4 GiB, all of them mapped. The process RAM is at its start; the rest is a
 // small block of memory that repeats (so is a margin on both sides), so no address in it can fault.
@@ -66,14 +69,37 @@ static inline CUresult npy_window(CUdeviceptr *out, size_t ram, CUdevice dev) {
     return CUDA_SUCCESS;
 }
 static inline void npy_window_free(CUdeviceptr w) { cuMemUnmap(w - NPY_WIN_MARGIN, NPY_WIN_BYTES + 2 * NPY_WIN_MARGIN); }   // (its addresses stay reserved)
+// Probe the live GPU's local-memory stack top once via gcpu_probe_sp (fallback to GCPU_STACK_TOP for older cubins).
+static inline uint32_t npy_probe_stack_top(CUmodule m) {
+    static uint32_t cached = 0;
+    if (cached) return cached;
+    CUfunction f = nullptr;
+    if (cuModuleGetFunction(&f, m, "gcpu_probe_sp") != CUDA_SUCCESS) return GCPU_STACK_TOP;
+    CUdeviceptr out = 0;
+    if (cuMemAlloc(&out, 4) != CUDA_SUCCESS) return GCPU_STACK_TOP;
+    uint32_t sp = 0;
+    void *args[] = {&out};
+    CUresult e = cuLaunchKernel(f, 1, 1, 1, 1, 1, 1, 0, 0, args, nullptr);
+    if (e == CUDA_SUCCESS) e = cuCtxSynchronize();
+    if (e == CUDA_SUCCESS) e = cuMemcpyDtoH(&sp, out, 4);
+    cuMemFree(out);
+    if (e != CUDA_SUCCESS || sp < 4096u) return GCPU_STACK_TOP;
+    cached = (sp + 511u) & ~511u;
+    return cached;
+}
 // Tell a loaded program its stack size and its window; before its first kernel. False: a cubin of another version.
 static inline bool npy_set_limits(CUmodule m, size_t stack, CUdeviceptr window) {
-    const struct { const char *name; uint32_t v; } c[] = {{"gcpu_stack_end", npy_stack_end((uint32_t)stack)},
-                                                          {"gcpu_stack_soft", npy_stack_soft((uint32_t)stack)},
-                                                          {"gcpu_win_hi", (uint32_t)(window >> 32)}};
+    const uint32_t top = npy_probe_stack_top(m);
+    const struct { const char *name; uint32_t v; bool opt; } c[] = {
+        {"gcpu_stack_end", npy_stack_end_from(top, (uint32_t)stack), false},
+        {"gcpu_stack_soft", npy_stack_soft_from(top, (uint32_t)stack), false},
+        {"gcpu_win_hi", (uint32_t)(window >> 32), false},
+        {"gcpu_stack_top", top, true},
+    };
     for (auto &x : c) {
         CUdeviceptr p; size_t n;
-        if (cuModuleGetGlobal(&p, &n, m, x.name) != CUDA_SUCCESS || cuMemcpyHtoD(p, &x.v, 4) != CUDA_SUCCESS) return false;
+        if (cuModuleGetGlobal(&p, &n, m, x.name) != CUDA_SUCCESS) { if (x.opt) continue; return false; }
+        if (cuMemcpyHtoD(p, &x.v, 4) != CUDA_SUCCESS) return false;
     }
     return true;
 }
