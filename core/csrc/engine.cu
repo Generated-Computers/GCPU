@@ -2068,6 +2068,14 @@ __global__ void fdone_kernel(const FDev *__restrict__ D) {
 // ------------------------------------------------------------------------------------------------
 // host side: boot-time only
 static char g_err[512];
+// CUDA 13 inserted a dependencyData argument after pDependencies in cudaGraphAddNode.
+// The call sites below use the 12.x form; keep both toolchains compiling.
+#if CUDART_VERSION >= 13000
+#define GCPU_GRAPH_ADD_NODE(node, graph, deps, n, params)     cudaGraphAddNode((node), (graph), (deps), nullptr, (n), (params))
+#else
+#define GCPU_GRAPH_ADD_NODE(node, graph, deps, n, params)     cudaGraphAddNode((node), (graph), (deps), (n), (params))
+#endif
+
 #define TRY(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
     snprintf(g_err, sizeof g_err, "%s -> %s", #x, cudaGetErrorString(e_)); return -(int)e_ - 1000; } } while (0)
 #define CHECK(c, msg) do { if (!(c)) { snprintf(g_err, sizeof g_err, "%s", msg); return -1; } } while (0)
@@ -2081,7 +2089,7 @@ static int add_draft_chain(cudaGraph_t body, const GcpuBoot &b, const uint32_t *
         for (uint32_t g = 0; g < n_dr; ++g) {
             cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
             ip.conditional.handle = h[j][g]; ip.conditional.type = cudaGraphCondTypeIf; ip.conditional.size = 1;
-            cudaGraphNode_t in; TRY(cudaGraphAddNode(&in, body, deps.data(), deps.size(), &ip));
+            cudaGraphNode_t in; TRY(GCPU_GRAPH_ADD_NODE(&in, body, deps.data(), deps.size(), &ip));
             cudaGraphNode_t child;
             TRY(cudaGraphAddChildGraphNode(&child, ip.conditional.phGraph_out[0], nullptr, 0, (cudaGraph_t)b.graphs[dr_graph[g]]));
             round.push_back(in);
@@ -2546,7 +2554,7 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     TRY(cudaGraphConditionalHandleCreate(&d.loop_h, E->graph, 1, cudaGraphCondAssignDefault));
     cudaGraphNodeParams wp = {}; wp.type = cudaGraphNodeTypeConditional;
     wp.conditional.handle = d.loop_h; wp.conditional.type = cudaGraphCondTypeWhile; wp.conditional.size = 1;
-    cudaGraphNode_t wn; TRY(cudaGraphAddNode(&wn, E->graph, nullptr, 0, &wp));
+    cudaGraphNode_t wn; TRY(GCPU_GRAPH_ADD_NODE(&wn, E->graph, nullptr, 0, &wp));
     cudaGraph_t body = wp.conditional.phGraph_out[0];
     for (uint32_t g = 0; g < b.n_graphs; ++g)   // a handle without a node makes cudaGraphInstantiate fail
         if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) TRY(cudaGraphConditionalHandleCreate(&d.if_h[g], body, 0, 0));
@@ -2583,7 +2591,7 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
         if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;      // draft graphs run only in the replay chain
         cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
         ip.conditional.handle = d.if_h[g]; ip.conditional.type = cudaGraphCondTypeIf; ip.conditional.size = 1;
-        cudaGraphNode_t in; TRY(cudaGraphAddNode(&in, body, &before, 1, &ip));
+        cudaGraphNode_t in; TRY(GCPU_GRAPH_ADD_NODE(&in, body, &before, 1, &ip));
         cudaGraphNode_t child; TRY(cudaGraphAddChildGraphNode(&child, ip.conditional.phGraph_out[0], nullptr, 0, (cudaGraph_t)b.graphs[g]));
     }
     TRY(cudaStreamCreateWithFlags(&E->stream, cudaStreamNonBlocking));
@@ -2740,7 +2748,7 @@ extern "C" int gcpu_follower_create(const GcpuBoot *bp, const void *plan_handle,
     TRY(cudaGraphConditionalHandleCreate(&f.loop_h, E->graph, 1, cudaGraphCondAssignDefault));
     cudaGraphNodeParams wp = {}; wp.type = cudaGraphNodeTypeConditional;
     wp.conditional.handle = f.loop_h; wp.conditional.type = cudaGraphCondTypeWhile; wp.conditional.size = 1;
-    cudaGraphNode_t wn; TRY(cudaGraphAddNode(&wn, E->graph, nullptr, 0, &wp));
+    cudaGraphNode_t wn; TRY(GCPU_GRAPH_ADD_NODE(&wn, E->graph, nullptr, 0, &wp));
     cudaGraph_t body = wp.conditional.phGraph_out[0];
     for (uint32_t g = 0; g < b.n_graphs; ++g)
         if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) TRY(cudaGraphConditionalHandleCreate(&f.if_h[g], body, 0, 0));
@@ -2767,7 +2775,7 @@ extern "C" int gcpu_follower_create(const GcpuBoot *bp, const void *plan_handle,
         if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;
         cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
         ip.conditional.handle = f.if_h[g]; ip.conditional.type = cudaGraphCondTypeIf; ip.conditional.size = 1;
-        cudaGraphNode_t in; TRY(cudaGraphAddNode(&in, body, &fn, 1, &ip));
+        cudaGraphNode_t in; TRY(GCPU_GRAPH_ADD_NODE(&in, body, &fn, 1, &ip));
         ifs.push_back(in);
         cudaGraphNode_t child; TRY(cudaGraphAddChildGraphNode(&child, ip.conditional.phGraph_out[0], nullptr, 0, (cudaGraph_t)b.graphs[g]));
     }
