@@ -31,5 +31,3 @@ Please don't post the details of an exploitable problem in a public issue. Repor
 
 - [@Lady-Qingyu](https://github.com/Lady-Qingyu): independent [H100 measurements](docs/H100_RESULTS.md) of speed and
   correctness. They showed that our exact-match test compiled its two sides differently, and confirmed the fix.
-- [@rodionaustralia-marrahub](https://github.com/rodionaustralia-marrahub): found and fixed
-  [a sampler bug](https://github.com/Generated-Computers/GCPU/issues/4) that picked random tokens at temperature > 0.
