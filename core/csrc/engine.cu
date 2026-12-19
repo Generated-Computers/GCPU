@@ -251,7 +251,9 @@ __device__ __forceinline__ uint64_t globaltimer() {
 }
 __device__ __forceinline__ float uniform01(uint32_t seed, uint32_t rid, uint32_t step, uint32_t i) {
     uint32_t h = fmix32(seed ^ fmix32(rid ^ fmix32(step ^ fmix32(i + 0x9E3779B9u))));
-    return ((float)(h >> 8) + 0.5f) * (1.0f / 16777216.0f);   // open interval (0, 1)
+    // open interval (0, 1). 23 bits, so that k + 0.5 is exact: with 24, the largest k rounded up to u = 1.0 and the
+    // Gumbel noise -log(-log(u)) became +inf, which picked a random token once in 2^24 draws
+    return ((float)(h >> 9) + 0.5f) * (1.0f / 8388608.0f);
 }
 
 // block-wide primitives (every thread of the scheduler block must call them)

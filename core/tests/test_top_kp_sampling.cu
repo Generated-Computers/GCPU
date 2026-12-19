@@ -1,5 +1,5 @@
-// Live GPU exactness test of top_k and top_p (nucleus) sampling inside core/csrc/engine.cu's resident CUDA graph
-// over a full 152,064-token Qwen-scale vocabulary spanning all 16 SAMPLE_SPLIT blocks.
+// Live GPU exactness test of temperature, top_k and top_p (nucleus) sampling inside core/csrc/engine.cu's resident
+// CUDA graph over a full 152,064-token Qwen-scale vocabulary spanning all 16 SAMPLE_SPLIT blocks.
 #include "../csrc/abi.h"
 
 #include <cuda_runtime.h>
@@ -152,15 +152,15 @@ int main() {
 
     uint64_t req_seq = 0, tok_head = 0, rid = 1;
 
-    // [1/5] top_k = 1 at high T=5.0 -> MUST always pick argmax (token 7)
+    // [1/6] top_k = 1 at high T=5.0 -> MUST always pick argmax (token 7)
     {
         auto out = run_req(ctrl, shm, req_seq, tok_head, rid++, 5.0f, 123, 16, GCPU_PACK_TOPKP(1, 0));
         assert(out.size() == 16);
         for (uint32_t t : out) assert(t == 7u);
-        printf("[1/5] top_k=1 at T=5.0 over 152,064 vocab: 16/16 exact argmax (tok 7) PASS\n");
+        printf("[1/6] top_k=1 at T=5.0 over 152,064 vocab: 16/16 exact argmax (tok 7) PASS\n");
     }
 
-    // [2/5] top_k = 5 at T=2.0 -> 100/100 tokens strictly inside {7, 25001, 77777, 120000, 152060} (0 tail leaks)
+    // [2/6] top_k = 5 at T=2.0 -> 100/100 tokens strictly inside {7, 25001, 77777, 120000, 152060} (0 tail leaks)
     {
         const std::set<uint32_t> top5 = {7u, 25001u, 77777u, 120000u, 152060u};
         std::set<uint32_t> seen;
@@ -168,10 +168,10 @@ int main() {
         assert(out.size() == 100);
         for (uint32_t t : out) { assert(top5.count(t) == 1); seen.insert(t); }
         assert(seen.size() >= 4); // diverse sampling across the top-5 peaks
-        printf("[2/5] top_k=5 at T=2.0 over 152,064 vocab: 100/100 strictly in top-5 (%zu/5 distinct, 0 tail leaks) PASS\n", seen.size());
+        printf("[2/6] top_k=5 at T=2.0 over 152,064 vocab: 100/100 strictly in top-5 (%zu/5 distinct, 0 tail leaks) PASS\n", seen.size());
     }
 
-    // [3/5] top_p = 0.75 (top_k = 0) at T=1.0 -> p(7)=0.5025, p(25001)=0.3015 (cum=0.804 >= 0.75) -> ONLY {7, 25001}!
+    // [3/6] top_p = 0.75 (top_k = 0) at T=1.0 -> p(7)=0.5025, p(25001)=0.3015 (cum=0.804 >= 0.75) -> ONLY {7, 25001}!
     {
         const uint32_t tp_q16 = (uint32_t)lround(0.75 * 65535.0);
         auto out = run_req(ctrl, shm, req_seq, tok_head, rid++, 1.0f, 789, 100, GCPU_PACK_TOPKP(0, tp_q16));
@@ -182,10 +182,10 @@ int main() {
             if (t == 7u) c0++; else c1++;
         }
         assert(c0 > 35 && c1 > 15); // expected ~62 vs ~38 (0.5025 / 0.804 vs 0.3015 / 0.804)
-        printf("[3/5] top_p=0.75 (top_k=0) over 152,064 vocab: 100/100 strictly in nucleus {7:%d, 25001:%d} (0 leaks) PASS\n", c0, c1);
+        printf("[3/6] top_p=0.75 (top_k=0) over 152,064 vocab: 100/100 strictly in nucleus {7:%d, 25001:%d} (0 leaks) PASS\n", c0, c1);
     }
 
-    // [4/5] Combined top_k=3 + top_p=0.90 at T=1.0 -> over top-3 {1.0, 0.6, 0.3} sum=1.9 -> p=(0.526, 0.316, 0.158),
+    // [4/6] Combined top_k=3 + top_p=0.90 at T=1.0 -> over top-3 {1.0, 0.6, 0.3} sum=1.9 -> p=(0.526, 0.316, 0.158),
     //       cum=(0.526, 0.842, 1.000) -> all 3 survive, and 0 of {120000, 152060, tail}!
     {
         const uint32_t tp_q16 = (uint32_t)lround(0.90 * 65535.0);
@@ -197,16 +197,36 @@ int main() {
             if (t == 7u) c0++; else if (t == 25001u) c1++; else c2++;
         }
         assert(c0 > 30 && c1 > 15 && c2 > 5);
-        printf("[4/5] Combined top_k=3 + top_p=0.90: 100/100 strictly in {7:%d, 25001:%d, 77777:%d} PASS\n", c0, c1, c2);
+        printf("[4/6] Combined top_k=3 + top_p=0.90: 100/100 strictly in {7:%d, 25001:%d, 77777:%d} PASS\n", c0, c1, c2);
     }
 
-    // [5/5] Determinism: identical (seed, req_id) produces 100% bit-identical filtered sequence
+    // [5/6] Determinism: identical (seed, req_id) produces 100% bit-identical filtered sequence
     {
         const uint32_t tp_q16 = (uint32_t)lround(0.92 * 65535.0);
         auto a = run_req(ctrl, shm, req_seq, tok_head, 5000, 0.8f, 4242, 32, GCPU_PACK_TOPKP(5, tp_q16));
         auto b2 = run_req(ctrl, shm, req_seq, tok_head, 5000, 0.8f, 4242, 32, GCPU_PACK_TOPKP(5, tp_q16));
         assert(a == b2);
-        printf("[5/5] Deterministic seeded top_k+top_p sampling: 32/32 bit-identical PASS\n");
+        printf("[5/6] Deterministic seeded top_k+top_p sampling: 32/32 bit-identical PASS\n");
+    }
+
+    // [6/6] Full-vocab Gumbel-max (no top_k / top_p) at T=0.25: the tail is 80 nats below the peaks, so every token
+    //       must be one of the 5 peaks. The noise is -log(-log(u)) for one u per token: a u of exactly 1.0 makes it
+    //       +inf and picks a random token, which with 24-bit u happened once in 2^24 draws, ~23 times in these 2,500
+    //       steps (issue #4).
+    {
+        const std::set<uint32_t> top5 = {7u, 25001u, 77777u, 120000u, 152060u};
+        uint32_t n = 0, leaks = 0, c7 = 0;
+        for (uint32_t r = 0; r < 10; ++r) {
+            auto out = run_req(ctrl, shm, req_seq, tok_head, 6000 + r, 0.25f, 1000 + r, 250, 0);
+            assert(out.size() == 250);
+            for (uint32_t t : out) {
+                n++; c7 += t == 7u;
+                if (!top5.count(t)) { if (leaks < 5) printf("      leak: token %u\n", t); leaks++; }
+            }
+        }
+        if (leaks) { printf("[6/6] full-vocab Gumbel-max at T=0.25: %u/%u tokens outside the 5 peaks FAIL\n", leaks, n); return 1; }
+        assert(c7 > n * 8 / 10);   // p(7) = 0.88
+        printf("[6/6] full-vocab Gumbel-max at T=0.25: %u/%u tokens in the 5 peaks (tok 7: %u) PASS\n", n, n, c7);
     }
 
     ctrl->stop = 1;
