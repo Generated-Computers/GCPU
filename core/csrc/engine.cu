@@ -112,7 +112,7 @@ struct State {
     uint32_t nlog;                // logits rows of the step in flight
     // sampling parameters per logits row (written with the model inputs; the same for every rank)
     float lg_temp[MAXLOG];
-    uint32_t lg_seed[MAXLOG], lg_rid[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG], lg_top_kp[MAXLOG];
+    uint32_t lg_seed[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG], lg_top_kp[MAXLOG];
     uint64_t t_sample;            // globaltimer at the start of the last sample kernel (= end of the model step)
     uint64_t t_end;               // globaltimer at the end of the last sched kernel (= start of the model step)
     uint64_t t_fill;              // EAGLE: globaltimer at the start of the fill kernel (= end of the draft replays)
@@ -137,7 +137,7 @@ struct GcpuPlan {
     int32_t qsl[MAXB + 1], seq_lens[MAXB];
     int64_t logits_idx[MAXLOG];         // [nidx]
     float lg_temp[MAXLOG];              // [nlog] sampling parameters of each logits row
-    uint32_t lg_seed[MAXLOG], lg_rid[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG], lg_top_kp[MAXLOG];
+    uint32_t lg_seed[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG], lg_top_kp[MAXLOG];
     uint32_t dbi, dk_run, dbs, pad2;    // EAGLE: draft bucket (index, size) and replays of this step
     int64_t d_ids[MAXB], d_pos[MAXB], d_lim[MAXB], d_gidx[MAXB];
     uint32_t row_d[MAXB];
@@ -249,8 +249,10 @@ __device__ __forceinline__ void st_release_sys(uint64_t *p, uint64_t v) {
 __device__ __forceinline__ uint64_t globaltimer() {
     uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t;
 }
-__device__ __forceinline__ float uniform01(uint32_t seed, uint32_t rid, uint32_t step, uint32_t i) {
-    uint32_t h = fmix32(seed ^ fmix32(rid ^ fmix32(step ^ fmix32(i + 0x9E3779B9u))));
+// The noise depends on (seed, position, token id) only, not on the request id: the same seed and prompt give the same
+// reply (a client that wants different replies sends different seeds; the OpenAI front end picks one when none is given).
+__device__ __forceinline__ float uniform01(uint32_t seed, uint32_t step, uint32_t i) {
+    uint32_t h = fmix32(seed ^ fmix32(0x2545F491u ^ fmix32(step ^ fmix32(i + 0x9E3779B9u))));
     // open interval (0, 1). 23 bits, so that k + 0.5 is exact: with 24, the largest k rounded up to u = 1.0 and the
     // Gumbel noise -log(-log(u)) became +inf, which picked a random token once in 2^24 draws
     return ((float)(h >> 9) + 0.5f) * (1.0f / 8388608.0f);
@@ -302,14 +304,14 @@ __device__ __forceinline__ bool top_kp_active(uint32_t top_kp) {
 // per-slice top-K raw logits (K <= 64) + exact slice softmax denominator (tk_max, tk_sum) so sched_kernel
 // performs exact top_k + top_p nucleus sampling over the global vocabulary across all splits and TP ranks.
 __device__ void sample_block(const float *__restrict__ logits, uint32_t stride, uint32_t width, uint32_t voff,
-                             uint32_t nlog, const float *temp, const uint32_t *seed, const uint32_t *rid,
+                             uint32_t nlog, const float *temp, const uint32_t *seed,
                              const uint32_t *step, const uint32_t *on, const uint32_t *top_kp_arr,
                              TpParts *parts, uint32_t rank, bool remote) {
     const uint32_t j = blockIdx.x / SAMPLE_SPLIT, part = blockIdx.x % SAMPLE_SPLIT;
     if (j >= nlog || !on[j]) return;
     const float *row = logits + (size_t)j * stride;
     const float T = temp[j];
-    const uint32_t sd = seed[j], rq = rid[j], st = step[j], tkp = top_kp_arr[j];
+    const uint32_t sd = seed[j], st = step[j], tkp = top_kp_arr[j];
     const uint32_t chunk = (width + SAMPLE_SPLIT - 1) / SAMPLE_SPLIT, c0 = part * chunk, c1 = min(width, c0 + chunk);
 
     if (T > 0.f && top_kp_active(tkp)) {
@@ -354,7 +356,10 @@ __device__ void sample_block(const float *__restrict__ logits, uint32_t stride, 
                 }
             }
             __syncthreads();
-            if (s_nc >= 256u || base + SAMPLE_THREADS >= c1) {
+            const bool flush = s_nc >= 256u || base + SAMPLE_THREADS >= c1;
+            __syncthreads();   // all read s_nc before thread 0 resets it or the next pass adds to it (else a warp
+                               // that reads late takes the other branch and the block's barriers no longer match)
+            if (flush) {
                 if (threadIdx.x == 0) {
                     const uint32_t nc = min(s_nc, 512u);
                     for (uint32_t q = 0; q < nc; ++q) {
@@ -402,7 +407,7 @@ __device__ void sample_block(const float *__restrict__ logits, uint32_t stride, 
             const uint32_t i = base + k * SAMPLE_THREADS;
             if (i >= c1) continue;
             float x = v[k];
-            if (T > 0.f) x = x / T - logf(-logf(uniform01(sd, rq, st, voff + i)));   // Gumbel-max == exact sampling
+            if (T > 0.f) x = x / T - logf(-logf(uniform01(sd, st, voff + i)));   // Gumbel-max == exact sampling
             better(best, bi, x, voff + i);
         }
     }
@@ -422,7 +427,7 @@ __global__ void __launch_bounds__(SAMPLE_THREADS) sample_kernel(const Dev *__res
     if (S->op != OP_NONE && blockIdx.x == 0 && threadIdx.x == 0) S->t_sample = globaltimer();
     if (S->op == OP_NONE) return;
     sample_block(D->b.logits, D->b.logits_stride, D->b.vocab, D->b.vocab_offset, S->nlog, S->lg_temp, S->lg_seed,
-                 S->lg_rid, S->lg_step, S->lg_on, S->lg_top_kp, D->parts, 0u, false);
+                 S->lg_step, S->lg_on, S->lg_top_kp, D->parts, 0u, false);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -906,10 +911,10 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                                         if (sm > -INFINITY) denom += ss * expf((sm - gmax) * invT);
                                     }
                             }
-                            const uint32_t sd = S->lg_seed[j], rq = S->lg_rid[j], st = S->lg_step[j];
+                            const uint32_t sd = S->lg_seed[j], st = S->lg_step[j];
                             float cum = 0.0f;
                             for (uint32_t m = 0; m < cnt; ++m) {
-                                const float x = gv[m] * invT - logf(-logf(uniform01(sd, rq, st, gi[m])));
+                                const float x = gv[m] * invT - logf(-logf(uniform01(sd, st, gi[m])));
                                 better(bv, bt, x, gi[m]);
                                 if (denom > 0.0f) cum += expf((gv[m] - gmax) * invT) / denom;
                                 if (top_p < 1.0f && cum >= top_p) break;
@@ -1088,7 +1093,8 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             const uint64_t req_id = s_rid, now = globaltimer();
             const uint32_t type = h->type, n = s_n;
             const bool complete = h->magic == GCPU_REQ_MAGIC && h->seq == S->req_head[lane] && fmix32(s_sum) == h->check &&
-                                  h->n_tokens == n;
+                                  h->n_tokens == n && h->req_id == req_id;   // n and the id were read before the
+                                                                             // checksum: a record still landing waits
             uint32_t reject = 0;
             if (!complete && (!S->rec_since[lane] || now - S->rec_since[lane] < 1000ull * D->b.record_wait_us)) {
                 if (!S->rec_since[lane]) S->rec_since[lane] = now;
@@ -1755,7 +1761,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             for (uint32_t i = 0; i <= S->row_d[r]; ++i) {
                 const uint32_t j = S->row_lg[r] + i;
                 S->lg_on[j] = S->row_sample[r]; S->lg_temp[j] = sl.temperature; S->lg_seed[j] = sl.seed;
-                S->lg_rid[j] = (uint32_t)sl.req_id; S->lg_step[j] = sl.len + i; S->lg_top_kp[j] = sl.top_kp;
+                S->lg_step[j] = sl.len + i; S->lg_top_kp[j] = sl.top_kp;
             }
         }
         for (uint32_t r = tid; r <= R; r += blockDim.x)
@@ -1796,7 +1802,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             for (uint32_t r = tid; r < R; r += blockDim.x) P->seq_lens[r] = b.seq_lens[r];
             for (uint32_t j = tid; j < nidx; j += blockDim.x) P->logits_idx[j] = b.logits_idx[j];
             for (uint32_t j = tid; j < nlog; j += blockDim.x) {
-                P->lg_temp[j] = S->lg_temp[j]; P->lg_seed[j] = S->lg_seed[j]; P->lg_rid[j] = S->lg_rid[j];
+                P->lg_temp[j] = S->lg_temp[j]; P->lg_seed[j] = S->lg_seed[j];
                 P->lg_step[j] = S->lg_step[j]; P->lg_on[j] = S->lg_on[j]; P->lg_top_kp[j] = S->lg_top_kp[j];
             }
             for (uint32_t r = tid; r <= R; r += blockDim.x) P->qsl[r] = b.query_start_loc[r];
@@ -1888,7 +1894,7 @@ struct FState {
     uint32_t fill_n;                  // EAGLE: rows whose drafts go into the inputs
     uint32_t row_qs[MAXB + 1], row_d[MAXB];
     float lg_temp[MAXLOG];
-    uint32_t lg_seed[MAXLOG], lg_rid[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG], lg_top_kp[MAXLOG];
+    uint32_t lg_seed[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG], lg_top_kp[MAXLOG];
 };
 struct FDev {
     GcpuBoot b;
@@ -1946,7 +1952,6 @@ __global__ void __launch_bounds__(FOLLOW_THREADS) follow_kernel(const FDev *__re
         pull(b.query_start_loc, P->qsl, R + 1);
         pull(F->lg_temp, P->lg_temp, s_nlog);
         pull(F->lg_seed, P->lg_seed, s_nlog);
-        pull(F->lg_rid, P->lg_rid, s_nlog);
         pull(F->lg_step, P->lg_step, s_nlog);
         pull(F->lg_on, P->lg_on, s_nlog);
         pull(F->lg_top_kp, P->lg_top_kp, s_nlog);
@@ -2059,7 +2064,7 @@ __global__ void __launch_bounds__(SAMPLE_THREADS) fsample_kernel(const FDev *__r
     if (F->op == OP_NONE) return;
     const uint32_t r = D->b.tp_rank;
     sample_block(D->b.logits, D->b.logits_stride, D->b.vocab, D->b.vocab_offset, F->nlog, F->lg_temp, F->lg_seed,
-                 F->lg_rid, F->lg_step, F->lg_on, F->lg_top_kp, D->parts, r, true);
+                 F->lg_step, F->lg_on, F->lg_top_kp, D->parts, r, true);
 }
 __global__ void fdone_kernel(const FDev *__restrict__ D) {
     if (D->fs->op != OP_NONE) st_release_sys(&D->parts->done[D->b.tp_rank], D->fs->plans);
@@ -2496,6 +2501,8 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     auto pow2 = [](uint64_t x) { uint64_t p = 1; while (p < x) p <<= 1; return p; };
     TRY(cudaMalloc(&d.slots, sizeof(Slot) * b.nslots)); TRY(cudaMemset(d.slots, 0, sizeof(Slot) * b.nslots));
     TRY(cudaMalloc(&d.hist, 4ull * b.nslots * b.max_model_len));
+    TRY(cudaMemset(d.hist, 0, 4ull * b.nslots * b.max_model_len));   // a hybrid VERIFY row's placeholder drafts are read
+                                                                     // from it before the slot wrote them: valid ids
     TRY(cudaMalloc(&d.slot_blocks, 4ull * b.nslots * MB));
     TRY(cudaMalloc(&d.free_blocks, 4ull * NB));
     // hybrid: blocks [1, 1 + nslots * fg_spb) are the slots' state blocks, then n_ck * nfg checkpoint pages; never

@@ -15,6 +15,9 @@ def test_layout():
     want = dict(abi.OFF, ctrl_bytes=abi.CTRL_BYTES)
     assert {n: o[i] for i, n in enumerate(names)} == {n: want[n] for n in names}, (list(o), want)
     assert L.gcpu_abi_sizes(0) == abi.CTRL_BYTES
+    import re
+    h = open(__file__.rsplit("/tests/", 1)[0] + "/csrc/abi.h").read()
+    assert int(re.search(r"#define GCPU_TOP_K_MAX (\d+)u", h).group(1)) == abi.TOP_K_MAX
 
 
 if __name__ == "__main__":

@@ -10,10 +10,11 @@ remains next.
     cores** up to **2,471 tok/s** (`boot` & `gcpu-rdma` `SIGSTOP`ped).
   - **64/64** token-identical to vLLM across 4 models; **−35% to −58%** TTFT under load; **+34.8% to +50.2%** higher
     speculative TPS on Qwen4-35B-A3B FP8.
-  - **Exact GPU `top_k` + `top_p` (nucleus) sampling (`core/csrc/engine.cu`, `abi.h`):** Packed into `GcpuReq.top_kp`
-    (backward compatible, zero ABI break), wired through `abi.py`, `cc_client.py`, `openai_api.py` (`/v1/chat/completions`),
-    and `agentd.cu` (`top_k=40, top_p=0.95` for sampled branches). Live-verified over a 152,064-token vocabulary across
-    all 16 `SAMPLE_SPLIT` blocks (`make test-top-kp`, `core/tests/test_top_kp_sampling.cu`: **5/5 PASS**, 0 tail leaks).
+  - **GPU `top_k` (k ≤ 64) + `top_p` (nucleus over the 64 most likely tokens) sampling (`core/csrc/engine.cu`,
+    `abi.h`):** Packed into `GcpuReq.top_kp` (backward compatible, zero ABI break), wired through `abi.py`,
+    `cc_client.py`, `openai_api.py` (`/v1/chat/completions`), and `agentd.cu` (`top_k=40, top_p=0.95` for sampled
+    branches). Live-verified over a 152,064-token vocabulary across all 16 `SAMPLE_SPLIT` blocks (`make test-top-kp`,
+    `core/tests/test_top_kp_sampling.cu`: **7/7 PASS**, 0 tail leaks).
   - **Full-stack zero-plaintext Confidential Computing LLM + `agentd` OS (`--cc-explicit`, `GCPU_CC_EXPLICIT=1`):**
     Zero `/dev/shm` files and zero `cudaHostRegisterMapped` host pointers anywhere in the CUDA context; both `core`
     (`engine.cu`) and `agentd` (`agentd.cu`) rings live purely in GPU HBM behind explicit `cudaMemcpyAsync` DMA + in-GPU

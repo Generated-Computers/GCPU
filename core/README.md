@@ -130,7 +130,7 @@ This covers steps 1–5 of [../SIMPLIFY_PLAN.md](../SIMPLIFY_PLAN.md).
 
 ### Speculative decoding
 
-- **Verify steps.** A row is the request's last token plus d draft tokens; a VERIFY graph computes the logits of every token. The target's token is sampled at every position **with the noise it would have had decoding one token at a time** (same seed, request and position). Tokens are accepted up to and including the first that differs from the draft. So the output is **exactly** what plain decoding produces, greedy or sampled. KV entries of rejected drafts are simply overwritten later.
+- **Verify steps.** A row is the request's last token plus d draft tokens; a VERIFY graph computes the logits of every token. The target's token is sampled at every position **with the noise it would have had decoding one token at a time** (same seed and position). Tokens are accepted up to and including the first that differs from the draft. So the output is **exactly** what plain decoding produces, greedy or sampled. KV entries of rejected drafts are simply overwritten later.
 - **Drafts in mixed steps too.** Decode rows that ride along with prefill chunks also bring their drafts (mixed graphs then produce up to 256 logits rows). Without this, every new arrival's prefill held all decoding requests to one token.
 - **The planner** picks, per step, the draft depth (0 = plain decode, 1..k) with the most expected tokens per nanosecond. It uses the measured graph and draft-replay times and each request's running acceptance rate. That rate starts from, and when not speculating drifts toward, the engine-wide rate; every 16th declined step speculates anyway, so a pessimistic start cannot switch speculation off.
 - **n-gram drafts** (`--spec-ngram K`), on the GPU: the earliest occurrence of the longest suffix of 2..4 tokens in the request's history proposes the tokens that followed it (as vLLM's proposer does). They are free, and very effective when the answer copies the prompt (edits, extraction).
@@ -590,7 +590,7 @@ The HF adapter now uses the same mixed-step scheduler. Per-graph cost with HF's 
     (`ckpt` on a SUBMIT; agentd and the OpenAI front end send the system + tools prefix). See "Prompt cache" above;
   - prefill rows need exact graph sizes, so long prompts take several chunk steps;
   - MTP drafts use the full-vocabulary LM head (0.57 ms of a 0.98 ms draft replay).
-- **Sampler:** greedy and exact temperature sampling (Gumbel-max, deterministic per request id, seed and step). There is no top-k, top-p, penalties or logprobs yet.
+- **Sampler:** greedy, temperature (Gumbel-max: the same seed and prompt give the same draws), top-k (k ≤ 64) and top-p (over the 64 most likely tokens). There are no penalties or logprobs yet.
 - **Tensor parallel only** (no pipeline or expert parallelism), on one host with NVLink between every pair of GPUs (vLLM's custom all-reduce needs it). Tested at TP=2 and TP=4.
 - **TP=4 is not bit-identical to vLLM's batch-1 reference in bf16.** vLLM's one-stage and two-stage custom all-reduce add the four ranks in different orders, and which one runs depends on the message size, so batch composition can change rounding. With two ranks, addition order does not matter (a+b = b+a), so the exactness tests run at TP=2.
 - **Speculation:**

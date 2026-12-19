@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""The chat API's request checks and its engine requests (no GPU, no model): bad input is a 400, never a server error;
+a client that goes away frees its engine request, streaming or not."""
+import asyncio
+import json
+import os
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PY = os.path.join(os.path.dirname(HERE), "py")
+sys.path[:0] = [os.path.join(PY, "frontend"), PY, os.path.join(os.path.dirname(os.path.dirname(HERE)), "core")]
+import model_tok  # noqa: E402
+import openai_api as oa  # noqa: E402
+from gcpu_core import abi  # noqa: E402
+from test_model_tok import Stub  # noqa: E402
+
+
+class Enc(Stub):
+    def apply_chat_template(self, msgs, **kw):
+        return self.encode("".join("%s:%s\n" % (m["role"], m["content"]) for m in msgs))
+
+
+class Lane:
+    """Emits one token every 5 ms until max_new or a cancel."""
+    geom = {"max_prompt": 100000}
+    error = None
+
+    def __init__(self):
+        self.made, self.cancelled = {}, set()
+
+    def new_id(self):
+        return len(self.made) + 1
+
+    def submit(self, rid, ids, max_new, cb, eos, **kw):
+        self.made[rid] = 0
+
+        def run():
+            for i in range(max_new):
+                if rid in self.cancelled:
+                    return
+                time.sleep(0.005)
+                self.made[rid] = i + 1
+                cb([(i, 1000 + ord("w"), abi.TOK_FINAL | abi.TOK_LENGTH if i == max_new - 1 else 0)])
+        threading.Thread(target=run, daemon=True).start()
+
+    def cancel(self, rid):
+        self.cancelled.add(rid)
+
+    def forget(self, rid):
+        pass
+
+
+def service(lane=None):
+    sp = {"<|im_start|>": 1, "<|im_end|>": 2, "<|endoftext|>": 3, "<tool_call>": 4, "</tool_call>": 5, "<think>": 6, "</think>": 7}
+    t = Enc(sp, "<|im_end|>")
+    return oa.ChatService(lane or Lane(), t, t, model_tok.ChatTokens(t), threading.Lock(), "m", 4096, asyncio.Semaphore(4))
+
+
+def check_requests():
+    chat = service()
+    msgs = [{"role": "user", "content": "hi"}]
+    bad = [dict(temperature="hot"), dict(temperature=float("nan")), dict(temperature=-1), dict(temperature=1e9),
+           dict(seed="a"), dict(max_tokens=float("inf")), dict(max_tokens=10.5), dict(max_tokens=0), dict(n="x"),
+           dict(stop=5), dict(stop=[1]), dict(stop=["s%d" % i for i in range(9)]), dict(top_p=float("nan")),
+           dict(top_k=65), dict(top_k=-2), dict(stream_options=True), dict(chat_template_kwargs="x")]
+    for b in bad:
+        try:
+            chat.prepare(dict(messages=msgs, **b))
+            raise SystemExit("accepted: %r" % b)
+        except oa.BadRequest as ex:
+            assert ex.code == 400, (b, ex.code)
+    p = chat.prepare(dict(messages=msgs, max_completion_tokens=None, max_tokens=7, stop="", top_k=-1, temperature=0.5))
+    assert p["max_new"] == 7 and p["stop"] == [] and p["top_k"] == 0 and p["temperature"] == 0.5, p
+    p = chat.prepare(dict(messages=msgs, stop=["", "x"], max_tokens="12", top_k=64, seed=-5))
+    assert p["stop"] == ["x"] and p["max_new"] == 12 and p["top_k"] == 64 and p["seed"] == (-5 & 0x7FFFFFFF), p
+    print("PASS request checks: %d bad requests -> 400; null max_completion_tokens, empty stop, top_k -1" % len(bad))
+
+
+def check_disconnect():
+    try:
+        import gcpu_serve
+    except ImportError as ex:                           # fastapi / uvicorn not installed: the server is not either
+        print("SKIP disconnect (%s)" % ex)
+        return
+    import types
+
+    async def call(app, body, after):
+        sent = [False]
+
+        async def receive():
+            if not sent[0]:
+                sent[0] = True
+                return {"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}
+            await asyncio.sleep(after)
+            return {"type": "http.disconnect"}
+
+        async def send(msg):
+            pass
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1", "method": "POST",
+                 "scheme": "http", "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions", "query_string": b"",
+                 "headers": [(b"content-type", b"application/json")], "client": ("127.0.0.1", 1),
+                 "server": ("127.0.0.1", 2), "root_path": ""}
+        await app(scope, receive, send)
+
+    async def main():
+        for stream in (True, False):
+            lane = Lane()
+            app = gcpu_serve.create_app(types.SimpleNamespace(dead=False), service(lane), None, "m")
+            await call(app, {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 300, "stream": stream}, 0.2)
+            await asyncio.sleep(0.1)
+            made = list(lane.made.values())
+            assert lane.cancelled and made[0] < 150, (stream, made, lane.cancelled)
+    asyncio.run(main())
+    print("PASS a client that goes away: its engine request is cancelled (streaming and not)")
+
+
+if __name__ == "__main__":
+    check_requests()
+    check_disconnect()

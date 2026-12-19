@@ -66,6 +66,17 @@ def stub_tests():
     assert parse_tool_call('{"name": "f", "arguments": "{\\"a\\": 1}"}', {}) == [dict(name="f", arguments={"a": 1})]
     for bad in ('{"name": "f", "arguments": [1]}', '{"name": 3, "arguments": {}}', '{"name": "f"', "{}", "", "f(1)"):
         assert parse_tool_call(bad, {}) == [], bad
+    # a value may hold tool-call markup (an agent editing a parser): it runs to the last closing tag
+    code = "x = '</parameter>'\ny = '</function>'"
+    tricky = ("<tool_call>\n<function=write_file>\n<parameter=path>\np.py\n</parameter>\n<parameter=content>\n" + code +
+              "\n</parameter>\n</function>\n</tool_call>")
+    assert parse(t, ct, t.encode(tricky), False)[2] == [("write_file", {"path": "p.py", "content": code})]
+    nan = xml.replace("<parameter=days>\n2\n", "<parameter=days>\nnan\n")
+    assert parse(t, ct, t.encode(nan), False)[2] == [("get_weather", {"city": "Paris", "days": "nan"})]
+    tl = [{"type": "function", "function": dict(TOOLS[0]["function"], parameters={"type": "object", "properties": {
+        "city": {"type": "string"}, "days": {"type": "number"}}})}]
+    assert parse(t, ct, t.encode(nan), False, tl)[2] == [("get_weather", {"city": "Paris", "days": "nan"})]   # no NaN in JSON
+    assert parse(t, ct, t.encode(xml), False, None)[2] == []      # no tools in the request (or tool_choice none): text
     r = parse(t, ct, t.encode("<tool_call>{broken</tool_call>"), False)
     assert r == ("", "<tool_call>{broken</tool_call>", []), r                          # malformed: visible as text
     gen = "<|im_end|>\n<|im_start|>assistant\n"

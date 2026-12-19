@@ -302,6 +302,9 @@ __global__ void k_del_file(GpuSessionDev *S, const uint8_t *path, uint32_t plen)
     S->status_out = 0;
 }
 
+// out_len bit 31: the export did not fit the buffer (the host call returns 1 then)
+constexpr uint32_t kExportCut = 0x80000000u;
+
 // Export only CoW-modified/added/deleted /workspace entries:
 //   [u32 mode (1=dirty_delta, 0=full_export)][u32 nentries] then
 //   [u32 flags (0=modified/new, 1=deleted)][u32 plen][path][u32 dlen][data]...
@@ -310,6 +313,7 @@ __global__ void k_export_dirty(GpuSessionDev *S, uint8_t *out_buf, uint32_t cap)
     const SbxVfs *V = &S->V;
     const bool cow = (V->base_data != nullptr && V->base_data_len > 0);
     uint32_t o = 8, nf = 0;
+    bool full = false;
     for (uint32_t i = 0; i < V->n_ino; i++) {
         const SbxInode &I = V->ino[i];
         if (!(I.flags & SBX_I_USED) || (I.flags & SBX_I_DIR)) continue;
@@ -321,7 +325,7 @@ __global__ void k_export_dirty(GpuSessionDev *S, uint8_t *out_buf, uint32_t cap)
             if (dead) continue;
         }
         const uint32_t dl = dead ? 0u : I.size;
-        if (o + 12u + I.path_len + dl > cap) break;
+        if (o + 12u + I.path_len + dl > cap) { full = true; break; }
         nc_putle32(out_buf + o, dead ? 1u : 0u); o += 4;
         nc_putle32(out_buf + o, I.path_len); o += 4;
         nc_cpy(out_buf + o, V->paths + I.path_off, I.path_len); o += I.path_len;
@@ -334,7 +338,7 @@ __global__ void k_export_dirty(GpuSessionDev *S, uint8_t *out_buf, uint32_t cap)
     }
     nc_putle32(out_buf, cow ? 1u : 0u);
     nc_putle32(out_buf + 4, nf);
-    S->out_len = o;
+    S->out_len = o | (full ? kExportCut : 0u);
 }
 
 // Export all live /workspace files into io_out as: [u32 nfiles] then [u32 plen][path][u32 dlen][data]...
@@ -342,11 +346,12 @@ __global__ void k_export_files(GpuSessionDev *S, uint8_t *out_buf, uint32_t cap)
     if (threadIdx.x != 0 || blockIdx.x != 0 || !S) return;
     const SbxVfs *V = &S->V;
     uint32_t o = 4, nf = 0;
+    bool full = false;
     for (uint32_t i = 0; i < V->n_ino; i++) {
         const SbxInode &I = V->ino[i];
         if ((I.flags & (SBX_I_USED | SBX_I_DEAD | SBX_I_DIR)) != SBX_I_USED) continue;
         if (I.path_len && SBX_RESERVED(V->paths[I.path_off])) continue;
-        if (o + 8u + I.path_len + I.size > cap) break;
+        if (o + 8u + I.path_len + I.size > cap) { full = true; break; }
         nc_putle32(out_buf + o, I.path_len); o += 4;
         nc_cpy(out_buf + o, V->paths + I.path_off, I.path_len); o += I.path_len;
         nc_putle32(out_buf + o, I.size); o += 4;
@@ -357,7 +362,7 @@ __global__ void k_export_files(GpuSessionDev *S, uint8_t *out_buf, uint32_t cap)
         nf++;
     }
     nc_putle32(out_buf, nf);
-    S->out_len = o;
+    S->out_len = o | (full ? kExportCut : 0u);
 }
 
 // ---- Confidential Computing Enclave Kernels (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 inside GPU HBM)
@@ -862,11 +867,13 @@ extern "C" int sbx_gpu_export_dirty(void *hp, uint8_t *out_buf, uint32_t out_cap
     uint32_t olen = 0;
     cudaMemcpyAsync(&olen, &s->dev->out_len, 4, cudaMemcpyDeviceToHost, s->stream);
     cudaStreamSynchronize(s->stream);
+    const bool cut = (olen & kExportCut) != 0;
+    olen &= ~kExportCut;
     if (olen > cap) olen = cap;
     if (olen) cudaMemcpyAsync(out_buf, s->io_out, olen, cudaMemcpyDeviceToHost, s->stream);
     cudaStreamSynchronize(s->stream);
     if (out_len) *out_len = olen;
-    return 0;
+    return cut ? 1 : 0;
 }
 
 extern "C" int sbx_gpu_export(void *hp, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) {
@@ -878,11 +885,13 @@ extern "C" int sbx_gpu_export(void *hp, uint8_t *out_buf, uint32_t out_cap, uint
     uint32_t olen = 0;
     cudaMemcpyAsync(&olen, &s->dev->out_len, 4, cudaMemcpyDeviceToHost, s->stream);
     cudaStreamSynchronize(s->stream);
+    const bool cut = (olen & kExportCut) != 0;
+    olen &= ~kExportCut;
     if (olen > cap) olen = cap;
     if (olen) cudaMemcpyAsync(out_buf, s->io_out, olen, cudaMemcpyDeviceToHost, s->stream);
     cudaStreamSynchronize(s->stream);
     if (out_len) *out_len = olen;
-    return 0;
+    return cut ? 1 : 0;
 }
 
 extern "C" void sbx_gpu_destroy(void *hp) {

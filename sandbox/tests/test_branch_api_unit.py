@@ -116,7 +116,8 @@ def run_tests():
         })
         assert len(fake.submitted) == 4
         assert [kw["temperature"] for _, kw in fake.submitted] == [0.0, 0.35, 0.55, 0.75]
-        assert [kw["seed"] for _, kw in fake.submitted] == [0, 102, 103, 104]
+        seeds = [kw["seed"] for _, kw in fake.submitted]      # greedy: 0; the others: the task's seed + branch
+        assert seeds[0] == 0 and seeds[1] > 0 and seeds[2:] == [seeds[1] + 1, seeds[1] + 2], seeds
         tids = [tid for tid, _ in fake.submitted]
         assert all(kw["verify"] == ("python3 -c 'import calc; assert calc.add(2,3)==5'", 30.0) for _, kw in fake.submitted)
 
@@ -153,7 +154,7 @@ def run_tests():
         assert [(e["branch"], e["passed"]) for e in t.events if e["kind"] == "BRANCH_VERIFY"] == [(0, False), (2, True)]
         d = svc.diff(t)
         assert "+def add(a,b): return a+b" in d["diff"], d["diff"]
-        print("[PASS 1/3] K=4 branching: branch 2 verified PASS, branches 1 & 3 early-cancelled, unified diff exact")
+        print("[PASS 1/6] K=4 branching: branch 2 verified PASS, branches 1 & 3 early-cancelled, unified diff exact")
 
         # 2. Fallback when all branches fail verify_cmd -> picks branch 0 cleanly
         fake.submitted.clear(); fake.cancelled.clear()
@@ -180,7 +181,7 @@ def run_tests():
         assert t2.summary()["branching"]["verify_passed"] is False
         assert t2.summary()["branching"]["winner_branch"] == 0
         assert "+VAL=2" in svc.diff(t2)["diff"]
-        print("[PASS 2/3] Fallback selection when all branches fail verify_cmd -> clean branch 0 diff")
+        print("[PASS 2/6] Fallback selection when all branches fail verify_cmd -> clean branch 0 diff")
 
         # 3. One attempt: passed, failed, and cancelled before its check ran
         for code, want in ((0, True), (126, False), (None, False)):
@@ -200,7 +201,88 @@ def run_tests():
             raise SystemExit("a too long verify_cmd was accepted")
         except agent_api.TaskError:
             pass
-        print("[PASS 3/3] Single attempt: the check's result is the task's")
+        print("[PASS 3/6] Single attempt: the check's result is the task's")
+    finally:
+        svc.close()
+        agent_api.agentd_host.Client = orig_client
+    run_input_tests()
+
+
+class _FullRingClient(_FakeClient):
+    """agentd's task ring has room for `room` tasks; submit waits for room like agentd_host.Client.submit."""
+    def __init__(self, room):
+        super().__init__()
+        self.room = room
+
+    def submit(self, task_id, ids, files, **kw):
+        while len(self.submitted) >= self.room:
+            time.sleep(0.01)
+        super().submit(task_id, ids, files, **kw)
+
+
+def run_input_tests():
+    import math
+    orig_client = agent_api.agentd_host.Client
+    fake = _FullRingClient(room=2)
+    agent_api.agentd_host.Client = lambda name: fake
+    wd = tempfile.mkdtemp(prefix="gcpu-bunit-")
+    svc = agent_api.AgentService("fake-agd", _FakeTok(), threading.Lock(), _FakeLane(), wd, profile="gpu-only")
+    try:
+        # cancel never waits for room in agentd's ring (it ran in the server's event loop and froze every endpoint)
+        t1 = svc.create({"prompt": "a", "files": {"a": "1"}, "branches": 2})
+        th = threading.Thread(target=lambda: svc.create({"prompt": "b", "files": {"a": "1"}}), daemon=True)
+        th.start()
+        time.sleep(0.2)                                    # the second create now waits for room
+        t0 = time.monotonic()
+        assert svc.cancel(t1)
+        assert time.monotonic() - t0 < 0.1, "cancel waited for the ring"
+        assert set(fake.cancelled) == {tid for tid, _ in fake.submitted[:2]}, fake.cancelled
+        t2 = next(t for t in svc.tasks.values() if t.id != t1.id)
+        assert svc.cancel(t2) and not t2._sent            # not in the ring yet: cancelled right after its submit
+        fake.room = 3
+        th.join(5)
+        assert fake.cancelled[-1] == t2.id, fake.cancelled
+        print("[PASS 4/6] cancel does not wait for a full ring; a task still waiting is cancelled once submitted")
+
+        # bad temps are refused before any branch is submitted; contents are text; a failed create leaves nothing
+        fake.room = 1 << 30
+        n0, tasks0 = len(fake.submitted), len(svc.tasks)
+        for bad in ({"temps": [0, float("nan")], "branches": 2}, {"temps": [0, math.inf], "branches": 2},
+                    {"temps": [0, "x"], "branches": 2}, {"temps": [0, 70], "branches": 2},
+                    {"files": {"a.txt": 5}}, {"files": {"a.txt": None}}, {"files": {"a.txt": "\ud800"}}):
+            req = dict({"prompt": "x", "files": {"a": "1"}}, **bad)
+            try:
+                svc.create(req)
+                raise SystemExit("accepted: %r" % bad)
+            except agent_api.TaskError:
+                pass
+        assert len(fake.submitted) == n0 and len(svc.tasks) == tasks0, (len(fake.submitted), n0, len(svc.tasks), tasks0)
+        print("[PASS 5/6] bad temps / file contents: 400 before anything reaches agentd, no task record left")
+
+        # K > 1 where every branch errored: failed, as with one attempt; the tenant quota holds under a burst
+        err = b"Error: the engine rejected the next turn (the context is full); the task was stopped."
+        t3 = svc.create({"prompt": "x", "files": {"a": "1"}, "branches": 2})
+        for br in t3.branches:
+            fake.push_events([dict(task=br.tid, sub=None, kind="ERROR", turn=1, call=0, place="GPU", verdict="allow",
+                                   exit=0, total=len(err), payload=err), _mk_wsdone(br.tid), _mk_stats(br.tid)])
+        for _ in range(100):
+            if t3.terminal():
+                break
+            time.sleep(0.05)
+        assert t3.status == "failed", t3.status
+        live = sum(1 for t in svc.tasks.values() if t.owner == "acme" and not t.terminal())
+        ok, refused = [], []
+
+        def one():
+            try:
+                ok.append(svc.create({"prompt": "x", "files": {"a": "1"}, "_tenant": "acme", "_max_tasks": 3}))
+            except agent_api.TaskError as ex:
+                refused.append(ex.code)
+        ths = [threading.Thread(target=one) for _ in range(12)]
+        [x.start() for x in ths]
+        [x.join() for x in ths]
+        assert live == 0 and len(ok) == 3 and refused == [429] * 9, (live, len(ok), refused)
+        print("[PASS 6/6] all branches failed -> failed; 12 concurrent creates with a quota of 3 -> 3 tasks, 9 refused")
     finally:
         svc.close()
         agent_api.agentd_host.Client = orig_client

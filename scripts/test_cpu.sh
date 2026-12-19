@@ -12,6 +12,10 @@ echo "== Agent API K-way GPU branching + verify_cmd"
 $PY sandbox/tests/test_branch_api_unit.py
 echo "== chat tokens, tool-call formats"
 $PY sandbox/tests/test_model_tok.py
+echo "== chat API request checks, cancel on disconnect"
+$PY sandbox/tests/test_openai_unit.py
+echo "== workspace diffs apply (git apply as the referee)"
+$PY sandbox/tests/test_gpu_diff.py
 if [ -f core/gcpu_core/libgcpu_core.so ]; then
   echo "== engine ABI layout (C vs Python mirror)"
   $PY core/tests/test_abi.py

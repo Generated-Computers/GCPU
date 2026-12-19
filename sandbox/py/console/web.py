@@ -177,6 +177,8 @@ def install(app, console):
     @app.post("/console/cmd")
     async def cmd(req: Request):
         import asyncio
+        if req.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            return JSONResponse(dict(error="Content-Type must be application/json"), status_code=415)   # no cross-site form posts
         body = await req.json()
         # in a thread: commands call this server's own API (submit, cancel, chat), which must stay responsive
         out = await asyncio.get_running_loop().run_in_executor(None, command, console, body.get("cmd", ""))

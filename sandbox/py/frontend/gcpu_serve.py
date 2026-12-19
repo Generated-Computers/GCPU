@@ -489,8 +489,22 @@ def create_app(rt, chat, agents, model_name, auth=None):
                 except BadRequest as ex:
                     yield "data: " + json.dumps({"error": {"message": str(ex), "type": "invalid_request_error"}}) + "\n\n"
             return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+        job = asyncio.ensure_future(chat.complete(p, loop))
+
+        async def gone():
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+        watch = asyncio.ensure_future(gone())
         try:
-            return await chat.complete(p, loop)
+            await asyncio.wait({job, watch}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            watch.cancel()
+            if not job.done():                     # the client went away: cancel the engine request
+                job.cancel()
+        try:
+            return await job
+        except asyncio.CancelledError:
+            return err(499, "the client closed the request")
         except BadRequest as ex:
             return err(ex.code, str(ex))
 
@@ -514,12 +528,12 @@ def create_app(rt, chat, agents, model_name, auth=None):
         active_own = sum(1 for x in agents.tasks.values() if x.owner == p.tenant and not x.terminal())
         if active_own >= p.max_tasks:
             return err(429, f"tenant task quota exceeded ({p.max_tasks})", "rate_limit_error")
-        body = dict(body, _tenant=p.tenant)
+        body = dict(body, _tenant=p.tenant, _max_tasks=p.max_tasks)
         try:
             t = await loop.run_in_executor(None, agents.create, body)
         except TaskError as ex:
-            return err(ex.code, str(ex))
-        except (ValueError, TypeError) as ex:
+            return err(ex.code, str(ex), "rate_limit_error" if ex.code == 429 else "invalid_request_error")
+        except (ValueError, TypeError, OverflowError) as ex:
             return err(400, str(ex))
         return JSONResponse(t.summary(full=False) | {"skipped_files": [dict(path=p, reason=r) for p, r in t.skipped[:200]]},
                             status_code=201)
@@ -734,14 +748,15 @@ def main(argv=None):
             app = create_app(rt, chat, rt.agents, name, auth=auth)
             url = "http://127.0.0.1:%d" % a.port
             try:                                          # the console: GET /console, /console/screen.txt, POST /console/cmd
-                sys.path.insert(0, os.path.dirname(HERE))
-                from console.commands import Console
-                from console.observe import Observer
-                from console.web import install
-                install(app, Console(Observer(rt.shm, gpu=str(a.gpu).split(",")[0]), api=url))
+                if not auth.enabled:                      # it shows every tenant's tasks and can approve tool calls
+                    sys.path.insert(0, os.path.dirname(HERE))
+                    from console.commands import Console
+                    from console.observe import Observer
+                    from console.web import install
+                    install(app, Console(Observer(rt.shm, gpu=str(a.gpu).split(",")[0]), api=url))
                 fj = "/dev/shm/%s.frontend.json" % rt.shm
                 with open(os.open(fj, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-                    json.dump(dict(url=url, console=url + "/console", pid=os.getpid()), f)
+                    json.dump(dict(url=url, console=None if auth.enabled else url + "/console", pid=os.getpid()), f)
             except Exception as ex:  # noqa: BLE001 - the API works without the console
                 log(event="warn", msg="console unavailable: %r" % ex)
             nonlocal server

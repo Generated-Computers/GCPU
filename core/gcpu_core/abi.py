@@ -78,6 +78,9 @@ def tok_records_ok(recs, first):
     return int(bad[0]) if len(bad) else n
 
 
+TOP_K_MAX = 64                  # GCPU_TOP_K_MAX (abi.h): candidates per logits slice; top_p also sees only the 64 best
+
+
 def pack_top_kp(top_k=0, top_p=1.0):
     """Pack (top_k, top_p) into GcpuReq word 23 (0 = full-vocab sampling, backward compatible)."""
     tk = max(0, min(int(top_k or 0), 65535))

@@ -232,6 +232,7 @@ class BranchState:
         self.verify_exit = None
         self.verify_out = None
         self.cancelled = False
+        self._sent = False                # in agentd's task ring (AgentService._state_lock)
         self.wall_s = None
         self.t_done = None
 
@@ -276,6 +277,9 @@ class Task:
         self.t_created = time.time()
         self.t_submit = self.t_started = self.t_first_turn = self.t_final = self.t_done = None
         self.ring_index = None
+        self._sent = self._cancel_on_submit = False   # AgentService._state_lock
+        self.seed = 1 + secrets.randbelow(0xFFF0)    # sampling seed (16 bits in agentd; branch i: seed + i): the
+                                                       # engine's noise depends on the seed, not on the task id
         self.turns = 0
         self.calls = []
         self.placements = {}
@@ -363,7 +367,9 @@ class AgentService:
         self.max_file, self.max_binary = max_file, max_binary
         self.tasks = {}
         self._branch_map = {}                             # child branch tid -> (parent Task, branch_idx)
-        self._submit_lock = threading.Lock()
+        self._submit_lock = threading.Lock()              # orders the writes into agentd's task ring
+        self._state_lock = threading.Lock()               # short: submitted / cancel-requested flags (never waits)
+        self._create_lock = threading.Lock()
         self._ids = iter(range(1, 1 << 24))
         self._base = secrets.randbits(24) << 24          # agentd task ids < 2^48 (subagent ids embed 55 bits)
         self._stop = False
@@ -396,6 +402,8 @@ class AgentService:
             raise TaskError("files must be an object {path: content}")
         if repo and inline_files:
             raise TaskError("specify either repo or files, not both")
+        if repo and inline_files is not None:            # {} with a repo: the repo's files
+            inline_files = None
         skills = req.get("skills") or {}
         if not isinstance(skills, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in skills.items()):
             raise TaskError("skills must be an object {name: SKILL.md text}")
@@ -406,7 +414,15 @@ class AgentService:
         if raw_temps is not None:
             if not isinstance(raw_temps, list) or len(raw_temps) < branches:
                 raise TaskError("temps must be a list of at least `branches` floats")
-            temps = [float(x) for x in raw_temps[:branches]]
+            temps = []
+            for x in raw_temps[:branches]:
+                try:
+                    x = float(x) if not isinstance(x, bool) else None
+                except (TypeError, ValueError):
+                    x = None
+                if x is None or not 0.0 <= x <= 65.0:    # NaN fails too
+                    raise TaskError("temps must be numbers in [0, 65]")
+                temps.append(x)
         else:
             temps = list(DEFAULT_BRANCH_TEMPS[:branches])
         verify_cmd = req.get("verify_cmd")
@@ -423,10 +439,16 @@ class AgentService:
                            skills=sorted(skills), branches=branches, temps=temps, verify_cmd=verify_cmd,
                            verify_timeout_s=verify_timeout_s, _tenant=req.get("_tenant", "local")))
         if branches > 1:
-            t.branches = [BranchState(i, btids[i], temps[i], 0 if temps[i] == 0.0 else 101 + i) for i in range(branches)]
+            t.branches = [BranchState(i, btids[i], temps[i], 0 if temps[i] == 0.0 else t.seed + i) for i in range(branches)]
             for br in t.branches:
                 self._branch_map[br.tid] = (t, br.idx)
-        self.tasks[tid] = t
+        with self._create_lock:                  # counted with the record made, so a burst cannot pass the quota
+            mt = req.get("_max_tasks")
+            if mt is not None and sum(1 for x in list(self.tasks.values()) if x.owner == t.owner and not x.terminal()) >= mt:
+                for br in t.branches:
+                    self._branch_map.pop(br.tid, None)
+                raise TaskError("tenant task quota exceeded (%d)" % mt, 429)
+            self.tasks[tid] = t
         try:
             self._prepare_and_submit(t, prompt, repo, req.get("ref"), profile, max_new, skills, inline_files=inline_files)
         except Exception as ex:
@@ -434,6 +456,10 @@ class AgentService:
             for br in t.branches:
                 self._branch_map.pop(br.tid, None)
             t.notify()
+            if not t._sent and not any(br._sent for br in t.branches):
+                self.tasks.pop(tid, None)            # the client gets no id for it: forget it and its clone
+                if t.task_dir:
+                    shutil.rmtree(t.task_dir, ignore_errors=True)
             raise
         return t
 
@@ -459,7 +485,10 @@ class AgentService:
                 rel = safe_rel(k)
                 if rel is None:
                     raise TaskError("invalid inline file path: %r" % k)
-                files[rel] = v.encode("utf-8") if isinstance(v, str) else bytes(v)
+                try:
+                    files[rel] = v.encode("utf-8")
+                except (AttributeError, UnicodeEncodeError):
+                    raise TaskError("file contents must be text (UTF-8 strings): %r" % k) from None
             t.base_files = dict(files)
             t.imported = (len(files), sum(len(v) for v in files.values()))
             note = "\n\nThe workspace is loaded at /workspace (%d files)." % len(files)
@@ -488,24 +517,23 @@ class AgentService:
         need = agentd_host.TASK_HDR + 4 * len(ids) + len(agentd_host.ws_image(files, verify)) + skill_bytes
         if need > r.task_bytes:
             raise TaskError("task too large for a slot (%d > %d bytes)" % (need, r.task_bytes))
-        with self._submit_lock:
+        with self._submit_lock:                  # may wait for room in agentd's task ring; cancel() never takes it
             t.ring_index = r.g64("task_tail")
             t.t_submit = time.time()
             t.status = "queued"
-            if t.k > 1:
-                for br in t.branches:
-                    self.cl.submit(br.tid, ids, files, profile=profile, max_new=max_new, prefix_len=prefix_len,
-                                   skills=skills, temperature=br.temp, seed=br.seed, verify=verify)
-                    if getattr(t, "_cancel_on_submit", False) and self._agd_version >= 2:
+            temp0 = t.temps[0] if t.temps else 0.0
+            units = [(br, br.tid, br.temp, br.seed) for br in t.branches] if t.k > 1 else \
+                    [(None, t.id, temp0, 0 if temp0 == 0.0 else t.seed)]
+            for br, tid, temp, seed in units:
+                self.cl.submit(tid, ids, files, profile=profile, max_new=max_new, prefix_len=prefix_len,
+                               skills=skills, temperature=temp, seed=seed, verify=verify)
+                with self._state_lock:           # cancel() either sees this one sent or we see its request
+                    (br or t)._sent = True
+                    now = t._cancel_on_submit and self._agd_version >= 2
+                    if now and br is not None:
                         br.cancelled = True
-                        self.cl.cancel(br.tid)
-            else:
-                temp0 = t.temps[0] if t.temps else 0.0
-                self.cl.submit(t.id, ids, files, profile=profile, max_new=max_new, prefix_len=prefix_len,
-                               skills=skills, temperature=temp0, seed=(0 if temp0 == 0.0 else 101),
-                               verify=verify)
-                if getattr(t, "_cancel_on_submit", False) and self._agd_version >= 2:
-                    self.cl.cancel(t.id)
+                if now:
+                    self.cl.cancel(tid)
         t.notify()
 
     def _ids_of(self, msgs, gen):
@@ -743,7 +771,7 @@ class AgentService:
         t.stats = dict(pick.stats) if pick.stats else None
         t.error = pick.error
         t.t_done = now
-        t.status = "cancelled" if t.cancel_requested else ("failed" if (pick.error and not pick.export.done) else "finished")
+        t.status = "cancelled" if t.cancel_requested else ("finished" if pick.status == "finished" else "failed")
 
     @staticmethod
     def _ev(e, now, t):
@@ -816,16 +844,17 @@ class AgentService:
             return False
         if self._agd_version >= 2 and hasattr(self.cl, "cancel"):
             t.cancel_requested = time.time()
-            with self._submit_lock:
-                submitted = t.t_submit is not None
-                t._cancel_on_submit = not submitted     # then it is sent right after its submit
-            if submitted and t.k > 1:
-                for br in t.branches:
-                    if not br.terminal() and not br.cancelled:
+            with self._state_lock:               # never held while a submit waits for room in the ring
+                t._cancel_on_submit = True       # whatever is sent from now on is cancelled right after its submit
+                if t.k > 1:
+                    todo = [br for br in t.branches if br._sent and not br.terminal() and not br.cancelled]
+                    for br in todo:
                         br.cancelled = True
-                        self.cl.cancel(br.tid)
-            elif submitted:
-                self.cl.cancel(t.id)
+                    todo = [br.tid for br in todo]
+                else:
+                    todo = [t.id] if t._sent else []
+            for tid in todo:
+                self.cl.cancel(tid)
             t.notify()
             return True
         if t.status in ("queued", "importing"):

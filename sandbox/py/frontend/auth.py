@@ -83,7 +83,7 @@ class AuthRegistry:
             return None
         matched = None
         for secret, principal in self._entries:
-            if hmac.compare_digest(token, secret):
+            if hmac.compare_digest(token.encode("utf-8", "surrogateescape"), secret.encode("utf-8", "surrogateescape")):
                 matched = principal
         return matched
 

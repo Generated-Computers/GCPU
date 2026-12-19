@@ -9,6 +9,7 @@ One lane (gcpu_core.abi.Client) serves every API request; a poll thread routes t
 """
 import itertools
 import json
+import math
 import re
 import secrets
 import threading
@@ -135,8 +136,31 @@ class Detok:
         return full[len(prefix):] if len(full) > len(prefix) else ""
 
 
-FUNC_RE = re.compile(r"<function=(.*?)>(.*?)(?:</function>|$)", re.S)
-PARAM_RE = re.compile(r"<parameter=(.*?)>\r?\n?(.*?)\r?\n?</parameter>", re.S)
+FUNC_RE = re.compile(r"<function=(.*?)>(.*)", re.S)
+PARAM_RE = re.compile(r"(?:^|\n)<parameter=(.*?)>", re.S)
+
+
+def _params(body):
+    """<parameter=K>\\nVALUE\\n</parameter> ... -> [(K, VALUE)]. A value runs to the last </parameter> before the next
+    parameter, so it may itself contain </parameter> or </function> (a file that holds tool-call markup)."""
+    starts = list(PARAM_RE.finditer(body))
+    out = []
+    for n, m in enumerate(starts):
+        seg = body[m.end():starts[n + 1].start() if n + 1 < len(starts) else len(body)]
+        end = seg.rfind("</parameter>")
+        if end < 0:
+            continue                                  # unterminated (cut off): dropped
+        val = seg[:end]
+        if val.startswith("\r\n"):
+            val = val[2:]
+        elif val.startswith("\n"):
+            val = val[1:]
+        if val.endswith("\r\n"):
+            val = val[:-2]
+        elif val.endswith("\n"):
+            val = val[:-1]
+        out.append((m.group(1).strip(), val))
+    return out
 
 
 def _convert(val, schema):
@@ -154,6 +178,8 @@ def _convert(val, schema):
             return int(s)
         if t == "number":
             v = float(s)
+            if not math.isfinite(v):
+                return val
             return int(v) if v.is_integer() and "." not in s and "e" not in s.lower() else v
         if t == "boolean":
             if s.lower() in ("true", "false"):
@@ -177,14 +203,16 @@ def parse_tool_call(text, tools_by_name):
             return out
         ok = isinstance(c.get("name"), str) and c["name"] and isinstance(args, dict)
         return [dict(name=c["name"], arguments=args)] if ok else out
-    for m in FUNC_RE.finditer(text):
-        name = m.group(1).strip()
-        props = (((tools_by_name.get(name) or {}).get("parameters") or {}).get("properties") or {})
-        args = {}
-        for pm in PARAM_RE.finditer(m.group(2)):
-            k = pm.group(1).strip()
-            args[k] = _convert(pm.group(2), props.get(k))
-        out.append(dict(name=name, arguments=args))
+    m = FUNC_RE.search(text)                          # one function per <tool_call> (Qwen3-Coder format)
+    if m is None:
+        return out
+    name, body = m.group(1).strip(), m.group(2)
+    end = body.rfind("</function>")
+    if end >= 0:
+        body = body[:end]
+    props = (((tools_by_name.get(name) or {}).get("parameters") or {}).get("properties") or {})
+    args = {k: _convert(v, props.get(k)) for k, v in _params(body)}
+    out.append(dict(name=name, arguments=args))
     return out
 
 
@@ -251,7 +279,7 @@ class OutputParser:
             self._text(self._flush(), out)
             self.mode = "think"
             return out
-        if t == self.ct.tool and self.ct.tools:
+        if t == self.ct.tool and self.ct.tools and self.tools:
             self._text(self._flush(), out)
             self.mode, self.buf = "tool", []
             return out
@@ -273,6 +301,33 @@ class BadRequest(Exception):
     def __init__(self, msg, code=400, etype="invalid_request_error"):
         super().__init__(msg)
         self.code, self.etype = code, etype
+
+
+def _int(v, name):
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    if isinstance(v, str):
+        try:
+            v = int(v.strip())
+        except ValueError:
+            pass
+    if not isinstance(v, int) or isinstance(v, bool):
+        raise BadRequest("%s must be an integer" % name)
+    return v
+
+
+def _float(v, name):
+    if isinstance(v, str):
+        try:
+            v = float(v.strip())
+        except ValueError:
+            pass
+    if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v):
+        raise BadRequest("%s must be a finite number" % name)
+    return float(v)
+
+
+MAX_STOP = 8
 
 
 def _args_dict(a):
@@ -362,7 +417,7 @@ class ChatService:
     def prepare(self, body):
         if not isinstance(body, dict):
             raise BadRequest("body must be a JSON object")
-        if int(body.get("n") or 1) != 1:
+        if _int(body.get("n") or 1, "n") != 1:
             raise BadRequest("only n=1 is supported")
         msgs = template_messages(body.get("messages"))
         tools = body.get("tools") or None
@@ -372,7 +427,10 @@ class ChatService:
             raise BadRequest("tools must be a list")
         if tools and not self.ct.tools:
             raise BadRequest("tool calls are not supported for this model: its tokenizer has no <tool_call> tokens")
-        kw = dict(body.get("chat_template_kwargs") or {})
+        kw = body.get("chat_template_kwargs") or {}
+        if not isinstance(kw, dict):
+            raise BadRequest("chat_template_kwargs must be an object")
+        kw = dict(kw)
         effort = kw.pop("reasoning_effort", None) or body.get("reasoning_effort")
         think = kw.pop("enable_thinking", None)
         if effort is not None:
@@ -401,29 +459,43 @@ class ChatService:
         if room < 1 or len(ids) > self.lane.geom["max_prompt"]:
             raise BadRequest("This model's maximum context length is %d tokens; the messages have %d tokens."
                              % (self.max_model_len, len(ids)))
-        mx = body.get("max_completion_tokens", body.get("max_tokens"))
-        mx = self.default_max_tokens if mx is None else int(mx)
+        mx = body.get("max_completion_tokens")
+        if mx is None:                                # a client may send the unused one as null
+            mx = body.get("max_tokens")
+        mx = self.default_max_tokens if mx is None else _int(mx, "max_tokens")
         if mx < 1:
             raise BadRequest("max_tokens must be >= 1")
         stop = body.get("stop")
-        stop = [stop] if isinstance(stop, str) else [s for s in (stop or []) if s]
+        stop = [stop] if isinstance(stop, str) else (stop if stop is not None else [])
+        if not isinstance(stop, list) or not all(isinstance(x, str) for x in stop):
+            raise BadRequest("stop must be a string or a list of strings")
+        stop = [x for x in stop if x]                 # an empty string would end every reply at once
+        if len(stop) > MAX_STOP:
+            raise BadRequest("at most %d stop sequences" % MAX_STOP)
         temp = body.get("temperature")
-        temp = self.default_temperature if temp is None else float(temp)
+        temp = self.default_temperature if temp is None else _float(temp, "temperature")
+        if not 0.0 <= temp <= 100.0:                  # the engine's range
+            raise BadRequest("temperature must be in [0, 100]")
         top_p = body.get("top_p")
-        top_p = 1.0 if top_p is None else float(top_p)
+        top_p = 1.0 if top_p is None else _float(top_p, "top_p")
         if not (0.0 < top_p <= 1.0):
             raise BadRequest("top_p must be in (0, 1]")
         top_k = body.get("top_k")
-        top_k = 0 if top_k is None else int(top_k)
-        if top_k < 0:
-            raise BadRequest("top_k must be >= 0")
+        top_k = 0 if top_k is None else _int(top_k, "top_k")
+        if top_k == -1:                               # vLLM's "no top-k"
+            top_k = 0
+        if not 0 <= top_k <= abi.TOP_K_MAX:
+            raise BadRequest("top_k must be in [0, %d] (-1 or 0: no top-k)" % abi.TOP_K_MAX)
         seed = body.get("seed")
-        seed = secrets.randbits(31) if seed is None else int(seed) & 0x7FFFFFFF
-        return dict(ids=ids, ckpt=ckpt, max_new=min(mx, room), stop=stop[:8], temperature=max(0.0, temp),
+        seed = secrets.randbits(31) if seed is None else _int(seed, "seed") & 0x7FFFFFFF
+        so = body.get("stream_options") or {}
+        if not isinstance(so, dict):
+            raise BadRequest("stream_options must be an object")
+        return dict(ids=ids, ckpt=ckpt, max_new=min(mx, room), stop=stop, temperature=temp,
                     top_k=top_k, top_p=top_p, seed=seed,
                     thinking=self.ct.opens_thinking(ids), tools=tools or [],
                     stream=bool(body.get("stream")),
-                    include_usage=bool((body.get("stream_options") or {}).get("include_usage")))
+                    include_usage=bool(so.get("include_usage")))
 
     def _prefix_len(self, msgs, tools, tkw, ids):
         """Length of the prompt's leading system messages + tools as the template renders them: the prefix other

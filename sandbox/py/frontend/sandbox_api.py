@@ -8,6 +8,7 @@ import asyncio
 import base64
 import ctypes
 import os
+import posixpath
 import secrets
 import struct
 import threading
@@ -20,6 +21,30 @@ class SandboxError(Exception):
     def __init__(self, msg, code=400):
         super().__init__(msg)
         self.code = code
+
+
+_TOO_BIG = "the workspace is larger than the 4 MiB export limit"
+
+
+def _check_files(files):
+    """{path: text} -> [(path under /workspace, bytes)], every path normalized as the GPU file system stores it.
+    Raises SandboxError(400) before anything is allocated."""
+    if files is None:
+        return []
+    if not isinstance(files, dict):
+        raise SandboxError("files must be an object {path: text}", 400)
+    out = []
+    for path, content in files.items():
+        if not isinstance(path, str) or not isinstance(content, str):
+            raise SandboxError("files must map path strings to text: %r" % (path,), 400)
+        rel = posixpath.normpath("/workspace/" + path.lstrip("/"))
+        if not rel.startswith("/workspace/") or "\0" in rel:
+            raise SandboxError("invalid file path: %r" % path, 400)
+        try:
+            out.append((rel[len("/workspace/"):], content.encode("utf-8")))
+        except UnicodeEncodeError:
+            raise SandboxError("file contents must be valid text: %r" % path, 400) from None
+    return out
 
 
 class GpuSandboxLib:
@@ -141,6 +166,7 @@ class SandboxService:
         return sum(1 for s in self.sessions.values() if s.tenant == tenant)
 
     def create(self, tenant, files=None, max_sessions=32):
+        load = _check_files(files)                   # before any GPU memory is taken for the session
         with self._lock:
             if len(self.sessions) >= self.max_total:
                 raise SandboxError("server sandbox capacity reached", 503)
@@ -151,14 +177,13 @@ class SandboxService:
                 raise SandboxError("GPU VRAM allocation failed", 503)
             sid = "sbx_" + secrets.token_hex(8)
             base_files = {}
-            for path, content in (files or {}).items():
-                data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-                pb = ("/workspace/" + path.lstrip("/")).encode("utf-8")
+            for rel, data in load:
+                pb = ("/workspace/" + rel).encode("utf-8")
                 rc = self.lib.L.sbx_gpu_put(h, pb, len(pb), data, len(data))
                 if rc != 0:
                     self.lib.L.sbx_gpu_destroy(h)
-                    raise SandboxError(f"failed to load file {path!r} (rc={rc})", 400)
-                base_files[path.lstrip("/")] = data
+                    raise SandboxError(f"failed to load file {rel!r} (rc={rc})", 400)
+                base_files[rel] = data                # as the GPU file system names it, so diffs match
             rec = SessionRecord(sid, tenant, h, base_files)
             self.sessions[sid] = rec
             self._meter(tenant, sessions_created=1)
@@ -215,8 +240,13 @@ class SandboxService:
         )
 
     def put_file(self, rec: SessionRecord, path: str, data):
+        if not isinstance(path, str) or not isinstance(data, (str, bytes)):
+            raise SandboxError("files must map path strings to text: %r" % (path,), 400)
         if isinstance(data, str):
-            data = data.encode("utf-8")
+            try:
+                data = data.encode("utf-8")
+            except UnicodeEncodeError:
+                raise SandboxError("file contents must be valid text: %r" % path, 400) from None
         full = path if path.startswith(("/workspace/", "/tmp/")) else ("/workspace/" + path.lstrip("/"))
         pb = full.encode("utf-8")
         rc = self.lib.L.sbx_gpu_put(rec.handle, pb, len(pb), data, len(data))
@@ -227,6 +257,8 @@ class SandboxService:
         buf = ctypes.create_string_buffer(self._out_cap)
         olen = ctypes.c_uint32(0)
         rc = self.lib.L.sbx_gpu_export(rec.handle, buf, self._out_cap, ctypes.byref(olen))
+        if rc == 1:
+            raise SandboxError(_TOO_BIG, 413)
         if rc != 0:
             raise SandboxError("GPU export failed", 500)
         raw = buf.raw[:olen.value]
@@ -249,6 +281,8 @@ class SandboxService:
         buf = ctypes.create_string_buffer(self._out_cap)
         olen = ctypes.c_uint32(0)
         rc = self.lib.L.sbx_gpu_export_dirty(rec.handle, buf, self._out_cap, ctypes.byref(olen))
+        if rc == 1:
+            raise SandboxError(_TOO_BIG, 413)
         if rc != 0:
             raise SandboxError("GPU dirty export failed", 500)
         raw = buf.raw[:olen.value]
