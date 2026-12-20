@@ -45,8 +45,11 @@ request is rejected with **−7** at capture time, so boot fails loudly rather
 than corrupting silently:
 
 - pitched / multi-row / non-contiguous copies;
-- copies with a host-side endpoint (models that capture small H2D copies in
-  mixed steps — e.g. Qwen4-35B-A3B TP=2 — fail at boot this way);
+- copies with a host-side endpoint: **Qwen4-35B-A3B does not run with the
+  converter at any tensor-parallel size** — TP=2 fails at boot on an 8-byte
+  H2D copy, and fp8 TP=1 fails on a 1-byte H2D copy captured in a decode
+  graph. Any model that captures H2D/D2H copies inside its graphs fails at
+  boot this way;
 - **cross-GPU D2D copies**: replaying the converted kernel copy across GPUs
   is an illegal access unless peer access is enabled, which the converter
   cannot observe. Each endpoint's `CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL` is
