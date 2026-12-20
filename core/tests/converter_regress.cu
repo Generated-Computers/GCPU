@@ -68,10 +68,6 @@ static void twoCopies(cudaStream_t s) {
     cudaMemcpyAsync(dA, dS1, N, cudaMemcpyDeviceToDevice, s);
     cudaMemcpyAsync(dB, dS2, N, cudaMemcpyDeviceToDevice, s);
 }
-static void pitchedCopy(cudaStream_t s) {
-    cudaMemcpy2DAsync(dPitched, N / 4 + 64, dS1, N / 4, N / 4, 4, cudaMemcpyDeviceToDevice, s);
-}
-static unsigned char *host_dst = nullptr;
 static void hostToDev(cudaStream_t s) {
     cudaMemcpyAsync(dA, host_src, 4096, cudaMemcpyHostToDevice, s);
 }
@@ -120,7 +116,6 @@ int main(int argc, char **argv) {
         printf("{\"test\":\"cuda_init\",\"verdict\":\"FAIL\",\"rc\":-1}\n"); return 1; }
 
     host_src = (unsigned char *)malloc(N);
-    host_dst = (unsigned char *)malloc(N);
     unsigned long long x = 0xC0FFEEULL;
     for (size_t i = 0; i < N; ++i) { x = x * 6364136223846793005ULL + 1442695040888963407ULL; host_src[i] = (unsigned char)(x >> 33); }
     if (cudaMalloc(&dA, N) || cudaMalloc(&dB, N) || cudaMalloc(&dS1, N) || cudaMalloc(&dS2, N) || cudaMalloc(&dPitched, 2 * N) || cudaMalloc(&dBeeF, 4096)) {
