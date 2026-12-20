@@ -16,6 +16,8 @@ echo "== chat API request checks, cancel on disconnect"
 $PY sandbox/tests/test_openai_unit.py
 echo "== workspace diffs apply (git apply as the referee)"
 $PY sandbox/tests/test_gpu_diff.py
+echo "== host jail: tmpfs limits, cleanup on errors"
+$PY sandbox/tests/test_jail_unit.py
 if [ -f core/gcpu_core/libgcpu_core.so ]; then
   echo "== engine ABI layout (C vs Python mirror)"
   $PY core/tests/test_abi.py

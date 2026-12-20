@@ -14,6 +14,7 @@ a domain allow-list; there is still no network namespace access.
 """
 import json
 import os
+import shutil
 import signal
 import struct
 import subprocess
@@ -261,15 +262,17 @@ _NPROC_CACHE = [-1e9, 0]           # (monotonic time, thread count)
 class Jail:
     """One agent's host jail.  Stateless between calls: each run() gets a
     snapshot of the agent's workspace (exported from the GPU VFS), runs the
-    command on a size-limited tmpfs copy, and returns only the files it
-    changed and the ones it deleted, to be applied back to the VFS."""
+    command on a tmpfs copy limited in bytes and inodes, and returns only the
+    files it changed and the ones it deleted, to be applied back to the VFS."""
 
     def __init__(self, net_sock=None, limits=None, seccomp="allow"):
-        """seccomp: "allow" (default, allow-list) or "deny" (the original denylist)."""
+        """seccomp: "allow" (default, allow-list) or "deny" (the original denylist).
+        limits: disk = tmpfs bytes, inodes = tmpfs files + directories (each costs kernel memory that size= does not
+        count; an agent's GPU workspace holds 16384 by default)."""
         self.net_sock = net_sock
         self.seccomp = seccomp
         self.lim = dict(nproc=256, as_bytes=8 << 30, cpu_s=120, fsize=1 << 30, nofile=1024, wall_s=120,
-                        disk="1g")
+                        disk="1g", inodes=262144)
         self.lim.update(limits or {})
         self._tmp = tempfile.mkdtemp(prefix="gcpu-jail-")
         for name, body in (("passwd", FAKE_PASSWD), ("group", FAKE_GROUP), ("bpf", None), ("relay.py", RELAY)):
@@ -337,12 +340,14 @@ class Jail:
             return n
 
     # the outer stage runs as root of a fresh user+mount namespace (= our uid
-    # on the host): it mounts the size-limited tmpfs, unpacks the snapshot,
-    # runs bwrap under rlimits, then packs the changed files back out
+    # on the host): it mounts the size- and inode-limited tmpfs, unpacks the
+    # snapshot, runs bwrap under rlimits, then packs the changed files back out
     OUTER = r'''
-M=$1; S=$2; Q=$3; shift 3
-mount -t tmpfs -o size=$Q,mode=0755 tmpfs "$M" || exit 125
-tar -xf "$S/in.tar" -C "$M" 2>/dev/null
+M=$1; S=$2; Q=$3; N=$4; shift 4
+mount -t tmpfs -o size=$Q,nr_inodes=$N,mode=0755 tmpfs "$M" || exit 125
+# a snapshot that does not unpack completely must not run: truncated or missing files would come back
+# as changes or deletions
+tar -xf "$S/in.tar" -C "$M" 2>/dev/null || { echo "Error: could not copy the workspace into the host jail (it must fit in $Q and $N inodes)."; exit 125; }
 "$@"
 rc=$?
 # changed = new paths or different content (mtimes cannot be trusted: mv/cp -p/touch -d keep or forge them)
@@ -352,71 +357,88 @@ exit $rc
 
     def run(self, cmd, files=None, stdin=b"", shell="/bin/sh", dirs=()):
         """files: {relpath: bytes} workspace snapshot.  Returns exit/out/err/wall/
-        killed plus changed {relpath: bytes} and deleted [relpath]."""
+        killed plus changed {relpath: bytes} and deleted [relpath].  The stage
+        directory, the seccomp fd and the jail's processes are cleaned up on
+        every path, also when building the snapshot or starting the jail raises."""
         import io
         import tarfile
         L = self.lim
         stage = tempfile.mkdtemp(prefix="stage-", dir=self._tmp)
-        files = files or {}
-        t_old = time.time() - 3600
-        with tarfile.open(os.path.join(stage, "in.tar"), "w") as tf:
-            parents = set()
-            for path in files:
-                parts = path.split("/")[:-1]
-                for k in range(1, len(parts) + 1):
-                    parents.add("/".join(parts[:k]))
-            dirs = sorted(set(dirs) | parents)
-            for path in dirs:
-                ti = tarfile.TarInfo(path)
-                ti.type, ti.mtime, ti.mode = tarfile.DIRTYPE, t_old, 0o755
-                tf.addfile(ti)
-            for path, data in files.items():
-                ti = tarfile.TarInfo(path)
-                ti.size, ti.mtime, ti.mode = len(data), t_old, 0o644
-                tf.addfile(ti, io.BytesIO(data))
-        import hashlib
-        json.dump({p: hashlib.sha256(d).hexdigest() for p, d in files.items()}, open(os.path.join(stage, "in.json"), "w"))
-        open(os.path.join(stage, "sync.py"), "w").write(SYNC)
-        open(os.path.join(stage, "marker"), "w").close()
-        os.utime(os.path.join(stage, "marker"), (t_old + 1, t_old + 1))
-        fd = os.open(os.path.join(self._tmp, "bpf"), os.O_RDONLY)
-        # env -i: bwrap 0.4 has no --clearenv, so the host environment
-        # (tokens, proxies, CUDA vars) is dropped before bwrap starts
-        inner = ["env", "-i", "prlimit", "--nproc=%d" % (self._uid_tasks() + L["nproc"]),
-                 "--as=%d" % L["as_bytes"], "--cpu=%d" % L["cpu_s"], "--fsize=%d" % L["fsize"],
-                 "--nofile=%d" % L["nofile"], "--core=0"] + self.argv(cmd, fd, shell)
-        outer = ["unshare", "--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", self.OUTER, "outer",
-                 self.mnt, stage, L["disk"]] + inner
-        t0 = time.time()
-        p = subprocess.Popen(outer, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, pass_fds=(fd,), start_new_session=True, env={})
-        os.close(fd)
+        p = None
         try:
-            out, err = p.communicate(stdin, timeout=L["wall_s"])
-            killed = False
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            out, err = p.communicate()
-            killed = True
-        changed, deleted = {}, []
-        try:
-            with tarfile.open(os.path.join(stage, "out.tar")) as tf:
-                for m in tf.getmembers():
-                    name = os.path.normpath(m.name)
-                    if name.startswith("..") or os.path.isabs(name) or not m.isfile():
-                        continue        # never trust paths coming out of a jail
-                    changed[name] = tf.extractfile(m).read()
-            after = {os.path.normpath(x) for x in open(os.path.join(stage, "list0"), "rb").read().decode(
-                "utf-8", "replace").split("\0") if x}
-            deleted = sorted(set(files) - after)
-            dirs_after = sorted(os.path.normpath(x) for x in open(os.path.join(stage, "dirs0"), "rb").read().decode(
-                "utf-8", "replace").split("\0") if x)
-        except (OSError, tarfile.TarError):
-            dirs_after = []
-        subprocess.run(["rm", "-rf", stage])
-        return {"exit": p.returncode, "out": out.decode("utf-8", "replace"), "err": err.decode("utf-8", "replace"),
-                "wall": time.time() - t0, "killed": killed, "changed": changed, "deleted": deleted,
-                "dirs": dirs_after}
+            files = files or {}
+            t_old = time.time() - 3600
+            with tarfile.open(os.path.join(stage, "in.tar"), "w") as tf:
+                parents = set()
+                for path in files:
+                    parts = path.split("/")[:-1]
+                    for k in range(1, len(parts) + 1):
+                        parents.add("/".join(parts[:k]))
+                dirs = sorted(set(dirs) | parents)
+                for path in dirs:
+                    ti = tarfile.TarInfo(path)
+                    ti.type, ti.mtime, ti.mode = tarfile.DIRTYPE, t_old, 0o755
+                    tf.addfile(ti)
+                for path, data in files.items():
+                    ti = tarfile.TarInfo(path)
+                    ti.size, ti.mtime, ti.mode = len(data), t_old, 0o644
+                    tf.addfile(ti, io.BytesIO(data))
+            import hashlib
+            json.dump({f: hashlib.sha256(d).hexdigest() for f, d in files.items()}, open(os.path.join(stage, "in.json"), "w"))
+            open(os.path.join(stage, "sync.py"), "w").write(SYNC)
+            open(os.path.join(stage, "marker"), "w").close()
+            os.utime(os.path.join(stage, "marker"), (t_old + 1, t_old + 1))
+            fd = os.open(os.path.join(self._tmp, "bpf"), os.O_RDONLY)
+            try:
+                # env -i: bwrap 0.4 has no --clearenv, so the host environment
+                # (tokens, proxies, CUDA vars) is dropped before bwrap starts
+                inner = ["env", "-i", "prlimit", "--nproc=%d" % (self._uid_tasks() + L["nproc"]),
+                         "--as=%d" % L["as_bytes"], "--cpu=%d" % L["cpu_s"], "--fsize=%d" % L["fsize"],
+                         "--nofile=%d" % L["nofile"], "--core=0"] + self.argv(cmd, fd, shell)
+                outer = ["unshare", "--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", self.OUTER, "outer",
+                         self.mnt, stage, L["disk"], "%d" % int(L["inodes"])] + inner
+                t0 = time.time()
+                p = subprocess.Popen(outer, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, pass_fds=(fd,), start_new_session=True, env={})
+            finally:
+                os.close(fd)
+            try:
+                out, err = p.communicate(stdin, timeout=L["wall_s"])
+                killed = False
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                out, err = p.communicate()
+                killed = True
+            changed, deleted = {}, []
+            try:
+                with tarfile.open(os.path.join(stage, "out.tar")) as tf:
+                    for m in tf.getmembers():
+                        name = os.path.normpath(m.name)
+                        if name.startswith("..") or os.path.isabs(name) or not m.isfile():
+                            continue        # never trust paths coming out of a jail
+                        changed[name] = tf.extractfile(m).read()
+                after = {os.path.normpath(x) for x in open(os.path.join(stage, "list0"), "rb").read().decode(
+                    "utf-8", "replace").split("\0") if x}
+                deleted = sorted(set(files) - after)
+                dirs_after = sorted(os.path.normpath(x) for x in open(os.path.join(stage, "dirs0"), "rb").read().decode(
+                    "utf-8", "replace").split("\0") if x)
+            except (OSError, tarfile.TarError):
+                dirs_after = []
+            return {"exit": p.returncode, "out": out.decode("utf-8", "replace"), "err": err.decode("utf-8", "replace"),
+                    "wall": time.time() - t0, "killed": killed, "changed": changed, "deleted": deleted,
+                    "dirs": dirs_after}
+        finally:
+            if p is not None:
+                if p.poll() is None:            # an exception while the jail runs: do not leave it running
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    p.wait()
+                for s in (p.stdin, p.stdout, p.stderr):
+                    if s:
+                        s.close()
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 if __name__ == "__main__":
