@@ -197,6 +197,33 @@ At 16 sessions (before the last two changes) the two replays sampled different r
 vLLM, 545 on GCPU), so only the per-token figures compare: time to first token p50 119 ms (vLLM 228), p90 1473 ms
 (359); inter-token latency p50 2.1 ms (3.2), p99 14.4 ms (6.1).
 
+## Generation speed with chat prompts (`core/tests/bench_chat_tps.py`)
+
+64 chat prompts asking for long answers (512 tokens each), greedy, B requests at once, one B300, MTP 3 where available;
+output tokens/s over the whole batch.
+
+| Model | Engine | B=1 | B=8 | B=32 | B=64 |
+|---|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B FP8 | GCPU | 396 | 2041 | 5002 | 8103 |
+| | vLLM 0.32 | 421 | 2103 | 5691 | 8852 |
+| Qwen3.8-Flash-Next NVFP4 (124 GB, 512 experts) | GCPU | 351 | 1644 | 3969 | 5796 |
+| | vLLM 0.32 | 365 | 1722 | 4228 | 6401 |
+| Qwen3.5-27B bf16 (dense), no speculation | GCPU | 92.5 | 686 | 2298 | 3827 |
+| | vLLM 0.32 | 93.6 | 705 | 2447 | 4189 |
+
+- **Without speculation the engines are even per step** (Qwen3.5-27B: 1% at B=1, 3% at B=8). GCPU's loop costs 0.1-0.2 ms
+  per step (scheduler 95-183 us, sampling 11-39 us); the rest is the model, and a step at B=8 takes longer than its
+  boot-time measurement because real tokens spread over most of the 256 experts.
+- **With speculation GCPU makes more steps.** Accepted drafts per request and step, GCPU vs vLLM, each prompt alone:
+  1.38 vs 1.43 (mean of 8). Together: 4 prompts 1.22 vs 1.33, 8 prompts 1.13 vs 1.36. vLLM loses 3-5% when requests share
+  a step, GCPU 12-18%. Not explained yet: it is not a mix-up between rows (the same prompt twice also drops, and equal
+  lengths do not help), drafting the full depth always is slower, and the draft head has no n-gram input. Equal
+  acceptance would put GCPU ahead at B >= 8 (its steps are 11-19% cheaper than vLLM's at the same depth).
+- **A burst of different prompts** prefills in many steps on hybrid models: their prefill steps take rows of exactly the
+  same length, so 64 prompts of 35-60 tokens need ~30 steps (first tokens after ~500 ms) where vLLM uses one.
+- Qwen3.5-27B with MTP does not run on GCPU yet: its draft head is compiled by vLLM for inputs GCPU's catch-up step does
+  not give it.
+
 ## Not done yet
 
 - **RDMA lanes:** not tested (no libibverbs headers on this node); streaming numbers above use shared memory.
