@@ -24,6 +24,7 @@ class SandboxError(Exception):
 
 
 _TOO_BIG = "the workspace is larger than the 4 MiB export limit"
+_CUDA_FAULT = -100   # kCudaFault in sbx_sandbox_gpu.cu: a CUDA error during the call (GPU fault, failed copy)
 
 
 def _check_files(files):
@@ -154,6 +155,17 @@ class SandboxService:
         self.started_at = time.time()
         self._lock = threading.Lock()
         self._out_cap = 4 << 20
+        self._tls = threading.local()
+
+    def _out_buf(self):
+        """This thread's output buffer (_out_cap bytes), reused by every call: allocating and zeroing 4 MiB per call
+        cost ~0.8 ms, 5x the GPU time of a small command. Read results with ctypes.string_at(buf, n), never buf.raw
+        (that copies all 4 MiB). The C calls copy exactly the n bytes they report and fail (kCudaFault) on a CUDA
+        error, so no bytes of an earlier call are ever returned."""
+        b = getattr(self._tls, "buf", None)
+        if b is None:
+            b = self._tls.buf = ctypes.create_string_buffer(self._out_cap)
+        return b
 
     def _meter(self, tenant, **delta):
         u = self.usage.setdefault(tenant, {
@@ -219,7 +231,7 @@ class SandboxService:
     def exec(self, rec: SessionRecord, command: str):
         t0 = time.monotonic()
         cb = command.encode("utf-8")
-        out_buf = ctypes.create_string_buffer(self._out_cap)
+        out_buf = self._out_buf()
         out_len = ctypes.c_uint32(0)
         exit_code = ctypes.c_int32(-1)
         gpu_us = ctypes.c_double(0.0)
@@ -234,7 +246,7 @@ class SandboxService:
             self._meter(rec.tenant, execs=1, gpu_ms=gpu_us.value / 1000.0)
         return dict(
             exit=int(exit_code.value),
-            output=out_buf.raw[:out_len.value].decode("utf-8", "replace"),
+            output=ctypes.string_at(out_buf, out_len.value).decode("utf-8", "replace"),
             gpu_us=round(gpu_us.value, 1),
             wall_ms=round((time.monotonic() - t0) * 1000.0, 3),
         )
@@ -254,14 +266,14 @@ class SandboxService:
             raise SandboxError(f"failed to write {path!r} (rc={rc})", 400)
 
     def export_files(self, rec: SessionRecord):
-        buf = ctypes.create_string_buffer(self._out_cap)
+        buf = self._out_buf()
         olen = ctypes.c_uint32(0)
         rc = self.lib.L.sbx_gpu_export(rec.handle, buf, self._out_cap, ctypes.byref(olen))
         if rc == 1:
             raise SandboxError(_TOO_BIG, 413)
         if rc != 0:
             raise SandboxError("GPU export failed", 500)
-        raw = buf.raw[:olen.value]
+        raw = ctypes.string_at(buf, olen.value)
         if len(raw) < 4:
             return {}
         (nf,) = struct.unpack_from("<I", raw, 0)
@@ -278,14 +290,14 @@ class SandboxService:
         return files
 
     def diff(self, rec: SessionRecord):
-        buf = ctypes.create_string_buffer(self._out_cap)
+        buf = self._out_buf()
         olen = ctypes.c_uint32(0)
         rc = self.lib.L.sbx_gpu_export_dirty(rec.handle, buf, self._out_cap, ctypes.byref(olen))
         if rc == 1:
             raise SandboxError(_TOO_BIG, 413)
         if rc != 0:
             raise SandboxError("GPU dirty export failed", 500)
-        raw = buf.raw[:olen.value]
+        raw = ctypes.string_at(buf, olen.value)
         if len(raw) < 8:
             return dict(diff="", changed=[], deleted=[])
         mode, nf = struct.unpack_from("<II", raw, 0)
@@ -356,7 +368,7 @@ class SandboxService:
         tag_in = base64.b64decode(tag_b64)
         if len(tag_in) != 16:
             raise SandboxError("tag must be 16 bytes (Poly1305)", 400)
-        ct_out = ctypes.create_string_buffer(self._out_cap)
+        ct_out = self._out_buf()
         ct_olen = ctypes.c_uint32(0)
         tag_out = ctypes.create_string_buffer(16)
         gpu_us = ctypes.c_double(0.0)
@@ -368,6 +380,8 @@ class SandboxService:
             with self._lock:
                 self._meter(rec.tenant, aead_rejects=1)
             raise SandboxError("AEAD authentication failed (tampered ciphertext or tag)", 403)
+        if rc == _CUDA_FAULT:
+            raise SandboxError("sealed GPU exec failed: CUDA error", 500)
         if rc != 0:
             raise SandboxError(f"sealed GPU exec rejected (rc={rc})", 400)
         rec.sealed_exec_count += 1
@@ -375,7 +389,7 @@ class SandboxService:
             self._meter(rec.tenant, sealed_execs=1, gpu_ms=gpu_us.value / 1000.0)
         return dict(
             seq=int(seq),
-            ct_b64=base64.b64encode(ct_out.raw[:ct_olen.value]).decode("ascii"),
+            ct_b64=base64.b64encode(ctypes.string_at(ct_out, ct_olen.value)).decode("ascii"),
             tag_b64=base64.b64encode(tag_out.raw).decode("ascii"),
             gpu_us=round(gpu_us.value, 1),
             wall_ms=round((time.monotonic() - t0) * 1000.0, 3),
@@ -398,7 +412,7 @@ class SandboxService:
         tag_in = base64.b64decode(tag_b64)
         if len(tag_in) != 16:
             raise SandboxError("tag must be 16 bytes (Poly1305)", 400)
-        ct_out = ctypes.create_string_buffer(self._out_cap)
+        ct_out = self._out_buf()
         ct_olen = ctypes.c_uint32(0)
         tag_out = ctypes.create_string_buffer(16)
         rc = self.lib.L.sbx_cc_read_sealed(
@@ -407,11 +421,13 @@ class SandboxService:
         )
         if rc == -13:
             raise SandboxError("AEAD authentication failed", 403)
+        if rc == _CUDA_FAULT:
+            raise SandboxError("sealed read failed: CUDA error", 500)
         if rc != 0:
             raise SandboxError(f"sealed read failed (rc={rc})", 400)
         return dict(
             seq=int(seq),
-            ct_b64=base64.b64encode(ct_out.raw[:ct_olen.value]).decode("ascii"),
+            ct_b64=base64.b64encode(ctypes.string_at(ct_out, ct_olen.value)).decode("ascii"),
             tag_b64=base64.b64encode(tag_out.raw).decode("ascii"),
         )
 

@@ -837,6 +837,10 @@ extern "C" int sbx_gpu_del(void *hp, const char *path, uint32_t plen) {
     return (int)st;
 }
 
+// A CUDA error (a GPU fault in the kernel, a failed copy) fails the call with kCudaFault: otherwise the caller would
+// read an output buffer the device never wrote (stale bytes, an earlier call's output when the caller reuses it).
+static const int kCudaFault = -100;
+
 extern "C" int sbx_gpu_exec(void *hp, const char *cmd, uint32_t cmd_len, uint8_t *out_buf, uint32_t out_cap,
                             uint32_t *out_len, int32_t *exit_code, double *gpu_us) {
     GpuSession *s = (GpuSession *)hp;
@@ -848,10 +852,10 @@ extern "C" int sbx_gpu_exec(void *hp, const char *cmd, uint32_t cmd_len, uint8_t
     cudaMemcpyAsync(&ex, &s->dev->exit_out, 4, cudaMemcpyDeviceToHost, s->stream);
     cudaMemcpyAsync(&olen, &s->dev->out_len, 4, cudaMemcpyDeviceToHost, s->stream);
     cudaMemcpyAsync(&ns, &s->dev->gpu_ns, 8, cudaMemcpyDeviceToHost, s->stream);
-    cudaStreamSynchronize(s->stream);
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) return kCudaFault;
     uint32_t cp = olen < out_cap ? olen : out_cap;
     if (cp) cudaMemcpyAsync(out_buf, s->out_mem, cp, cudaMemcpyDeviceToHost, s->stream);
-    cudaStreamSynchronize(s->stream);
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) return kCudaFault;
     if (out_len) *out_len = cp;
     if (exit_code) *exit_code = ex;
     if (gpu_us) *gpu_us = (double)ns / 1000.0;
@@ -866,12 +870,12 @@ extern "C" int sbx_gpu_export_dirty(void *hp, uint8_t *out_buf, uint32_t out_cap
     k_export_dirty<<<1, 1, 0, s->stream>>>(s->dev, s->io_out, cap);
     uint32_t olen = 0;
     cudaMemcpyAsync(&olen, &s->dev->out_len, 4, cudaMemcpyDeviceToHost, s->stream);
-    cudaStreamSynchronize(s->stream);
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) return kCudaFault;
     const bool cut = (olen & kExportCut) != 0;
     olen &= ~kExportCut;
     if (olen > cap) olen = cap;
     if (olen) cudaMemcpyAsync(out_buf, s->io_out, olen, cudaMemcpyDeviceToHost, s->stream);
-    cudaStreamSynchronize(s->stream);
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) return kCudaFault;
     if (out_len) *out_len = olen;
     return cut ? 1 : 0;
 }
@@ -884,12 +888,12 @@ extern "C" int sbx_gpu_export(void *hp, uint8_t *out_buf, uint32_t out_cap, uint
     k_export_files<<<1, 1, 0, s->stream>>>(s->dev, s->io_out, cap);
     uint32_t olen = 0;
     cudaMemcpyAsync(&olen, &s->dev->out_len, 4, cudaMemcpyDeviceToHost, s->stream);
-    cudaStreamSynchronize(s->stream);
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) return kCudaFault;
     const bool cut = (olen & kExportCut) != 0;
     olen &= ~kExportCut;
     if (olen > cap) olen = cap;
     if (olen) cudaMemcpyAsync(out_buf, s->io_out, olen, cudaMemcpyDeviceToHost, s->stream);
-    cudaStreamSynchronize(s->stream);
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) return kCudaFault;
     if (out_len) *out_len = olen;
     return cut ? 1 : 0;
 }
@@ -940,12 +944,12 @@ extern "C" int sbx_cc_exec_sealed(void *hp, uint64_t seq, const uint8_t *ct_in, 
     cudaMemcpyAsync(&st, &s->dev->status_out, 4, cudaMemcpyDeviceToHost, s->stream);
     cudaMemcpyAsync(&olen, &s->dev->out_len, 4, cudaMemcpyDeviceToHost, s->stream);
     cudaMemcpyAsync(&ns, &s->dev->gpu_ns, 8, cudaMemcpyDeviceToHost, s->stream);
-    cudaStreamSynchronize(s->stream);
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) return kCudaFault;
     if (st != 0) return -(int)st;
     if (olen > ct_out_cap) return -12;
     cudaMemcpyAsync(ct_out, s->io_out, olen, cudaMemcpyDeviceToHost, s->stream);
     cudaMemcpyAsync(tag_out, s->io_out + olen, 16, cudaMemcpyDeviceToHost, s->stream);
-    cudaStreamSynchronize(s->stream);
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) return kCudaFault;
     if (ct_out_len) *ct_out_len = olen;
     if (gpu_us) *gpu_us = (double)ns / 1000.0;
     return 0;
@@ -976,12 +980,12 @@ extern "C" int sbx_cc_read_sealed(void *hp, uint64_t seq, const uint8_t *ct_in, 
     uint32_t st = 1, olen = 0;
     cudaMemcpyAsync(&st, &s->dev->status_out, 4, cudaMemcpyDeviceToHost, s->stream);
     cudaMemcpyAsync(&olen, &s->dev->out_len, 4, cudaMemcpyDeviceToHost, s->stream);
-    cudaStreamSynchronize(s->stream);
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) return kCudaFault;
     if (st != 0) return -(int)st;
     if (olen > ct_out_cap) return -12;
     cudaMemcpyAsync(ct_out, s->io_out, olen, cudaMemcpyDeviceToHost, s->stream);
     cudaMemcpyAsync(tag_out, s->io_out + olen, 16, cudaMemcpyDeviceToHost, s->stream);
-    cudaStreamSynchronize(s->stream);
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) return kCudaFault;
     if (ct_out_len) *ct_out_len = olen;
     return 0;
 }
