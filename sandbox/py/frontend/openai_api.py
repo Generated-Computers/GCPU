@@ -491,8 +491,11 @@ class ChatService:
         so = body.get("stream_options") or {}
         if not isinstance(so, dict):
             raise BadRequest("stream_options must be an object")
+        ignore_eos = body.get("ignore_eos")             # vLLM's extension: generate max_tokens whatever the model ends with
+        if ignore_eos is not None and not isinstance(ignore_eos, bool):
+            raise BadRequest("ignore_eos must be a boolean")
         return dict(ids=ids, ckpt=ckpt, max_new=min(mx, room), stop=stop, temperature=temp,
-                    top_k=top_k, top_p=top_p, seed=seed,
+                    top_k=top_k, top_p=top_p, seed=seed, ignore_eos=bool(ignore_eos),
                     thinking=self.ct.opens_thinking(ids), tools=tools or [],
                     stream=bool(body.get("stream")),
                     include_usage=bool(so.get("include_usage")))
@@ -536,7 +539,7 @@ class ChatService:
             if self.lane.error:
                 raise BadRequest("the engine stopped: %s" % self.lane.error, 503, "server_error")
             self.lane.submit(rid, p["ids"], p["max_new"], lambda recs: loop.call_soon_threadsafe(q.put_nowait, recs),
-                             self.ct.eos,
+                             [] if p.get("ignore_eos") else self.ct.eos,
                              temperature=p["temperature"], seed=p["seed"], ckpt=p.get("ckpt", 0),
                              top_k=p.get("top_k", 0), top_p=p.get("top_p", 1.0))
             self.stats["requests"] += 1
