@@ -87,6 +87,7 @@ struct Slot {
                                       //   starts with this prompt, so it resumes from there instead of the start
     uint32_t begun;                   // this turn's prefill has run a step (prefill order: never overtaken then)
     float acc;                        // speculation: running acceptance rate of this request's drafts
+    float acc_n;                      //   and the tries it stands for (at most spec_win)
     uint32_t rot;                     // hybrid: rotation of the slot's state blocks (0: vLLM's num_accepted scheme)
     uint32_t nacc;                    // hybrid + speculation: tokens accepted by the slot's last step (1 + drafts)
     uint32_t hidx;                    // EAGLE: row of the target hidden buffer holding this request's last valid
@@ -103,6 +104,8 @@ struct State {
     uint64_t iters, plan_seq;    // plan_seq: tensor-parallel plans published
     uint64_t step_id;            // model steps launched
     uint32_t dbi, dk_run;        // EAGLE: draft bucket of the step in flight, draft replays it runs
+    uint32_t skip0;              //   its first drafts come from the last step's draft-head pass (no first replay)
+    uint32_t cu_this;            //   the step in flight is a DECODE/VERIFY step of greedy rows only (b.cu_greedy)
     uint64_t req_head[GCPU_MAX_CLIENTS], tok_tail[GCPU_MAX_CLIENTS];
     uint64_t rec_since[GCPU_MAX_CLIENTS];   // globaltimer when a lane's next record was first seen incomplete
     uint32_t rows[MAXB];          // slot of each row of the step in flight
@@ -122,6 +125,7 @@ struct State {
     uint32_t gt[GCPU_MAX_GRAPHS]; // duration of each graph (ns): boot measurement, then a moving average
     uint32_t gt_dr[GCPU_MAX_GRAPHS];   // EAGLE: duration of one draft replay per draft bucket (ns), likewise
     float acc_all;                // running acceptance rate of all drafts (new requests start from it)
+    float pos_t[MAX_DRAFT], pos_a[MAX_DRAFT];   // per draft position, all requests: tries and acceptances (decayed)
     uint32_t declined;            // steps in a row that declined to speculate although drafts were available
     uint64_t stat[GCPU_NSTAT];
     // hybrid prompt cache: pages the copy kernel copies this iteration (after sched, before the model step)
@@ -203,6 +207,10 @@ struct Dev {
     uint32_t n_ck, ck_base;    // hybrid prompt cache: checkpoints; first reserved page (n_ck * nfg pages)
     uint32_t ck_tail;          // also checkpoint the end of every new prompt (GCPU_PROMPT_CACHE_TAIL=0: only `ckpt`)
     uint32_t ck_stride;        // and every ck_stride prompt tokens of a prefill (GCPU_PROMPT_CACHE_STRIDE, whole blocks; 0: off)
+    uint32_t spec_force;       // GCPU_SPEC_DEPTH=k (experiments): hybrid VERIFY steps always draft k deep where rows have room
+    uint32_t spec_req;         // scale the per-position rates by the request's own rate (GCPU_SPEC_REQ, default 1)
+    float spec_win;            // tries a request's acceptance rate stands for (GCPU_SPEC_WINDOW, default 16); 0: the old
+                               // estimate (the request's rate over ~6 tries, a^j at position j)
     uint32_t srpt;             // prefill order: least remaining prompt first (not overtaking a running prefill), aged by
                                // this many tokens per ms waited (GCPU_PREFILL_SRPT, e.g. 48); 0 (default): arrival order
     uint32_t *ck_blk;          // [n_ck, max_blocks_per_seq] the prefix KV blocks each checkpoint pins
@@ -860,6 +868,37 @@ __device__ __forceinline__ uint64_t mixed_cost(const Dev *D, const State *S, uin
     return S->gt[D->mx_graph[k]];
 }
 
+// Expected accepted drafts of a row that verifies d drafts: the sum over positions j = 1..d of the chance that the
+// first j are all accepted. Draft j is accepted (given the ones before it were) less often the deeper it is (Qwen4 MTP:
+// 0.70, 0.60, 0.57 at positions 1-3, alone and batched alike), so the chance comes from the measured rate of each
+// position over all requests (pos_a / pos_t), scaled by how this request's drafts fare against everyone's (acc /
+// acc_all, its rate over about spec_win tries: a copying request accepts far more). spec_win 0: the request's own rate
+// at every position (a^j), as before.
+// For the decode rows dec[0..n): esum[c] = n + the expected accepted drafts of all rows at cap c (a row verifies
+// min(c, its drafts) drafts), dsum[c] = their drafts, c = 1..K; room = min(room, each row's room) for hybrid models.
+// One pass with each row's fields read once (thread 0; a pass per cap with global reads cost 60 us at 64 rows).
+__device__ __noinline__ void exp_acc_rows(const Dev *D, const State *S, const uint32_t *dec, uint32_t n, uint32_t K,
+                                          const uint32_t *s_dl, float *esum, uint32_t *dsum, uint32_t &room) {
+    const uint32_t L = D->b.max_model_len;
+    float qj[MAX_DRAFT];
+    for (uint32_t j = 0; j < K; ++j) qj[j] = S->pos_a[j] / S->pos_t[j];
+    const float inv_all = D->spec_win > 0.f && S->acc_all > 0.f ? 1.f / S->acc_all : 0.f;
+    for (uint32_t c = 0; c <= K; ++c) { esum[c] = (float)n; dsum[c] = 0; }
+    for (uint32_t i = 0; i < n; ++i) {
+        const Slot &o = D->slots[dec[i]];
+        const uint32_t ri = min(o.max_new - o.gen - 1, L - o.len);
+        if (D->hybrid) room = min(room, ri);
+        const uint32_t dm = D->spec_method != GCPU_SPEC_EAGLE ? min(s_dl[dec[i]], K)
+                          : o.hstep != S->step_id || o.len < 2 ? 0u : min(K, ri);   // = dcap(row, K)
+        const float a = o.acc, m = D->spec_req ? a * inv_all : 1.f;
+        float pw = 1.f, e = 0.f;
+        for (uint32_t c = 1; c <= K; ++c) {
+            if (c <= dm) { pw *= inv_all > 0.f ? fminf(0.98f, m * qj[c - 1]) : a; e += pw; }
+            esum[c] += e; dsum[c] += min(c, dm);
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // scheduler (one block). Thread 0 makes the decisions from shared-memory copies; per-row and per-block work
 // (bookkeeping, token publishing, cache lookups, KV block moves, input-buffer writes) runs on all threads.
@@ -880,9 +919,10 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     // A row emits its sampled token; a VERIFY row (last token + d drafts) emits the target's token at each of its
     // positions up to and including the first one that differs from the draft (or ends the turn). With the
     // sampling noise keyed by position, this is exactly the output of decoding one token at a time.
-    __shared__ uint32_t s_prod[MAXB], s_fin[MAXB], s_po[MAXB + 1], s_nd, s_nacc;
+    __shared__ uint32_t s_prod[MAXB], s_fin[MAXB], s_po[MAXB + 1], s_nd, s_nacc, s_pt[8], s_pa[8], s_rlane[MAXB];
     const uint32_t nprev = S->op != OP_NONE ? S->nrows : 0;
     if (tid == 0) { s_nd = 0; s_nacc = 0; }
+    if (tid < 8) { s_pt[tid] = 0; s_pa[tid] = 0; }
     if (tid == 0 && nprev) {
         stat_add(S, GCPU_STAT_SAMPLE_NS, t_start - S->t_sample);
         uint64_t dur = S->t_sample - S->t_end;
@@ -994,8 +1034,14 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                     // tries. (accepted / drafted, as before, averages ~0.49 where the rate is 0.65 with 3 drafts, which
                     // made deeper drafts look worse than they are.)
                     const uint32_t tried = acc + (acc < nd ? 1u : 0u);
-                    sl.acc = (6.0f * sl.acc + (float)acc) / (6.0f + (float)tried);
+                    if (D->spec_win > 0.f) {                   // decayed counts, at most spec_win tries
+                        float pa = sl.acc * sl.acc_n + (float)acc, pn = sl.acc_n + (float)tried;
+                        if (pn > D->spec_win) { pa *= D->spec_win / pn; pn = D->spec_win; }
+                        sl.acc = pa / pn; sl.acc_n = pn;
+                    } else sl.acc = (6.0f * sl.acc + (float)acc) / (6.0f + (float)tried);
                     atomicAdd(&s_nd, tried); atomicAdd(&s_nacc, acc);
+                    for (uint32_t j = 0; j < tried && j < 8; ++j) atomicAdd(&s_pt[j], 1u);
+                    for (uint32_t j = 0; j < acc && j < 8; ++j) atomicAdd(&s_pa[j], 1u);
                 }
             }
             // KV is valid for the row's input tokens up to the last accepted draft (rejected drafts' entries are
@@ -1011,22 +1057,34 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 sl.hidx = S->row_qs[tid] + (sl.kv - 1 - S->row_p0[tid]);
                 sl.hstep = S->step_id;
             }
-            s_prod[tid] = ne;
+            s_prod[tid] = ne; s_rlane[tid] = sl.lane;
             s_fin[tid] = !(flags & GCPU_TOK_FINAL) ? 0u : (flags & GCPU_TOK_PARKED) ? 2u : 1u;
         }
         __syncthreads();
         if (ne) {                                              // ring order = row order, per lane
             const uint32_t lane = D->slots[s].lane;
             uint32_t pos = 0;
-            for (uint32_t j = 0; j < tid; ++j) pos += D->slots[S->rows[j]].lane == lane ? s_prod[j] : 0u;
+            for (uint32_t j = 0; j < tid; ++j) pos += s_rlane[j] == lane ? s_prod[j] : 0u;
             const uint64_t rid = D->slots[s].req_id;
             for (uint32_t e = 0; e < ne; ++e) write_tok(D, lane, S->tok_tail[lane] + pos + e, rid, eidx[e], etok[e], eflg[e]);
         }
         __syncthreads();
         if (tid == 0) {
-            for (uint32_t j = 0; j < nprev; ++j) S->tok_tail[D->slots[S->rows[j]].lane] += s_prod[j];
+            // each lane's tail once (rows of one lane are usually many: one client, one counter)
+            for (uint32_t j = 0; j < nprev; ++j) {
+                if (s_rlane[j] == NONE32) continue;
+                const uint32_t ln = s_rlane[j];
+                uint32_t add = 0;
+                for (uint32_t q = j; q < nprev; ++q) if (s_rlane[q] == ln) { add += s_prod[q]; if (q > j) s_rlane[q] = NONE32; }
+                S->tok_tail[ln] += add;
+            }
             S->op = OP_NONE;
             if (s_nd) S->acc_all = (64.0f * S->acc_all + (float)s_nacc) / (64.0f + (float)s_nd);   // same, over ~64 tries
+        }
+        if (tid < 8 && s_pt[tid]) { S->stat[GCPU_STAT_POS_TRIED + tid] += s_pt[tid]; S->stat[GCPU_STAT_POS_ACC + tid] += s_pa[tid]; }
+        if (tid < MAX_DRAFT && s_pt[tid]) {                    // the planner's per-position rates (~1-2k tries each)
+            S->pos_t[tid] += (float)s_pt[tid]; S->pos_a[tid] += (float)s_pa[tid];
+            if (S->pos_t[tid] > 2048.f) { S->pos_t[tid] *= 0.5f; S->pos_a[tid] *= 0.5f; }
         }
     }
     __syncthreads();
@@ -1189,7 +1247,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                                 sl->ckpt = ck >= BS && ck <= n ? ck : 0u;
                                 const uint32_t ce = D->ck_tail ? n / BS * BS : 0u;   // the end of the prompt
                                 sl->ckpt2 = ce >= BS && ce > sl->ckpt ? ce : 0u;
-                                sl->cancel = 0; sl->acc = S->acc_all;
+                                sl->cancel = 0; sl->acc = S->acc_all; sl->acc_n = 4.0f;
                                 S->stat[GCPU_STAT_ADMITTED]++;
                             } else S->stat[GCPU_STAT_RESUMED]++;
                             s_dst = (int)(sl - D->slots); s_off = len0;
@@ -1400,6 +1458,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         __syncthreads();
     }
     if (tid == 0) {
+        const uint64_t t_q0 = globaltimer();
         s_op = OP_NONE; s_graph = -1;
         const bool stop = *(volatile uint32_t *)&ctrl->stop != 0;
         s_stop = stop;
@@ -1457,6 +1516,10 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             return min(cap, min(o.max_new - o.gen - 1, L - o.len));
         };
         const bool eagle_ok = D->spec_method != GCPU_SPEC_EAGLE || (D->n_dr && ndec <= D->dr_size[D->n_dr - 1]);
+        // MTP: the last step was a DECODE/VERIFY step of greedy rows only, so its draft-head pass already holds every
+        // row's first draft (b.cu_tok): a VERIFY step now needs one draft replay fewer
+        const uint32_t skip0 = D->spec_method == GCPU_SPEC_EAGLE && D->b.cu_tok && S->cu_this ? 1u : 0u;
+        S->skip0 = 0;
         uint32_t n = 0, used = 0, last = NONE32, nlg = 0;   // nlg: logits rows used
         S->dk_run = 0;
         if (D->hybrid && !stop && npf > 0 && (ndec == 0 || !S->last_was_mixed)) {
@@ -1641,25 +1704,19 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                        float best = D->plan && t_dec ? (float)ndec / (float)t_dec : 0.f;
                        int best_cap = -1, best_k = 0;
                        bool any = false;
-                       // hybrid: uniform depth, every row verifies exactly cap drafts (its own, then placeholders that
-                       // are accepted only where the target predicts the same token), within every row's room
-                       uint32_t room = min(D->spec_k, (uint32_t)MAX_DRAFT);
-                       if (D->hybrid)
-                           for (uint32_t i = 0; i < ndec; ++i) {
-                               const Slot &o = D->slots[dec[i]];
-                               room = min(room, min(o.max_new - o.gen - 1, L - o.len));
-                           }
+                       // one pass over the rows: for every cap, the expected tokens (each row's own plus its expected
+                       // accepted drafts, exp_acc) and the drafts of all rows; hybrid: uniform depth, every row
+                       // verifies exactly cap drafts (its own, then placeholders that are accepted only where the
+                       // target predicts the same token), within every row's room
+                       const uint32_t K = min(D->spec_k, (uint32_t)MAX_DRAFT);
+                       float esum[MAX_DRAFT + 1];
+                       uint32_t dsum[MAX_DRAFT + 1];
+                       uint32_t room = K;
+                       exp_acc_rows(D, S, dec, ndec, K, s_dl, esum, dsum, room);
                        for (uint32_t cap = room; D->hybrid && cap >= 1; --cap) {
-                           float e_ver = (float)ndec;
-                           bool real = false;
-                           for (uint32_t i = 0; i < ndec; ++i) {
-                               const uint32_t d = dcap(dec[i], cap);
-                               const float a = D->slots[dec[i]].acc;
-                               float pw = 1.f;
-                               for (uint32_t q = 0; q < d; ++q) { pw *= a; e_ver += pw; }
-                               real |= d > 0;
-                           }
-                           if (!real) break;                      // no drafts at all (none at smaller caps either)
+                           if (D->spec_force && cap > D->spec_force) continue;
+                           const float e_ver = esum[cap];
+                           if (!dsum[cap]) break;                 // no drafts at all (none at smaller caps either)
                            any = true;
                            int k = -1;
                            for (uint32_t j = 0; j < D->n_ver; ++j)
@@ -1669,23 +1726,17 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                            if (D->spec_method == GCPU_SPEC_EAGLE) {    // plus `cap` draft replays
                                uint32_t g = 0;
                                while (D->dr_size[g] < ndec) ++g;
-                               t_ver += (uint64_t)cap * S->gt_dr[g];
+                               t_ver += (uint64_t)(cap - skip0) * S->gt_dr[g];
                            }
                            const float rate = D->plan && t_ver ? e_ver / (float)t_ver : e_ver;
-                           if (rate > best || (best_cap < 0 && S->declined >= 16)) {
+                           if (rate > best || (best_cap < 0 && S->declined >= 16) || D->spec_force) {
                                best = rate; best_cap = (int)cap; best_k = k;
+                               if (D->spec_force) break;
                            }
                        }
-                       for (uint32_t cap = min(D->spec_k, (uint32_t)MAX_DRAFT); !D->hybrid && cap >= 1; --cap) {
-                           uint32_t tok = ndec;
-                           float e_ver = (float)ndec;          // the target's own token per row, plus accepted drafts
-                           for (uint32_t i = 0; i < ndec; ++i) {
-                               const uint32_t d = dcap(dec[i], cap);
-                               const float a = D->slots[dec[i]].acc;
-                               float pw = 1.f;
-                               for (uint32_t q = 0; q < d; ++q) { pw *= a; e_ver += pw; }
-                               tok += d;
-                           }
+                       for (uint32_t cap = K; !D->hybrid && cap >= 1; --cap) {
+                           const uint32_t tok = ndec + dsum[cap];
+                           const float e_ver = esum[cap];      // the target's own token per row, plus accepted drafts
                            if (tok == ndec) break;                // no drafts at all
                            any = true;
                            if (tok > Tv) continue;
@@ -1695,7 +1746,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                            if (D->spec_method == GCPU_SPEC_EAGLE) {    // plus `cap` draft replays
                                uint32_t g = 0;
                                while (D->dr_size[g] < ndec) ++g;
-                               t_ver += (uint64_t)cap * S->gt_dr[g];
+                               t_ver += (uint64_t)(cap - skip0) * S->gt_dr[g];
                            }
                            const float rate = D->plan && t_ver ? e_ver / (float)t_ver : e_ver;
                            if (rate > best || (best_cap < 0 && S->declined >= 16)) {
@@ -1742,7 +1793,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             if (D->spec_method == GCPU_SPEC_EAGLE) {           // draft replays before the step: bucket for the rows
                 uint32_t g = 0;
                 while (D->dr_size[g] < n) ++g;
-                S->dbi = g; S->dk_run = dmax;
+                S->dbi = g; S->skip0 = skip0 && dmax; S->dk_run = dmax - S->skip0;
             }
             s_op = OP_VERIFY; s_graph = D->ver_graph[k]; s_size = D->ver_size[k]; s_rows = D->ver_rows[k];
             S->nlog = used;
@@ -1769,8 +1820,10 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         if (s_op == OP_NONE) S->dk_run = 0;
         if (s_op != OP_NONE) S->step_id++;
         S->op = s_op; S->graph = s_graph; S->nrows = n; S->ntok = used;
+        if (s_op != OP_NONE) S->stat[GCPU_STAT_PH_DECIDE_NS] += globaltimer() - t_q0;
     }
     __syncthreads();
+    const uint64_t t_s0 = globaltimer();
     if (D->sel.on) {
         if (tid == 0)
             cudaGraphSetConditional(D->sel.h, s_graph >= 0 && (uint32_t)s_graph < D->b.n_graphs ? D->sel.br[s_graph] : D->sel.n);
@@ -1787,6 +1840,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         }
     }
     if (tid == 0) cudaGraphSetConditional(D->loop_h, s_stop || D->b.debug_step ? 0u : 1u);
+    if (tid == 0 && s_op != OP_NONE) S->stat[GCPU_STAT_PH_SEL_NS] += globaltimer() - t_s0;
     __syncthreads();
     const uint64_t t_ph3 = globaltimer();
 
@@ -1802,6 +1856,11 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             if (r < n) { s_rs[r] = S->rows[r]; s_p0[r] = S->row_p0[r]; s_nb[r] = D->slots[S->rows[r]].nblocks; }
         }
         __syncthreads();
+        if (tid == 0 && b.cu_tok) {                            // this step's draft-head pass can give first drafts
+            uint32_t g = s_op == OP_VERIFY || s_op == OP_DECODE ? 1u : 0u;
+            for (uint32_t r = 0; g && r < n; ++r) g = S->row_sample[r] && D->slots[s_rs[r]].temperature == 0.f;
+            S->cu_this = g; *b.cu_greedy = g;
+        }
         const bool hyb = D->hybrid != 0;
         int32_t *ids32 = (int32_t *)b.input_ids;
         for (uint32_t t = tid; t < used; t += blockDim.x) {
@@ -1867,15 +1926,18 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         if (verify) for (uint32_t j = tid; j < size; j += blockDim.x) b.logits_idx[j] = j;   // every token's logits
         if (S->dk_run && D->spec_method == GCPU_SPEC_EAGLE) {  // draft state: replay 0 redoes the last valid position
             const uint32_t B = D->dr_size[S->dbi];             // with its real next token, then one draft per replay
+            // skip0: the first draft is cu_tok at the last valid position, so replays start one position later with
+            // it as input and the head's hidden state there (d_first 2), writing drafts 2.. (d_step 1)
+            const uint32_t k0 = S->skip0;
             for (uint32_t r = tid; r < B; r += blockDim.x) {
                 const bool real = r < n && S->row_d[r] > 0;
                 const Slot &sl = D->slots[real ? s_rs[r] : 0];
-                b.d_ids[r] = real ? (int64_t)D->hist[(size_t)s_rs[r] * L + sl.len - 1] : 0;
-                b.d_pos[r] = real ? (int64_t)sl.len - 2 : 0;
+                b.d_ids[r] = real && !k0 ? (int64_t)D->hist[(size_t)s_rs[r] * L + sl.len - 1] : 0;
+                b.d_pos[r] = real ? (int64_t)sl.len - 2 + k0 : 0;
                 b.d_lim[r] = real ? (int64_t)sl.len - 2 + S->row_d[r] : 0;     // else: KV writes go to the trash block
                 b.d_gidx[r] = real ? (int64_t)sl.hidx : 0;
             }
-            if (tid == 0) { *b.d_first = 1; *b.d_step = 0; }
+            if (tid == 0) { *b.d_first = 1 + k0; *b.d_step = k0; }
         }
         for (uint32_t r = tid; r < n; r += blockDim.x) {        // sampling parameters of the rows' logits rows
             const Slot &sl = D->slots[s_rs[r]];
@@ -2164,13 +2226,13 @@ __global__ void __launch_bounds__(FOLLOW_THREADS) follow_kernel(const FDev *__re
 // the history, where bookkeeping compares them with the target's tokens
 __global__ void fill_kernel(const Dev *__restrict__ D) {
     State *S = D->st;
-    if (S->op == OP_NONE || S->dk_run == 0) return;
+    if (S->op == OP_NONE || (S->dk_run == 0 && !S->skip0)) return;
     if (threadIdx.x == 0) S->t_fill = globaltimer();
     const uint32_t L = D->b.max_model_len, R = D->b.draft_rows;
     for (uint32_t r = threadIdx.x; r < S->nrows; r += blockDim.x) {
         const uint32_t s = S->rows[r], d = S->row_d[r], q = S->row_qs[r], len = D->slots[s].len;
         for (uint32_t j = 0; j < d; ++j) {
-            const int64_t v = D->b.d_drafts[(size_t)j * R + r];
+            const int64_t v = j == 0 && S->skip0 ? D->b.cu_tok[D->slots[s].hidx] : D->b.d_drafts[(size_t)j * R + r];
             if (D->b.ids_i32) ((int32_t *)D->b.input_ids)[q + 1 + j] = (int32_t)v; else D->b.input_ids[q + 1 + j] = v;
             D->hist[(size_t)s * L + len + j] = (uint32_t)v;
         }
@@ -2726,6 +2788,9 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     }
     { const char *ct = getenv("GCPU_PROMPT_CACHE_TAIL"); d.ck_tail = d.n_ck && !(ct && ct[0] == '0') ? 1u : 0u; }
     { const char *sp = getenv("GCPU_PREFILL_SRPT"); d.srpt = sp && *sp ? (uint32_t)atoi(sp) : 0u; }
+    { const char *sf = getenv("GCPU_SPEC_DEPTH"); d.spec_force = sf && *sf ? (uint32_t)atoi(sf) : 0u; }
+    { const char *sr = getenv("GCPU_SPEC_REQ"); d.spec_req = sr && *sr ? (uint32_t)atoi(sr) : 1u; }
+    { const char *sw = getenv("GCPU_SPEC_WINDOW"); d.spec_win = sw && *sw ? (float)atof(sw) : 16.0f; }
     {   // a later prompt that departs from this one before its end resumes from the last stride point before that
         const char *cs = getenv("GCPU_PROMPT_CACHE_STRIDE");
         const uint32_t v = cs && *cs ? (uint32_t)atoi(cs) : 16384u;
@@ -2765,6 +2830,7 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     const uint64_t scr = std::max<uint64_t>(MB, b.max_tokens / b.block_size + MAXB + 1);
     TRY(cudaMalloc(&d.scr64, 8ull * scr)); TRY(cudaMalloc(&d.scr32, 4ull * scr));
     State st{}; st.kv_top = nfree; st.acc_all = 0.6f;
+    for (uint32_t j = 0; j < MAX_DRAFT; ++j) { st.pos_t[j] = 8.0f; st.pos_a[j] = 4.8f; }
     d.plan = 1;
     for (uint32_t g = 0; g < b.n_graphs; ++g) { st.gt[g] = b.graph_ns[g]; if (!b.graph_ns[g]) d.plan = 0; }
     for (uint32_t i = 0; i < d.n_dr; ++i) st.gt_dr[i] = b.graph_ns[d.dr_graph[i]];

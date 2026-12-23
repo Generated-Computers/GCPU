@@ -49,7 +49,7 @@ class GcpuBoot(ctypes.Structure):
                 ("d_ids", VP), ("d_pos", VP), ("d_lim", VP), ("d_gidx", VP), ("d_first", VP), ("d_step", VP),
                 ("d_drafts", VP),
                 ("fg_bt", VP * 64), ("sm_base", VP), ("ngram_ctx", VP), ("is_padding", VP), ("nacc", VP),
-                ("kv_pool", VP), ("kv_page_bytes", ctypes.c_uint64)]
+                ("kv_pool", VP), ("kv_page_bytes", ctypes.c_uint64), ("cu_tok", VP), ("cu_greedy", VP)]
 
 
 def _graph_fields(b, abi, graphs):
@@ -80,6 +80,8 @@ def _graph_fields(b, abi, graphs):
         for k in ("d_ids", "d_pos", "d_lim", "d_gidx", "d_first", "d_step", "d_drafts"):
             setattr(b, k, abi[k])
         b.draft_rows, b.spec_k, b.spec_method = abi["d_rows"], abi["d_k"], 2
+        if abi.get("cu_tok"):                            # first drafts from the step's own draft-head pass
+            b.cu_tok, b.cu_greedy = abi["cu_tok"], abi["cu_greedy"]
 
 
 class Engine:

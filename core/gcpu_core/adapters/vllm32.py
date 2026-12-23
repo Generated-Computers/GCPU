@@ -400,9 +400,21 @@ class VLLM32Adapter:
             if self.mtp:
                 # MTP catch-up: the draft layer's KV for every token of the step, from the target's multi-stream
                 # hidden states and the next token in the row (a row's last token gets its real next token in
-                # the first draft replay of the next VERIFY step, which redoes that position)
+                # the first draft replay of the next VERIFY step, which redoes that position; with greedy rows only,
+                # the target's own greedy tokens make this pass right everywhere, and the replay is skipped)
                 self.d_chid[:size].copy_(mr.model.get_mtp_target_hidden_states()[:size])
-                self.draft(input_ids=torch.roll(ids, -1), positions=inputs["positions"], hidden_states=self.d_chid[:size])
+                nxt = torch.roll(ids, -1)
+                cu = self.skip0 and kind in (GRAPH_DECODE, GRAPH_VERIFY) and nlog == size
+                if cu:
+                    # greedy rows only (cu_greedy): a token's successor is the target's greedy token after it, which
+                    # is the next input where drafts were accepted and the row's next token after its last valid
+                    # position, so the head's output there is the next step's first draft (no replay for it)
+                    nxt = torch.where(self.cu_greedy > 0, lg.argmax(dim=-1).to(nxt.dtype), nxt)
+                out = self.draft(input_ids=nxt, positions=inputs["positions"], hidden_states=self.d_chid[:size])
+                if cu:
+                    hn, hmulti = out if isinstance(out, tuple) else (out, out)
+                    self.cu_hid[:size].copy_(hmulti)
+                    self.cu_tok[:size].copy_(self._draft_argmax(hn))
 
     def dummy(self, kind, size, rows):
         """Harmless inputs for warm-up, capture and timing: padding everywhere (null block, PAD slots)."""
@@ -508,8 +520,22 @@ class VLLM32Adapter:
         self.d_pad = torch.ones(R, dtype=torch.bool, device=dev)
         self.d_pos3 = z(3, R)
         self._dmeta = {}
+        # first drafts from the step's own draft-head pass (abi.h cu_tok): the head's greedy token and hidden state at
+        # every step token; GCPU_DRAFT_SKIP0=0: every VERIFY step replays the head for its first draft as well
+        self.skip0 = self.tp == 1 and os.environ.get("GCPU_DRAFT_SKIP0", "1") != "0"
+        if self.skip0:
+            self.cu_tok, self.cu_hid, self.cu_greedy = z(T), z(T, hc * H, d=dt), z(1)
+        # the draft's greedy token from an FP8 copy of its LM head (draft_head.py); GCPU_DRAFT_FP8=0: the bf16 head
+        self.draft_fp8 = None
+        w = getattr(getattr(self.draft, "lm_head", None), "weight", None)
+        if (self.tp == 1 and os.environ.get("GCPU_DRAFT_FP8", "1") != "0" and w is not None
+                and w.dtype in (torch.bfloat16, torch.float16) and w.dim() == 2 and w.shape[1] % 128 == 0):
+            from .draft_head import FP8DraftHead
+            self.draft_fp8 = FP8DraftHead(w, self.vocab)
 
     def _draft_argmax(self, hn):
+        if self.draft_fp8 is not None:
+            return self.draft_fp8(hn)
         lm = self.draft.lm_head
         if self.tp == 1:
             return self.draft.compute_logits(hn)[:, :self.vocab].argmax(dim=-1)
@@ -552,12 +578,18 @@ class VLLM32Adapter:
         if mr.model_state.rope_state is not None:
             self.d_pos3[:, :B].copy_(pos.unsqueeze(0).expand(3, B))
             positions = self.d_pos3[:, :B]
-        hin = torch.where(self.d_first.view(1, 1) > 0, self.d_chid[self.d_gidx[:B]], self.d_hid[:B])
+        gi = self.d_gidx[:B]
+        hin = torch.where(self.d_first.view(1, 1) == 1, self.d_chid[gi], self.d_hid[:B])
+        ids = self.d_ids[:B]
+        if self.skip0:                                    # d_first 2: start from the step's own head pass
+            first2 = self.d_first.view(1, 1) == 2
+            hin = torch.where(first2, self.cu_hid[gi], hin)
+            ids = torch.where(first2.view(1), self.cu_tok[gi], ids)
         with set_forward_context(md, self.cfg, num_tokens=B, cudagraph_runtime_mode=CUDAGraphMode.NONE,
                                  batch_descriptor=BatchDescriptor(num_tokens=B),
                                  slot_mapping=build_slot_mappings_by_layer(self.d_sm[:, :B], mr.kv_cache_config),
                                  is_padding=self.d_pad[:B]):
-            out = self.draft(input_ids=self.d_ids[:B], positions=positions, hidden_states=hin)
+            out = self.draft(input_ids=ids, positions=positions, hidden_states=hin)
         hn, hmulti = out if isinstance(out, tuple) else (out, out)
         tok = self._draft_argmax(hn)
         self.d_drafts[:, :B].index_copy_(0, self.d_step % self.spec_k, tok.unsqueeze(0))
@@ -693,4 +725,5 @@ class VLLM32Adapter:
             n_groups=G, **self._kv_pool(),
             **(dict(d_ids=self.d_ids.data_ptr(), d_pos=self.d_pos.data_ptr(), d_lim=self.d_lim.data_ptr(),
                     d_gidx=self.d_gidx.data_ptr(), d_first=self.d_first.data_ptr(), d_step=self.d_step.data_ptr(),
-                    d_drafts=self.d_drafts.data_ptr(), d_rows=self.max_rows, d_k=self.spec_k) if self.mtp else {}))
+                    d_drafts=self.d_drafts.data_ptr(), d_rows=self.max_rows, d_k=self.spec_k) if self.mtp else {}),
+            **(dict(cu_tok=self.cu_tok.data_ptr(), cu_greedy=self.cu_greedy.data_ptr()) if self.mtp and self.skip0 else {}))
