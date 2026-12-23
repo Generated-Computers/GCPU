@@ -57,7 +57,7 @@ def norm(t):
 
 def host_run(cmds, host_py):
     """The oracle: each command with bash and a native CPython 3.12 (as python3) on a host copy of the workspace."""
-    d = tempfile.mkdtemp(prefix="agentd_py_")
+    d = os.path.realpath(tempfile.mkdtemp(prefix="agentd_py_"))   # (the child's getcwd() is the real path)
     ws = os.path.join(d, "workspace")
     os.makedirs(ws)
     for p, b in REPO.items():
