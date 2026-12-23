@@ -1420,7 +1420,7 @@ SBX_HD static SBX_NOINLINE int mk_shell(Mk *M, const uint8_t *cmd, uint32_t n, S
     SbxSh *S = (SbxSh *)sbx_alloc(A, sizeof(SbxSh));
     if (!S) { M->why = "make: out of memory"; return SBX_UNSUPPORTED; }
     for (uint32_t b = 0; b < sizeof(SbxSh); b++) ((uint8_t *)S)[b] = 0;
-    S->C = C; S->gpu_only = P->gpu_only; S->stack_room = mk_room(P); S->sp0 = P->sp0; S->dl = P->dl; S->stop = P->stop;
+    S->C = C; S->gpu_only = P->gpu_only; S->host_ok = P->host_ok; S->stack_room = mk_room(P); S->sp0 = P->sp0; S->dl = P->dl; S->stop = P->stop;
     for (uint32_t k = 0; k < M->ncwd; k++) S->cwd[k] = M->cwd[k];
     S->ncwd = M->ncwd;
     S->heap = (uint8_t *)sbx_alloc(A, SH_HEAP); S->heap_n = 0; S->heap_cap = SH_HEAP;

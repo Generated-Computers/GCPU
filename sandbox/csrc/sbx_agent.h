@@ -414,7 +414,7 @@ SBX_HD static SBX_NOINLINE SbxCallResult sbx_run_call(SbxCtx *C, SbxSh *sh, cons
         // 1) the GPU shell, exact or nothing (it rolls the workspace back itself when it declines)
         SbxMark M;
         if (sbx_vfs_mark(C->V, C->A, &M)) {
-            sh->C = C; sh->ncwd = 0; sh->gpu_only = P.gpu_only != 0;
+            sh->C = C; sh->ncwd = 0; sh->gpu_only = P.gpu_only != 0; sh->host_ok = !P.gpu_only && P.jail;
 #if defined(SBX_AGENT_STACK_ROOM) && defined(__CUDA_ARCH__)
             sh->stack_room = SBX_AGENT_STACK_ROOM;   // agentd: from its stack limit and kernel chain (0: SBX_SH_STACK)
 #endif

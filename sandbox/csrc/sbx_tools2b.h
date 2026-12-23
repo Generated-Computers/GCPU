@@ -675,7 +675,7 @@ SBX_HD static SBX_NOINLINE int bi_subsh_c(SbxSh *P, int argc, SbxArg *av, SbxIO 
     SbxSh *S = (SbxSh *)sbx_alloc(A, sizeof(SbxSh));
     if (!S) { P->why = "out of memory"; return SBX_UNSUPPORTED; }
     for (uint32_t b = 0; b < sizeof(SbxSh); b++) ((uint8_t *)S)[b] = 0;
-    S->C = C; S->gpu_only = P->gpu_only; S->stack_room = P->stack_room; S->sp0 = P->sp0; S->net = P->net; S->dl = P->dl; S->stop = P->stop;
+    S->C = C; S->gpu_only = P->gpu_only; S->host_ok = P->host_ok; S->stack_room = P->stack_room; S->sp0 = P->sp0; S->net = P->net; S->dl = P->dl; S->stop = P->stop;
     for (uint32_t k = 0; k < P->ncwd; k++) S->cwd[k] = P->cwd[k];
     S->ncwd = P->ncwd;
     S->heap = (uint8_t *)sbx_alloc(A, SH_HEAP); S->heap_n = 0; S->heap_cap = SH_HEAP;

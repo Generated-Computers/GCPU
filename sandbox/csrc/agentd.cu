@@ -282,6 +282,12 @@ static_assert(sizeof(rv::lx::WsVfs) == sizeof(SbxVfs) && offsetof(rv::lx::WsVfs,
 static_assert(rv::lx::WS_TMP_MARK == SBX_TMP_MARK && rv::lx::WS_DIR == SBX_I_DIR && rv::lx::WS_DEAD == SBX_I_DEAD, "workspace flags");
 
 __device__ PyCtl *g_py;            // set by agentd_prepare when python3 is installed (AGENTD_PYTHON)
+// Where the agent may run commands on the host (S->host_ok), a python3 call that is still running on the GPU after this
+// long ends there and the whole command goes to the host jail instead: the shell declines it and the workspace is rolled
+// back, so it runs there once, from the start. One GPU thread runs Python hundreds of times slower than a CPU core, so a
+// short call is best kept on the GPU (no round trip) and a long one on the host. Also when every python3 slot is busy.
+// AGENTD_PY_SPILL_MS (default 150); 0: python3 calls never leave the GPU.
+__device__ uint64_t g_py_spill_ns;
 __device__ AgdCtrl *g_agd_ctl;     // device view of the host-mapped control page (the worker mirror)
 __device__ uint32_t g_py_abandon[256];   // pyvm slots whose caller gave up (wall-clock deadline): recycled once DONE
 __device__ __forceinline__ void agd_wmon(uint32_t kind, uint32_t aux, bool start) {
@@ -410,7 +416,9 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     if (!sh_flush_all(S)) return SBX_UNSUPPORTED;    // earlier redirections reach the files first
     const bool is_mps = c->magic == PY_MPS_MAGIC;
     const uint64_t dl = S->dl;                       // the command's time limit: the tool call's, or a `timeout`'s
+    const uint64_t spill = S->host_ok ? g_py_spill_ns : 0ull;
     auto gone = [&]() -> bool { return is_mps && VU32(c->NPY_MPS_GONE); };
+    auto to_host = [&]() -> int { S->why = "python3 (long-running: moved to the host)"; S->why_arg = av[0]; return SBX_UNSUPPORTED; };
     PyJob *J = nullptr;
     for (;;) {                                       // a free job slot
         if (gone()) { S->why = "python3 (it could not be restarted)"; return SBX_UNSUPPORTED; }
@@ -419,6 +427,8 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
             else if (k < 256 && VU32(g_py_abandon[k]) && VU32(c->jobs[k].state) == PJ_DONE &&
                      cas_acq(&c->jobs[k].state, PJ_DONE, PJ_SETUP) == PJ_DONE) { VU32(g_py_abandon[k]) = 0; J = &c->jobs[k]; }
         if (J) break;
+        if (spill) return to_host();                 // every slot is busy: the host runs it now
+
         if (sh_late(S)) {
             if (agd_call_expired()) { sb_s(io->err, "python3: killed: no free python3 slot within the tool call's time limit\n"); S->said = true; }
             return 137;
@@ -478,16 +488,21 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
     J->io.seed = atomicAdd(&c->seq, 1u) + 1;
     J->budget = c->budget; J->end = 0;
     J->t_post = agd_now_ns();
+    uint64_t pdl = dl;                               // this run's end: the command's time limit, or the spill time if sooner
+    bool spilling = false;
+    if (spill && (!dl || J->t_post + spill < dl)) { pdl = J->t_post + spill; spilling = true; }
     bool cut = false;                                // the time limit comes before the instruction budget (6 per us)
-    if (dl) {
-        const uint64_t b = dl > J->t_post ? (dl - J->t_post) / 1000ull * 6ull : 0ull;
+    if (pdl) {
+        const uint64_t b = pdl > J->t_post ? (pdl - J->t_post) / 1000ull * 6ull : 0ull;
         if (b < J->budget) { J->budget = b ? b : 1; cut = true; }
     }
-    if (is_mps) { J->t_end = dl; J->pad = 0; }       // the sidecar ends the call at dl (npyvm_mps.cu)
+    if (is_mps) { J->t_end = pdl; J->pad = 0; }      // the sidecar ends the call at pdl (npyvm_mps.cu)
     if (is_mps) { __threadfence_system(); st_rel_sys(&J->state, PJ_RUN); }
     else { __threadfence(); st_rel(&J->state, PJ_RUN); }
     agd_wmon(AGW_PY, slot, false);
-    uint64_t end_at = dl;
+    uint64_t end_at = pdl;
+    // spill time, the call not cancelled and its own time not up: the host runs the whole command
+    auto spilled = [&]() -> bool { return spilling && !sh_stopped(S) && !gone() && !(dl && agd_now_ns() >= dl); };
     for (uint32_t spin = 0; (is_mps ? ld_acq_sys(&J->state) : ld_acq(&J->state)) != PJ_DONE; spin++) {
         __nanosleep(5000);
         if (sh_stopped(S) && (!end_at || end_at > agd_now_ns())) {   // the task was cancelled: end the call now
@@ -501,6 +516,7 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         if ((end_at && t > end_at && (t > end_at + (is_mps ? 5000000000ull : 1000000000ull) || (is_mps && !VU32(J->pad)))) || gone()) {
             if (slot < 256) { VU32(g_py_abandon[slot]) = 1; g_py_ws_tag[slot].v = nullptr; }
             __threadfence();
+            if (spilled()) { agd_wmon(AGW_JOB, 0, false); return to_host(); }
             if (gone()) sb_s(io->err, "python3: killed: python3 could not be restarted on this GPU system\n");
             else if (!sh_stopped(S) && agd_call_expired()) { sb_s(io->err, "python3: " SH_KILLED_MSG); S->said = true; }
             agd_wmon(AGW_JOB, 0, false);
@@ -508,6 +524,12 @@ __device__ __noinline__ int agd_py_run(SbxSh *S, int argc, SbxArg *av, SbxIO *io
         }
     }
     agd_wmon(AGW_JOB, 0, false);
+    if (J->end == PY_BUDGET && cut && spilled()) {   // spill time: nothing of this run is kept (the sidecar's copy of the
+        if (slot < 256) g_py_ws_tag[slot].v = nullptr;   // workspace may have its writes: not reusable), the host runs it
+        if (is_mps) { __threadfence_system(); st_rel_sys(&J->state, PJ_FREE); }
+        else { __threadfence(); st_rel(&J->state, PJ_FREE); }
+        return to_host();
+    }
     // outputs (what one process would have written; beyond 1 MiB per stream it is cut)
     const uint32_t ocap = c->ocap;
     sb_put(io->out, J->obuf[0], J->io.on[0] < ocap ? J->io.on[0] : ocap);
@@ -1629,6 +1651,9 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
         void *py = pyvm_prepare(slots, pb ? (uint64_t)atoll(pb) : 400000000ull);
         HCK(cudaMemcpyToSymbol(g_py, &py, sizeof(py)));
         if (py) pyvm_set_stop(&dD->stop);
+        const char *sp = getenv("AGENTD_PY_SPILL_MS");
+        const uint64_t spill = (sp && *sp ? (uint64_t)atoll(sp) : 150ull) * 1000000ull;
+        HCK(cudaMemcpyToSymbol(g_py_spill_ns, &spill, sizeof(spill)));
     }
     {   // the C toolchain on the GPU (cvm.h): AGENTD_CC_FS = its /usr image (tcc, musl); AGENTD_CC_SLOTS jobs at once
         // (default: the worker count); AGENTD_CC_BUDGET instructions per job. Without cvm.o linked: none.
