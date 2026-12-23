@@ -86,10 +86,14 @@ def run_gcpu(a, tok, eos):
         batch.last = {k: st1[k] - st0[k] for k in ("decode_steps", "mixed_steps", "verify_steps", "draft_tokens",
                                                    "accepted_tokens", "iters", "idle_iters", "verify_cap_sum", "verify_room_clamps",
                                                    "verify_nodraft_rows") if k in st1}
+        if "pos_tried_0" in st1:                       # per draft position: accepted / tried (given the ones before)
+            batch.last["pos_rate"] = [round((st1["pos_acc_%d" % j] - st0["pos_acc_%d" % j]) /
+                                            max(1, st1["pos_tried_%d" % j] - st0["pos_tried_%d" % j]), 3) for j in range(a.mtp)]
+            batch.last["pos_tried"] = [st1["pos_tried_%d" % j] - st0["pos_tried_%d" % j] for j in range(a.mtp)]
         if os.environ.get("TPS_TIMES"):                # the loop's own timers, per step (microseconds)
             n = max(1, sum(batch.last.get(k, 0) for k in ("decode_steps", "mixed_steps", "verify_steps")))
             for k in ("sched_busy_ns", "step_ns", "draft_ns", "sample_ns", "ph_book_ns", "ph_admit_ns", "ph_choose_ns",
-                      "ph_write_ns", "ph_cache_ns"):
+                      "ph_write_ns", "ph_cache_ns", "ph_decide_ns", "ph_sel_ns"):
                 if k in st1:
                     batch.last[k.replace("_ns", "_us")] = round((st1[k] - st0[k]) / n / 1000, 1)
         return t0, live
@@ -143,14 +147,30 @@ def measure(a, tok, batch):
     batch(prompts(tok, max(a.batches), offset=17))            # warm-up (other topics order)
     res = []
     for B in a.batches:
-        t0, live = batch(prompts(tok, B))
-        t_end = max(v[2] for v in live.values())
-        ntok = sum(v[0] for v in live.values())
-        firsts = [v[1] - t0 for v in live.values() if v[1] is not None]
-        r = dict(batch=B, tok_s=round(ntok / (t_end - t0), 1), tokens=ntok, mean_tokens=round(ntok / B, 1),
-                 wall_s=round(t_end - t0, 3), ttft_ms_max=round(1000 * max(firsts), 1) if firsts else None)
-        if getattr(batch, "last", None):
-            r["engine"] = batch.last
+        # rounds of different prompts (round k: topics k*B..): one prompt's speed depends on how well its text is
+        # drafted, and a different draft depth changes the numerics and so the text; more prompts, less noise
+        R = a.rounds or max(2, 16 // B)
+        ntok = wall = 0; firsts = []; eng = {}
+        for k in range(R):
+            t0, live = batch(prompts(tok, B, offset=k * B))
+            t_end = max(v[2] for v in live.values())
+            ntok += sum(v[0] for v in live.values()); wall += t_end - t0
+            firsts += [v[1] - t0 for v in live.values() if v[1] is not None]
+            for key, v in (getattr(batch, "last", None) or {}).items():   # counters summed; per-step times averaged
+                if isinstance(v, (int, float)):
+                    eng[key] = eng.get(key, 0) + (v / R if key.endswith("_us") else v)
+                elif key == "pos_tried" or key == "pos_rate":
+                    eng.setdefault(key, []).append(v)
+        if "pos_tried" in eng:
+            # per draft position over all rounds: accepted / tried
+            tr = [sum(x[j] for x in eng["pos_tried"]) for j in range(len(eng["pos_tried"][0]))]
+            ac = [sum(t * q for t, q in zip((x[j] for x in eng["pos_tried"]), (y[j] for y in eng["pos_rate"])))
+                  for j in range(len(tr))]
+            eng["pos_rate"] = [round(c / max(1, t), 3) for c, t in zip(ac, tr)]; eng["pos_tried"] = tr
+        r = dict(batch=B, rounds=R, tok_s=round(ntok / wall, 1), tokens=ntok, mean_tokens=round(ntok / (B * R), 1),
+                 wall_s=round(wall, 3), ttft_ms_max=round(1000 * max(firsts), 1) if firsts else None)
+        if eng:
+            r["engine"] = {k: (round(v, 1) if isinstance(v, float) else v) for k, v in eng.items()}
         print(json.dumps(r), flush=True)
         res.append(r)
     return res
@@ -165,6 +185,7 @@ def main():
     ap.add_argument("--batches", default="1,8,32,64")
     ap.add_argument("--max-new", type=int, default=512)
     ap.add_argument("--mtp", type=int, default=3)
+    ap.add_argument("--rounds", type=int, default=0, help="rounds of different prompts per batch size (0: max(2, 16 // B))")
     ap.add_argument("--adapter", default="vllm32")
     ap.add_argument("--gpu-mem", type=float, default=0.85)
     ap.add_argument("--boot-extra", default="")
