@@ -11,11 +11,24 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <cuda.h>
 #include "vm.h"
 #include "jit.h"
 #include "linux.h"
 
 using namespace rv;
+
+// Target of `rvvm jitc`: the GPU that will load the cubin (device 0 of CUDA_VISIBLE_DEVICES), sm_80 without one.
+// A cubin only loads on its own major architecture (sm_80 code does not run on Blackwell), so --arch must match.
+static std::string default_jit_arch() {
+    CUdevice d;
+    int major = 0, minor = 0;
+    if (cuInit(0) == CUDA_SUCCESS && cuDeviceGet(&d, 0) == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, d) == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, d) == CUDA_SUCCESS && major > 0)
+        return "sm_" + std::to_string(major) + std::to_string(minor);
+    return "sm_80";
+}
 
 static const char* kOpNames[] = {
     "nop", "li", "addi", "slti", "sltiu", "xori", "ori", "andi", "slli", "srli", "srai",
@@ -100,10 +113,10 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        if (cmd == "jitc") {  // rvvm jitc prog.elf [--jit-profile F] [--jit-cover C] [--jit-max N] [--ram S] [--harts N] [-o src.cu]
+        if (cmd == "jitc") {  // rvvm jitc prog.elf [--jit-profile F] [--jit-cover C] [--jit-max N] [--ram S] [--harts N] [--arch sm_XX] [-o src.cu]
             GpuOptions o;
             uint32_t ram = 256u << 20, harts = 1;
-            std::string pin, outf, cubin_out;
+            std::string pin, outf, cubin_out, arch;
             bool pyvm = false;
             for (int i = 3; i < argc; i++) if (std::string(argv[i]) == "--pyvm") pyvm = true;
             Snapshot snap;
@@ -121,6 +134,7 @@ int main(int argc, char** argv) {
                 else if (a == "--jit-mode") o.jit_mode = atoi(next());
                 else if (a == "-o") outf = next();
                 else if (a == "--cubin-out") cubin_out = next();
+                else if (a == "--arch") arch = next();
                 else if (a == "--pyvm") {}
                 else throw std::runtime_error("unknown option " + a);
             }
@@ -139,7 +153,8 @@ int main(int argc, char** argv) {
             double t1 = now_sec();
             if (!outf.empty()) { std::ofstream f(outf); f << src; }
             bool cached = false;
-            std::string cubin = jit_compile(src, "--gpu-architecture=sm_80", &cached);
+            if (arch.empty()) arch = default_jit_arch();
+            std::string cubin = jit_compile(src, "--gpu-architecture=" + arch, &cached);
             double t2 = now_sec();
             if (!cubin_out.empty()) { std::ofstream f(cubin_out, std::ios::binary); f.write(cubin.data(), cubin.size()); }
             printf("{\"blocks\":%u,\"src_bytes\":%zu,\"translate_s\":%.3f,\"nvrtc_s\":%.3f,\"cached\":%d,\"cubin_bytes\":%zu}\n", nb,
