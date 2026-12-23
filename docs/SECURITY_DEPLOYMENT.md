@@ -72,10 +72,16 @@ This is the simplest strong option. It works on any GPU.
 4. **One jail worker per tenant, under the tenant's uid.**
    - It runs bwrap in unprivileged user namespaces and needs `kernel.unprivileged_userns_clone=1`.
    - On Ubuntu 23.10 and later, AppArmor also restricts them (`kernel.apparmor_restrict_unprivileged_userns=1`): bwrap
-     ships a profile that allows it, but the jail's outer stage runs `unshare --user`, which has none, so every jail call
-     fails with `unshare: write failed /proc/self/uid_map: Operation not permitted`. Allow user namespaces for
-     `/usr/bin/unshare` with a profile (an `unshare` profile with the `userns,` rule in `/etc/apparmor.d/`) rather than
-     setting that sysctl to 0 for every program. `sh scripts/test_cpu.sh` checks this first.
+     ships a profile that allows it, but the jail's outer stage runs `unshare --user`, which has none. There the jail
+     runs on bwrap alone (`jail.jail_mode()` is `bwrap`; `GCPU_JAIL_MODE=outer|bwrap` overrides the probe): bwrap mounts
+     the workspace tmpfs with the byte limit, and the snapshot is unpacked and the changes packed inside the jail and
+     sent back through a pipe the command does not inherit. Two things are weaker than the outer stage: bwrap sets no
+     inode limit on that tmpfs (a snapshot over the limit is still refused, but a command can create files until the
+     byte limit or its time runs out), and a process the command left running could write into the result stream (it
+     can only report changes it could have made to its own workspace, at most the byte limit plus 64 MiB). For the
+     full outer stage, allow user namespaces for `/usr/bin/unshare` with a profile (an `unshare` profile with the
+     `userns,` rule in `/etc/apparmor.d/`) rather than setting that sysctl to 0 for every program.
+     `sh scripts/test_cpu.sh` runs one jail call first and says which mode it uses.
    - Put the worker in a cgroup with CPU, memory and pids limits. RLIMIT_NPROC counts per uid, which is another reason for one uid per tenant.
    - Give each tenant its own egress proxy and allow-list.
 5. **Seccomp.**
