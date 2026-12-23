@@ -379,6 +379,19 @@ static void on_sig(int) {          // the system goes down: the GPU side sees `s
 }  // namespace
 
 #define CK(x) do { CUresult e_ = (x); if (e_ != CUDA_SUCCESS) { const char *s_ = "?"; cuGetErrorString(e_, &s_); fprintf(stderr, "npyvm-mps: %s at %s:%d\n", s_, __FILE__, __LINE__); return 1; } } while (0)
+// cuModuleLoadData of python3's cubin. A cubin runs only on its own GPU generation (the released package: compute
+// capability 8.x); when it has no code for this GPU, say what to do instead of only "no kernel image is available".
+static CUresult npy_load_module(CUmodule *m, const void *img, CUdevice dev, const char *who) {
+    const CUresult e = cuModuleLoadData(m, img);
+    if (e == CUDA_ERROR_NO_BINARY_FOR_GPU) {
+        int ma = 0, mi = 0;
+        cuDeviceGetAttribute(&ma, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
+        cuDeviceGetAttribute(&mi, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
+        fprintf(stderr, "%s: the python3 cubin has no code for this GPU (compute capability %d.%d; the released package is for "
+                "8.x). Build python3 for it: vm/native/build.sh with ARCH=sm_%d0 (docs/QWEN4_SETUP.md)\n", who, ma, mi, ma);
+    }
+    return e;
+}
 
 static std::string mps_ctl(const std::string &cmd) {
     std::string out; char b[256];
@@ -544,7 +557,7 @@ int main(int argc, char **argv) {
     std::vector<CUstream> st(nslots);
     for (uint32_t k = 0; k < nslots; k++) {
         Mod &M = mods[k];
-        CK(cuModuleLoadData(&M.m, img.data()));
+        CK(npy_load_module(&M.m, img.data(), dev, "npyvm-mps"));
         CK(cuModuleGetFunction(&M.entry, M.m, "gcpu_entry"));
         CK(cuModuleGetFunction(&M.serve, M.m, "gcpu_serve"));
         CK(cuFuncLoad(M.serve));
