@@ -138,7 +138,7 @@ test-top-kp: core
 	CUDA_VISIBLE_DEVICES=$(or $(GPU),0) /tmp/test_top_kp_sampling
 
 stack-check:
-	cd sandbox && python3 tests/stack_budget.py $(if $(LOG),--log $(abspath $(LOG)),)
+	cd sandbox && ARCH=$(ARCH) NVCC=$(NVCC) python3 tests/stack_budget.py $(if $(LOG),--log $(abspath $(LOG)),)
 
 clean:
 	rm -rf $(S)/obj; $(MAKE) -C vm clean; rm -f $(S)/*.so $(S)/sh_gpu_test $(S)/tok_gpu_test core/gcpu_core/*.so core/gcpu_core/gcpu-rdma

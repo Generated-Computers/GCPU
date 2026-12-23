@@ -4,7 +4,7 @@ agentd runs with AGENTD_STACK 7168 B per thread; the shell's guarded recursion g
 (sbx_tools.h). A static call chain that grows past the budget overflows the stack: CUDA error 700 for the whole
 context (2026-12-10: sh_command's frame grew 0 -> 1288 B and agentd_fake died on its first bash call). Checks:
   - k_cases (sh_gpu_test) cumulative stack     <= 4096 B
-  - agd_kernel (agentd, --agentd) cumulative   <= 4800 B
+  - agd_kernel (agentd, --agentd) cumulative   <= SBX_AGD_CHAIN of ARCH: 4800 B, sm_100 and newer 5120 B (sm_103: 5008)
   - frames of sh_command and sh_step_simple    <= 64 B  (they are on every shell recursion level)
 and prints a table of the frames that grew against a baseline (tests/stack_budget_baseline.json, from sh_gpu_test
 of 2026-12-09) plus the largest frames.
@@ -15,6 +15,8 @@ usage:
   python3 tests/stack_budget.py --agentd             # also compile agentd.cu -c with -Xptxas -v (~30 min)
   python3 tests/stack_budget.py --agentd-log LOG     # check an existing agentd ptxas log
   python3 tests/stack_budget.py --write-baseline LOG # refresh the baseline from a known-good sh_gpu_test log
+  ... --save-logs DIR                                 # keep the ptxas logs it compiles (for --log / --agentd-log later)
+ARCH (default sm_80) and NVCC (default: nvcc on PATH) come from the environment, as for make.
 exit status: 0 within budget, 1 over budget, 2 build / parse error.
 """
 import argparse
@@ -23,14 +25,18 @@ import os
 import re
 import subprocess
 import sys
+import shutil
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CSRC = os.path.join(HERE, "..", "csrc")
-NVCC = os.environ.get("NVCC", "/usr/local/cuda-12.8/bin/nvcc")
-FLAGS = ["-O2", "-std=c++17", "-arch=" + os.environ.get("ARCH", "sm_80"), "-diag-suppress", "1650,20011,20014,177,550", "-Xptxas", "-v"]
+NVCC = os.environ.get("NVCC") or shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
+ARCH = os.environ.get("ARCH", "sm_80")
+FLAGS = ["-O2", "-std=c++17", "-arch=" + ARCH, "-diag-suppress", "1650,20011,20014,177,550", "-Xptxas", "-v"]
 BASELINE = os.path.join(HERE, "stack_budget_baseline.json")
-LIMITS_ENTRY = {"k_cases": 4096, "agd_kernel": 4800}
+_CC = int(re.sub(r"\D", "", ARCH) or 80)                    # sm_103 -> 103, sm_100a -> 100
+# agd_kernel: SBX_AGD_CHAIN in sbx_tools.h (agentd's guard rooms are computed from it), per architecture
+LIMITS_ENTRY = {"k_cases": 4096, "agd_kernel": 5120 if _CC >= 100 else 4800}
 LIMITS_FRAME = {"sh_command": 64, "sh_step_simple": 64}
 
 
@@ -66,7 +72,7 @@ def parse(log):
     return frames, entries
 
 
-def compile_log(src, extra):
+def compile_log(src, extra, save=None):
     with tempfile.TemporaryDirectory(prefix="stackbudget-") as d:
         out = os.path.join(d, "a.out")
         cmd = [NVCC] + FLAGS + extra + ["-o", out, src]
@@ -74,6 +80,11 @@ def compile_log(src, extra):
         if r.returncode != 0:
             sys.stderr.write(r.stdout[-3000:] + r.stderr[-3000:])
             sys.exit(2)
+        if save:
+            os.makedirs(save, exist_ok=True)
+            p = os.path.join(save, "ptxas_%s_%s.log" % (os.path.splitext(src)[0], ARCH))
+            open(p, "w").write(r.stdout + r.stderr)
+            print("ptxas log: " + p)
         return r.stdout + r.stderr
 
 
@@ -107,6 +118,7 @@ def main():
     ap.add_argument("--agentd", action="store_true", help="also compile agentd.cu (-c) with -Xptxas -v")
     ap.add_argument("--agentd-log", help="existing ptxas -v log of agentd.cu")
     ap.add_argument("--write-baseline", metavar="LOG")
+    ap.add_argument("--save-logs", metavar="DIR", help="keep the ptxas logs this run compiles")
     a = ap.parse_args()
     if a.write_baseline:
         frames, entries = parse(open(a.write_baseline).read())
@@ -114,13 +126,14 @@ def main():
         print("baseline: %d frames, entries %s -> %s" % (len(frames), entries, BASELINE))
         return 0
     base = json.load(open(BASELINE))["frames"] if os.path.exists(BASELINE) else {}
-    log = open(a.log).read() if a.log else compile_log("sh_gpu_test.cu", [])
+    print("ARCH %s, limits %s" % (ARCH, LIMITS_ENTRY))
+    log = open(a.log).read() if a.log else compile_log("sh_gpu_test.cu", [], a.save_logs)
     frames, entries = parse(log)
     if "k_cases" not in entries:
         print("no k_cases entry in the log (not a -Xptxas -v build of sh_gpu_test.cu?)"); return 2
     bad = report("sh_gpu_test", frames, entries, base)
     if a.agentd or a.agentd_log:
-        alog = open(a.agentd_log).read() if a.agentd_log else compile_log("agentd.cu", ["-Xcompiler", "-fPIC", "-c"])
+        alog = open(a.agentd_log).read() if a.agentd_log else compile_log("agentd.cu", ["-Xcompiler", "-fPIC", "-c"], a.save_logs)
         af, ae = parse(alog)
         if "agd_kernel" not in ae:
             print("no agd_kernel entry in the agentd log"); return 2

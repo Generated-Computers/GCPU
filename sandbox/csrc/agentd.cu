@@ -62,6 +62,10 @@ __device__ __forceinline__ void agd_wmon(uint32_t kind, uint32_t aux, bool start
 #include "sbx_net_crypto.h"
 #include "../../core/csrc/abi.h"
 
+// agd_kernel's chain budget for the architecture the device code was compiled for (SBX_AGD_CHAIN, sbx_tools.h): the host
+// pass sees only the default, so the stack setup reads this
+__device__ uint32_t g_agd_chain = SBX_AGD_CHAIN;
+
 #define AGD_MAGIC 0x44474741u   // 'AGGD'
 #define AGD_MAX_AGENTS 1024
 #define AGD_MAX_WORKERS 64
@@ -1645,18 +1649,21 @@ extern "C" int agentd_prepare(void *engine_shm, const char *shm_name, const char
     HCK(cudaGetLastError());
     // CUDA 12 loads kernels lazily at their first launch, and that load can wait for an idle device: a first launch
     // behind the engine's resident loop never returns. Load the persistent kernel now, while the device is idle.
+    uint32_t chain = 0; HCK(cudaMemcpyFromSymbol(&chain, g_agd_chain, sizeof(chain)));   // this GPU's code (sm_10x: 5120)
+    const uint32_t sh_default = 7168u - chain - 576u;                                     // SBX_SH_STACK on the device
     { cudaFuncAttributes fa; HCK(cudaFuncGetAttributes(&fa, agd_kernel));
       fprintf(stderr, "agentd: kernel loaded (%zu B local per thread, %d regs)\n", fa.localSizeBytes, fa.numRegs);
-      // With -dc separate compilation, nvlink reports localSizeBytes == 0; use the measured 5120 B baseline so the stack guard stays conservative.
-      const size_t base_local = fa.localSizeBytes ? fa.localSizeBytes : 5120;
+      // With -dc separate compilation, nvlink reports localSizeBytes == 0; use the measured 5120 B baseline (at least the
+      // chain budget) so the stack guard stays conservative.
+      const size_t base_local = fa.localSizeBytes ? fa.localSizeBytes : (chain > 5120u ? chain : 5120u);
       uint32_t room = req_stk > base_local + 576 + 1792 ? (uint32_t)(req_stk - base_local - 576) : 0u;   // 0: SBX_SH_STACK
       HCK(cudaMemcpyToSymbol(g_sh_room, &room, sizeof(room)));
-      fprintf(stderr, "agentd: shell stack room %u B\n", room ? room : (uint32_t)SBX_SH_STACK); }
+      fprintf(stderr, "agentd: shell stack room %u B\n", room ? room : sh_default); }
     HCK(cudaDeviceSynchronize());
     { size_t got = 0; cudaDeviceGetLimit(&got, cudaLimitStackSize);
       fprintf(stderr, "agentd: stack limit %zu B per thread\n", got);
       // make's recipes nest GPU shells (sbx_make.h): with a raised AGENTD_STACK they may use it (else make declines them)
-      uint32_t mk_room = got > 7168 ? (uint32_t)(got - 4800 - 576) : 0;
+      uint32_t mk_room = got > 7168 ? (uint32_t)(got - chain - 576) : 0;
       HCK(cudaMemcpyToSymbol(g_mk_stack_room, &mk_room, sizeof(mk_room)));
       HCK(cudaMemcpyToSymbol(g_sbx_sh_room, &mk_room, sizeof(mk_room))); }   // and the shell's own guard (sbx_tools.h)
     cudaStream_t s; HCK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));

@@ -33,10 +33,19 @@ SBX_HD static inline uint8_t *sbx_tmp(SbxArena *A, uint32_t bytes) {
 // jail runs it). On the host the stack is large: no limit there (the depth counters still apply).
 // Bound: peak use <= room + the kernel's ptxas "cumulative stack size" (its deepest static call chain) + a little
 // that ptxas does not count across the recursive functions (measured on sh_gpu_test, 2026-12-09: crashes with a
-// 64 B margin, clean from 320 B). So a caller with stack limit L and kernel chain K sets SbxSh.stack_room to
-// L - K - 576. 0 means SBX_SH_STACK, sized for agentd: limit 7168, agd_kernel chain 4800 -> 7168 - 4800 - 576.
-#define SBX_SH_STACK 1792
-// The default room when the host raised the stack limit (agentd: AGENTD_STACK > 7168 sets L - 4800 - 576); 0: SBX_SH_STACK.
+// 64 B margin, clean from 320 B; sm_103 on a B300, 2026-12-21: clean with no margin). So a caller with stack limit L
+// and kernel chain K sets SbxSh.stack_room to L - K - 576. 0 means SBX_SH_STACK, sized for agentd: limit 7168,
+// agd_kernel chain SBX_AGD_CHAIN -> 7168 - SBX_AGD_CHAIN - 576 (sm_80: 1792).
+// SBX_AGD_CHAIN: the budget for agd_kernel's chain (tests/stack_budget.py checks it), per architecture: sm_80 needs at
+// most 4800 B; sm_103 (CUDA 13.1) 5008 B, with larger frames, so sm_100 and newer get 5120. Device code sees the value
+// of the architecture it was compiled for; host code must ask the device (agentd.cu: g_agd_chain).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#define SBX_AGD_CHAIN 5120
+#else
+#define SBX_AGD_CHAIN 4800
+#endif
+#define SBX_SH_STACK (7168 - SBX_AGD_CHAIN - 576)
+// The default room when the host raised the stack limit (agentd: AGENTD_STACK > 7168 sets L - chain - 576); 0: SBX_SH_STACK.
 #ifdef __CUDACC__
 static __device__ uint32_t g_sbx_sh_room;
 #endif
