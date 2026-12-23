@@ -243,11 +243,23 @@ for root, ds, fs in os.walk(".", followlinks=False):
         h = hashlib.sha256(open(p, "rb").read()).hexdigest()
         if inh.get(p) != h:
             changed.append(p)
-with tarfile.open(os.path.join(S, "out.tar"), "w") as tf:
-    for p in changed:
-        tf.add(p, recursive=False)
-open(os.path.join(S, "list0"), "wb").write(b"\0".join(x.encode("utf-8", "surrogateescape") for x in files))
-open(os.path.join(S, "dirs0"), "wb").write(b"\0".join(x.encode("utf-8", "surrogateescape") for x in dirs))
+lists = {"list0": b"\0".join(x.encode("utf-8", "surrogateescape") for x in files),
+         "dirs0": b"\0".join(x.encode("utf-8", "surrogateescape") for x in dirs)}
+if len(sys.argv) > 2:      # bwrap-only path: one tar stream to an inherited pipe; the lists as /list0 and /dirs0
+    import io
+    with os.fdopen(int(sys.argv[2]), "wb") as out, tarfile.open(fileobj=out, mode="w|") as tf:
+        for p in changed:
+            tf.add(p, recursive=False)
+        for name, data in lists.items():
+            ti = tarfile.TarInfo("/" + name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+else:
+    with tarfile.open(os.path.join(S, "out.tar"), "w") as tf:
+        for p in changed:
+            tf.add(p, recursive=False)
+    for name, data in lists.items():
+        open(os.path.join(S, name), "wb").write(data)
 '''
 
 FAKE_PASSWD = "root:x:0:0::/root:/usr/sbin/nologin\nagent:x:1000:1000:agent:/workspace:/bin/sh\nnobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n"
@@ -268,6 +280,47 @@ USERNS_HINT = ("host jail: `unshare --user` may not create a user namespace on t
 def userns_blocked(err):
     """True if `err` (stderr of the outer stage) says the user namespace could not be set up."""
     return b"uid_map" in err and b"Operation not permitted" in err
+
+
+# Where `unshare --user` is blocked, the jail runs on bwrap alone (bwrap has the AppArmor profile): the workspace is a
+# tmpfs that bwrap mounts with its size limit (bwrap >= 0.5; it sets no inode limit), the snapshot is unpacked and the
+# changes are packed inside the jail, and they come back as one tar stream through a pipe whose end the command itself
+# does not inherit. GCPU_JAIL_MODE=outer|bwrap overrides the probe.
+_MODE = []
+
+
+def jail_mode():
+    """"outer" (unshare + bwrap, the default) or "bwrap" (bwrap alone). Probed once per process."""
+    if not _MODE:
+        m = os.environ.get("GCPU_JAIL_MODE", "")
+        if m not in ("outer", "bwrap"):
+            try:
+                ok = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "--", "true"], env={},
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
+            m = "outer" if ok else "bwrap"
+        _MODE.append(m)
+    return _MODE[0]
+
+
+def size_bytes(q):
+    """A tmpfs size= value ("512m", "1g", "16384") in bytes."""
+    q = str(q).strip().lower()
+    mul = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}.get(q[-1:], 1)
+    return int(q[:-1] if q[-1:] in "kmg" else q) * mul
+
+
+# the bwrap-only stage, run in the jail as `bash -c FLAT SHELL CMD`; %(fd)d is the result pipe (bash: dash reads
+# `12>&-` as the word 12 and `>&-`, which closes stdout)
+FLAT = r'''
+tar -xf /run/.jail/in.tar -C /workspace 2>/dev/null || { echo "Error: could not copy the workspace into the host jail (it must fit in its size limit)."; exit 125; }
+cd /workspace
+"$0" -c "$1" %(fd)d>&-
+rc=$?
+cd /workspace && /usr/bin/python3 -I /run/.jail/sync.py /run/.jail %(fd)d </dev/null >/dev/null 2>&1
+exit $rc
+'''
 
 
 class Jail:
@@ -292,7 +345,13 @@ class Jail:
         self.mnt = os.path.join(self._tmp, "ws")
         os.mkdir(self.mnt)
 
-    def argv(self, cmd, seccomp_fd, shell="/bin/sh"):
+    def argv(self, cmd, seccomp_fd, shell="/bin/sh", flat=None):
+        """flat: None, or (stage dir, result fd) for the bwrap-only path."""
+        if flat:
+            ws = ["--size", str(size_bytes(self.lim["disk"])), "--perms", "0755", "--tmpfs", "/workspace",
+                  "--ro-bind", flat[0], "/run/.jail"]
+        else:
+            ws = ["--bind", self.mnt, "/workspace"]
         a = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
              "--uid", "1000", "--gid", "1000", "--hostname", "agent",
              "--ro-bind", "/usr", "/usr",
@@ -303,8 +362,8 @@ class Jail:
              "--ro-bind", os.path.join(self._tmp, "passwd"), "/etc/passwd",
              "--ro-bind", os.path.join(self._tmp, "group"), "/etc/group",
              "--proc", "/proc", "--dev", "/dev",
-             "--tmpfs", "/tmp", "--tmpfs", "/dev/shm", "--tmpfs", "/run",
-             "--bind", self.mnt, "/workspace", "--chdir", "/workspace",
+             "--tmpfs", "/tmp", "--tmpfs", "/dev/shm", "--tmpfs", "/run"] + ws + [
+             "--chdir", "/workspace",
              "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
              "--setenv", "HOME", "/workspace", "--setenv", "TMPDIR", "/tmp",
              "--setenv", "LANG", "C.UTF-8", "--setenv", "USER", "agent",
@@ -318,6 +377,8 @@ class Jail:
             script = ("/usr/bin/python3 -I /run/relay.py /run/egress.sock >/dev/null 2>&1 & "
                       "i=0; while [ ! -e /tmp/.relay_ready ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
                       + cmd)
+        if flat:
+            return a + ["--", "/bin/bash", "-c", FLAT % dict(fd=flat[1]), shell, script]   # dash: one-digit fds only
         return a + ["--", shell, "-c", script]
 
     @staticmethod
@@ -400,19 +461,45 @@ exit $rc
             open(os.path.join(stage, "marker"), "w").close()
             os.utime(os.path.join(stage, "marker"), (t_old + 1, t_old + 1))
             fd = os.open(os.path.join(self._tmp, "bpf"), os.O_RDONLY)
+            flat = jail_mode() == "bwrap"
+            rfd = wfd = None
             try:
+                if flat:
+                    rfd, wfd = os.pipe()
+                    os.set_inheritable(wfd, True)
                 # env -i: bwrap 0.4 has no --clearenv, so the host environment
                 # (tokens, proxies, CUDA vars) is dropped before bwrap starts
                 inner = ["env", "-i", "prlimit", "--nproc=%d" % (self._uid_tasks() + L["nproc"]),
                          "--as=%d" % L["as_bytes"], "--cpu=%d" % L["cpu_s"], "--fsize=%d" % L["fsize"],
-                         "--nofile=%d" % L["nofile"], "--core=0"] + self.argv(cmd, fd, shell)
-                outer = ["unshare", "--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", self.OUTER, "outer",
-                         self.mnt, stage, L["disk"], "%d" % int(L["inodes"])] + inner
+                         "--nofile=%d" % L["nofile"], "--core=0"] + self.argv(cmd, fd, shell,
+                                                                             flat=(stage, wfd) if flat else None)
+                outer = inner if flat else \
+                    ["unshare", "--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", self.OUTER, "outer",
+                     self.mnt, stage, L["disk"], "%d" % int(L["inodes"])] + inner
                 t0 = time.time()
-                p = subprocess.Popen(outer, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, pass_fds=(fd,), start_new_session=True, env={})
+                p = subprocess.Popen(outer, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     pass_fds=(fd, wfd) if flat else (fd,), start_new_session=True, env={})
             finally:
                 os.close(fd)
+                if wfd is not None:
+                    os.close(wfd)
+            result = []
+            if flat:                            # the changes, at most the workspace size limit (+ the lists)
+                cap = size_bytes(L["disk"]) + (64 << 20)
+
+                def _read(fd=rfd):
+                    buf, n = [], 0
+                    with os.fdopen(fd, "rb", buffering=0) as f:
+                        while True:
+                            b = f.read(1 << 20)
+                            if not b:
+                                break
+                            n += len(b)
+                            if n <= cap:
+                                buf.append(b)
+                    result.append(b"".join(buf) if n <= cap else b"")
+                rth = threading.Thread(target=_read, daemon=True)
+                rth.start()
             try:
                 out, err = p.communicate(stdin, timeout=L["wall_s"])
                 killed = False
@@ -423,19 +510,29 @@ exit $rc
             if p.returncode != 0 and userns_blocked(err):
                 err += USERNS_HINT.encode()
             changed, deleted = {}, []
+            lists = {}
             try:
-                with tarfile.open(os.path.join(stage, "out.tar")) as tf:
+                if flat:
+                    rth.join(10)
+                    tf = tarfile.open(fileobj=io.BytesIO(result[0] if result else b""), mode="r:")
+                else:
+                    tf = tarfile.open(os.path.join(stage, "out.tar"))
+                    for k in ("list0", "dirs0"):
+                        lists[k] = open(os.path.join(stage, k), "rb").read()
+                with tf:
                     for m in tf.getmembers():
+                        if flat and m.name in ("/list0", "/dirs0") and m.isfile():
+                            lists[m.name[1:]] = tf.extractfile(m).read()
+                            continue
                         name = os.path.normpath(m.name)
                         if name.startswith("..") or os.path.isabs(name) or not m.isfile():
                             continue        # never trust paths coming out of a jail
                         changed[name] = tf.extractfile(m).read()
-                after = {os.path.normpath(x) for x in open(os.path.join(stage, "list0"), "rb").read().decode(
-                    "utf-8", "replace").split("\0") if x}
+                after = {os.path.normpath(x) for x in lists["list0"].decode("utf-8", "replace").split("\0") if x}
                 deleted = sorted(set(files) - after)
-                dirs_after = sorted(os.path.normpath(x) for x in open(os.path.join(stage, "dirs0"), "rb").read().decode(
-                    "utf-8", "replace").split("\0") if x)
-            except (OSError, tarfile.TarError):
+                dirs_after = sorted(os.path.normpath(x) for x in lists["dirs0"].decode("utf-8", "replace").split("\0")
+                                    if x)
+            except (OSError, KeyError, tarfile.TarError):
                 dirs_after = []
             return {"exit": p.returncode, "out": out.decode("utf-8", "replace"), "err": err.decode("utf-8", "replace"),
                     "wall": time.time() - t0, "killed": killed, "changed": changed, "deleted": deleted,
