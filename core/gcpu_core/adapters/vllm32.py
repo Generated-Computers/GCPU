@@ -19,7 +19,9 @@ per request (recurrent states, short-conv states, circular buffers). gcpu reserv
 """
 import ctypes
 import os
+import sys
 import tempfile
+import time
 
 import numpy as np
 import torch
@@ -120,6 +122,7 @@ class VLLM32Adapter:
         kvc.kv_cache_layout = cfg.cache_config.kv_cache_layout
         w.initialize_from_config(kvc)
         self.mr = mr = w.model_runner
+        self._flashinfer_autotune(cfg, mr)
         self.device = mr.device
         self.vocab = cfg.model_config.get_vocab_size()
         if self.tp > 1:
@@ -141,6 +144,28 @@ class VLLM32Adapter:
         self.kv_bytes = sum(t.size for t in kvc.kv_cache_tensors[:1])
         self.backend = sorted({type(g.backend).__name__ if not isinstance(g.backend, type) else g.backend.__name__
                                for grp in mr.attn_groups for g in grp})
+
+    def _flashinfer_autotune(self, cfg, mr):
+        """What vLLM's own start does (kernel_warmup) and gcpu skipped: benchmark FlashInfer's implementations of each
+        operation (on Hopper and Blackwell; on a B300 the TRT-LLM FP8 MoE kernels of Qwen4) and keep the fastest, before
+        gcpu captures its graphs, which then use them. Without it FlashInfer picks by heuristics. The results are
+        cached in a file per model and rank, so the next boot loads them. GCPU_FLASHINFER_AUTOTUNE=0 turns it off."""
+        if os.environ.get("GCPU_FLASHINFER_AUTOTUNE", "1") == "0":
+            return
+        try:
+            from vllm.platforms import current_platform
+            from vllm.utils.flashinfer import has_flashinfer
+            if not (has_flashinfer() and current_platform.has_device_capability(90)):
+                return
+            if getattr(cfg.kernel_config, "enable_flashinfer_autotune", None) is False:
+                return
+            from vllm.model_executor.warmup.kernel_warmup import flashinfer_autotune
+        except ImportError:
+            return
+        t0 = time.time()
+        flashinfer_autotune(mr)
+        torch.cuda.synchronize()
+        print(f"gcpu: FlashInfer autotune {time.time() - t0:.1f} s", file=sys.stderr, flush=True)
 
     def _groups(self):
         """Classify the cache groups: one paged group, the rest one block per request."""
