@@ -56,7 +56,9 @@ CUresult npy_alloc(CUdeviceptr *p, size_t n) {
     if (e == CUDA_SUCCESS) g_allocs.push_back(*p);
     return e;
 }
-const uint32_t kThreads = 128;  // executor threads per slot (one is used up by each os._exit(), crash or kill)
+// threads per slot: 128 executors (one is used up by each os._exit(), crash or kill) and a last warp that only watches
+// (npy_serve_watcher in npyvm_abi.h; an older cubin uses 159 of them as executors)
+const uint32_t kThreads = 160;
 // MPS sidecar state (when AGENTD_NPY_MPS=1)
 bool g_mps = false;
 uint8_t *g_mps_host = nullptr;

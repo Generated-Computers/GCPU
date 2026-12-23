@@ -143,7 +143,7 @@ int main(int argc, char **argv) {
 
     auto run = [&](const char *what) {
         double t = now();
-        CK(cuLaunchKernel(fn, 1, 1, 1, c.deadline ? 2 : 1, 1, 1, 0, 0, nullptr, nullptr));
+        CK(cuLaunchKernel(fn, 1, 1, 1, c.deadline ? npy_serve_watcher(0) + 1 : 1, 1, 1, 0, 0, nullptr, nullptr));   // (the watcher: a warp of its own)
         CUresult r;
         if (c.deadline) {
             while ((r = cuStreamQuery(0)) == CUDA_ERROR_NOT_READY && now() - t < limit + 5) std::this_thread::sleep_for(std::chrono::microseconds(200));

@@ -656,9 +656,10 @@ int main(int argc, char **argv) {
             NSlotH S;
             cuCtxSetCurrent(ctx);
             while (cuStreamSynchronize(serve_st[k]) == CUDA_SUCCESS && cuMemcpyDtoH(&S, mods[k].slot, sizeof S) == CUDA_SUCCESS &&
-                   S.nexec + 1 >= kThreads && !__atomic_load_n(&g_bridge->stop, __ATOMIC_ACQUIRE)) {
+                   npy_serve_retired(S.nexec, kThreads) && !__atomic_load_n(&g_bridge->stop, __ATOMIC_ACQUIRE)) {
+                const uint32_t used = S.nexec;
                 S.nexec = S.go = S.arrived = S.done = S.stop_all = S.dead = 0;
-                fprintf(stderr, "npyvm-mps: slot %u: %u calls ended abnormally: starting its GPU kernel again\n", k, kThreads - 1);
+                fprintf(stderr, "npyvm-mps: slot %u: %u calls ended abnormally: starting its GPU kernel again\n", k, used);
                 if (cuMemcpyHtoD(mods[k].slot, &S, sizeof S) != CUDA_SUCCESS || launch(k) != CUDA_SUCCESS) break;
             }
         });

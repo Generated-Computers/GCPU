@@ -310,7 +310,7 @@ static void load_image() {
     for (uint32_t i = 0; i < gcpu_rel_n; i++) ((uint32_t *)d)[gcpu_rel[i] / 4] = hi;
     c.brk = c.brk_lo = (gcpu_data_end + 4095) & ~4095u;
 }
-// The second thread of gcpu_entry, if the host starts two (npy_run --deadline): it ends a call whose time is up.
+// The watcher thread of gcpu_entry, if the host starts one (npy_run --deadline): it ends a call whose time is up.
 static void stop_call(NCtl &c) {
     __atomic_store_n(&c.killed, 1u, __ATOMIC_RELAXED);
     if (c.breaker) __atomic_store_n((uint32_t *)(c.ram + c.breaker), 1u, __ATOMIC_RELAXED);    // (CPython may clear it: again each time)
@@ -330,7 +330,11 @@ extern "C" [[clang::nvptx_kernel]] void gcpu_probe_sp(uint32_t *out) {
     }
 }
 extern "C" [[clang::nvptx_kernel]] void gcpu_entry() {
-    if (__nvvm_read_ptx_sreg_tid_x() != 0) { watch_entry(); return; }
+    // the watcher: thread 32, in a warp of its own (npy_serve_watcher), or thread 1 of a host that starts two threads
+    if (const uint32_t t = __nvvm_read_ptx_sreg_tid_x()) {
+        if (t == npy_serve_watcher(0) || __nvvm_read_ptx_sreg_ntid_x() <= 32) watch_entry();
+        return;
+    }
     NCtl &c = gcpu_ctl;
     c.t0 = gt_ns();
     const uint32_t stop = stack_top();
@@ -418,6 +422,8 @@ static void left(const char *m) {
 }
 
 static inline void nsleep(uint32_t ns) { asm volatile("nanosleep.u32 %0;" :: "r"(ns) : "memory"); }
+// waits until the other live threads of the mask arrive here too, or have exited (npy_serve_watcher in npyvm_abi.h: why)
+static inline void warp_wait(uint32_t mask) { asm volatile("bar.warp.sync %0;" :: "r"(mask) : "memory"); }
 static inline uint32_t ld_acq(const uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void st_rel(uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 static inline bool stopping(const PyCtl *c) {
@@ -433,10 +439,12 @@ extern "C" [[clang::nvptx_kernel]] void gcpu_serve(NSlot *S) {
     // Rounds r = 1, 2, ...: when the last call has been collected, the executor (thread S->nexec) publishes go = r; every live
     // thread restores its share and counts itself in arrived; the executor waits for a job and runs it; done = r when the call
     // ended (dead = 1: the executor thread exited, the next thread is the executor from now on).
+    // During a call the executor's warp-mates wait in a warp barrier, and the first thread of the next warp watches it.
     for (uint32_t r = 1;; r++) {
         const uint32_t ex = ld_acq(&S->nexec);
         if (t < ex) return;                                // (former executors have exited already)
-        if (ex >= nt - 1) {                                // the last thread: nobody would watch it, so it runs no calls
+        const uint32_t wt = npy_serve_watcher(ex), mates = 0xffffffffu << (ex & 31u);   // (lanes below ex: exited)
+        if (npy_serve_retired(ex, nt)) {                   // the last warp: nobody would watch it, so it runs no calls
             if (S->again || t != ex) return;
             for (;;) {                                     // the slot is retired: answer, so that nobody waits for it
                 if (stopping(c)) return;
@@ -497,21 +505,24 @@ extern "C" [[clang::nvptx_kernel]] void gcpu_serve(NSlot *S) {
             atomicAdd_u64(&c->run_ns, g.t1 - J->t_start); atomicAdd_u64(&c->wait_ns, J->t_start - J->t_post);
             job_done(1 /* PY_EXITED */);
             st_rel(&S->done, r);
+            warp_wait(mates);                              // lets its warp-mates go on
             continue;
         }
-        // ---- the others: thread ex+1 watches the deadline; all wait for the end of the call
+        // ---- the others: the executor's warp-mates wait until it is out of the program (or has exited); thread wt watches
+        // the deadline; all wait for the end of the call
+        if ((t >> 5) == (ex >> 5)) warp_wait(mates);
         while (ld_acq(&S->done) < r) {
             if (ld_acq(&g.exec_dead) == 1) {                  // the executor exited inside the call (exit / crash / kill)
-                if (t == ex + 1) { S->dead = 1; st_rel(&S->nexec, ex + 1); st_rel(&S->done, r); }
+                if (t == wt) { S->dead = 1; st_rel(&S->nexec, ex + 1); st_rel(&S->done, r); }
                 else nsleep(5000);
                 continue;
             }
-            if (t == ex + 1 && ld_acq(&gcpu_stack_over)) { left("python3: killed: stack overflow (a recursion is too deep for this GPU system)\n"); continue; }
-            if (t == ex + 1 && ld_acq(&gcpu_fault)) { left("Segmentation fault (python3 touched memory that is not its own)\n"); continue; }
-            if (t == ex + 1 && __atomic_load_n(&g.job, __ATOMIC_ACQUIRE) && (gt_ns() > __atomic_load_n(&g.deadline, __ATOMIC_ACQUIRE) || stopping(c))) {
+            if (t == wt && ld_acq(&gcpu_stack_over)) { left("python3: killed: stack overflow (a recursion is too deep for this GPU system)\n"); continue; }
+            if (t == wt && ld_acq(&gcpu_fault)) { left("Segmentation fault (python3 touched memory that is not its own)\n"); continue; }
+            if (t == wt && __atomic_load_n(&g.job, __ATOMIC_ACQUIRE) && (gt_ns() > __atomic_load_n(&g.deadline, __ATOMIC_ACQUIRE) || stopping(c))) {
                 stop_call(g);
             }
-            nsleep(t == ex + 1 ? 100000 : 400000);
+            nsleep(t == wt ? 100000 : 400000);
         }
     }
 }
