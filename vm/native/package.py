@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Pack the GPU-native python3 (build.sh's cubin + its /usr tree) for distribution.
 
-  python3 -I vm/native/package.py --cubin NPY/out/python_sql.cubin --usr NPY/fsroot_pkgs/usr --src NPY/src --out DIR
+  python3 -I vm/native/package.py --cubin NPY/out/python_sql.cubin --usr NPY/fsroot_pkgs/usr --src NPY/src --out DIR [--arch sm_100]
 
-Writes DIR/gcpu-python-3.12-sm80.tar.gz (unpack it in sandbox/data: gcpu_serve finds it there) and its .sha256. The build
+Writes DIR/gcpu-python-3.12-sm80.tar.gz (sm100 etc. for --arch; unpack it in sandbox/data: gcpu_serve finds it there) and
+its .sha256. --arch is the build's ARCH (default sm_80); with cuobjdump on PATH the cubin is checked against it. The build
 machine's paths, which the compiler leaves in assertion texts and in _sysconfigdata, are replaced by neutral text of the
 same length, so nothing in the binary moves. The script fails if anything from --forbid is left in any packed file.
 """
@@ -13,11 +14,15 @@ import hashlib
 import io
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 
-NAME = "gcpu-python-3.12-sm80"
-README = """GCPU's GPU-native python3 for NVIDIA GPUs of compute capability 8.x (A100, A30, A40, ...). Other GPUs need their own build.
+# the GPUs a cubin of each ARCH runs on: its own major compute capability, same or newer minor
+GPUS = {"sm_80": "compute capability 8.x (A100, A30, A40, ...)", "sm_90": "compute capability 9.0 (H100, H200)",
+        "sm_100": "compute capability 10.x (B200, B300, GB200, GB300)", "sm_120": "compute capability 12.x (RTX 50 series, RTX PRO 6000)"}
+README = """GCPU's GPU-native python3 for NVIDIA GPUs of {gpus}. Other GPUs need their own build.
 
 python_sql.cubin   CPython 3.12 with SQLite, compiled to GPU code
 python_usr/        its standard library and a few pure-Python packages (pytest, PyYAML, Jinja2, ...)
@@ -35,8 +40,15 @@ def main():
     ap.add_argument("--usr", required=True)
     ap.add_argument("--src", required=True, help="the unpacked sources (Python-3.12.*, musl-*): license texts")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--arch", default="sm_80", help="the ARCH the cubin was built for (vm/native/build.sh)")
     ap.add_argument("--forbid", default=r"/home/|/mnt/|/data/|/scratch/", help="regular expression of texts that must not be left")
     a = ap.parse_args()
+    name = "gcpu-python-3.12-" + a.arch.replace("_", "")
+    gpus = GPUS.get(a.arch, "compute capability %s.%s" % (a.arch[3:-1], a.arch[-1]))
+    if shutil.which("cuobjdump"):                                           # e.g. "ELF file 1: python_sql.sm_100.cubin"
+        got = subprocess.run(["cuobjdump", "--list-elf", a.cubin], capture_output=True, text=True).stdout
+        if "." + a.arch + ".cubin" not in got:
+            sys.exit("%s is not an %s cubin: %s" % (a.cubin, a.arch, got.strip()))
     root = os.path.realpath(os.path.join(a.src, ".."))                     # the build root ($NPY of build.sh)
     roots = {os.path.abspath(os.path.join(a.src, "..")).encode(), root.encode(), os.path.dirname(root).encode()}
 
@@ -45,7 +57,7 @@ def main():
             b = b.replace(r, b"/build" + b"_" * (len(r) - 6)) if len(r) > 6 else b
         return b
 
-    files = {"python_sql.cubin": clean(open(a.cubin, "rb").read()), "README.txt": README.encode(), "licenses/SQLite.txt": SQLITE.encode()}
+    files = {"python_sql.cubin": clean(open(a.cubin, "rb").read()), "README.txt": README.format(gpus=gpus).encode(), "licenses/SQLite.txt": SQLITE.encode()}
     modes = {}
     for d, dirs, fs in os.walk(a.usr):
         dirs.sort()
@@ -80,7 +92,7 @@ def main():
     if bad:
         sys.exit("private text left: %s" % bad[:10])
     os.makedirs(a.out, exist_ok=True)
-    out = os.path.join(a.out, NAME + ".tar.gz")
+    out = os.path.join(a.out, name + ".tar.gz")
     with open(out + ".tmp", "wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", compresslevel=9, mtime=0) as gz, \
             tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as t:
         for n in sorted(files):
