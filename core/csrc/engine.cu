@@ -171,6 +171,19 @@ static inline PlanArrays plan_arrays(void *base, const GcpuBoot &b) {
     return a;
 }
 
+// How the resident loop picks the step's graph. With an IF node per captured graph the loop pays for every one of them
+// on every iteration (each is evaluated, and the scheduler sets each handle): about 1.8 us per graph on a B300, ~0.2 ms
+// per step for the ~100 graphs of a hybrid model with MTP, more with the draft rounds' IF nodes. One SWITCH node
+// (CUDA 12.8+) whose branch is the step's graph costs the same as a single IF node whatever the number of graphs.
+// GCPU_GRAPH_SWITCH=0: the IF nodes.
+struct GraphSel {
+    uint32_t on;                                   // SWITCH nodes are in the graph
+    uint32_t n;                                    // branches of the step switch (the non-draft graphs)
+    uint32_t br[GCPU_MAX_GRAPHS];                  // graph -> branch (n: none)
+    cudaGraphConditionalHandle h;                  // the step switch
+    cudaGraphConditionalHandle dr[MAX_DRAFT];      // draft round j: branch = draft bucket
+};
+
 struct Dev {
     GcpuBoot b;
     uint32_t tp;               // tensor-parallel ranks (1: single GPU)
@@ -214,6 +227,7 @@ struct Dev {
     uint32_t mx_size[GCPU_MAX_GRAPHS], mx_rows[GCPU_MAX_GRAPHS], mx_graph[GCPU_MAX_GRAPHS];   // sorted by size
     cudaGraphConditionalHandle loop_h;
     cudaGraphConditionalHandle if_h[GCPU_MAX_GRAPHS];
+    GraphSel sel;              // SWITCH nodes (one per step, one per draft round) instead of an IF node per graph
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -1662,6 +1676,13 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         S->op = s_op; S->graph = s_graph; S->nrows = n; S->ntok = used;
     }
     __syncthreads();
+    if (D->sel.on) {
+        if (tid == 0)
+            cudaGraphSetConditional(D->sel.h, s_graph >= 0 && (uint32_t)s_graph < D->b.n_graphs ? D->sel.br[s_graph] : D->sel.n);
+        if (D->spec_method == GCPU_SPEC_EAGLE)
+            for (uint32_t j = tid; j < D->spec_k; j += blockDim.x)
+                cudaGraphSetConditional(D->sel.dr[j], s_op != OP_NONE && j < S->dk_run ? S->dbi : D->n_dr);
+    } else {
     for (uint32_t g = tid; g < D->b.n_graphs; g += blockDim.x)      // (draft graphs have no node here: no handle)
         if (D->b.graph_kind[g] != GCPU_GRAPH_DRAFT) cudaGraphSetConditional(D->if_h[g], (int)g == s_graph ? 1u : 0u);
     if (D->spec_method == GCPU_SPEC_EAGLE)                      // draft replay j of bucket g
@@ -1669,6 +1690,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             const uint32_t j = q / D->n_dr, g = q % D->n_dr;
             cudaGraphSetConditional(D->dr_h[j][g], s_op != OP_NONE && g == S->dbi && j < S->dk_run ? 1u : 0u);
         }
+    }
     if (tid == 0) cudaGraphSetConditional(D->loop_h, s_stop || D->b.debug_step ? 0u : 1u);
     __syncthreads();
     const uint64_t t_ph3 = globaltimer();
@@ -1906,6 +1928,7 @@ struct FDev {
     cudaGraphConditionalHandle loop_h;
     cudaGraphConditionalHandle if_h[GCPU_MAX_GRAPHS];
     cudaGraphConditionalHandle dr_h[MAX_DRAFT][GCPU_MAX_GRAPHS];
+    GraphSel sel;
 };
 
 template <typename T> __device__ __forceinline__ T vload(const T *p) { return *(const volatile T *)p; }
@@ -2018,11 +2041,19 @@ __global__ void __launch_bounds__(FOLLOW_THREADS) follow_kernel(const FDev *__re
         }
     }
     __syncthreads();
+    if (D->sel.on) {
+        if (tid == 0)
+            cudaGraphSetConditional(D->sel.h, s_op != OP_NONE && s_graph < b.n_graphs ? D->sel.br[s_graph] : D->sel.n);
+        if (D->n_dr)
+            for (uint32_t j = tid; j < b.spec_k; j += blockDim.x)
+                cudaGraphSetConditional(D->sel.dr[j], s_dbs && j < s_dkr ? s_dbi : D->n_dr);
+    } else {
     for (uint32_t g = tid; g < b.n_graphs; g += blockDim.x)
         if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) cudaGraphSetConditional(D->if_h[g], s_op != OP_NONE && g == s_graph ? 1u : 0u);
     for (uint32_t q = tid; q < b.spec_k * D->n_dr; q += blockDim.x) {
         const uint32_t j = q / D->n_dr, g = q % D->n_dr;
         cudaGraphSetConditional(D->dr_h[j][g], s_dbs && g == s_dbi && j < s_dkr ? 1u : 0u);
+    }
     }
     if (tid == 0) {
         cudaGraphSetConditional(D->loop_h, s_stop ? 0u : 1u);
@@ -2103,6 +2134,64 @@ static int add_draft_chain(cudaGraph_t body, const GcpuBoot &b, const uint32_t *
     }
     return 0;
 }
+// SWITCH selection (GraphSel), CUDA 12.8+ (cudaGraphCondTypeSwitch): GCPU_GRAPH_SWITCH=1 on, =0 off; by default on for
+// a single GPU (measured on B300); tensor parallel keeps the IF nodes unless it is set (not yet measured there).
+static bool want_switch(uint32_t tp) {
+#if CUDART_VERSION >= 12080
+    const char *e = getenv("GCPU_GRAPH_SWITCH");
+    if (e && e[0]) return e[0] != '0';
+    return tp <= 1;
+#else
+    (void)tp;
+    return false;
+#endif
+}
+// The handles (before the device copy of the selection): the step switch's branches are the non-draft graphs in order;
+// with EAGLE-style drafts, one switch per draft round.
+static int prep_switch(cudaGraph_t body, const GcpuBoot &b, uint32_t n_draft_rounds, GraphSel &sel) {
+    sel.on = 1; sel.n = 0;
+    for (uint32_t g = 0; g < b.n_graphs; ++g) sel.br[g] = b.graph_kind[g] != GCPU_GRAPH_DRAFT ? sel.n++ : UINT32_MAX;
+    for (uint32_t g = 0; g < b.n_graphs; ++g) if (sel.br[g] == UINT32_MAX) sel.br[g] = sel.n;   // no branch
+    TRY(cudaGraphConditionalHandleCreate(&sel.h, body, 0, 0));
+    for (uint32_t j = 0; j < n_draft_rounds; ++j) TRY(cudaGraphConditionalHandleCreate(&sel.dr[j], body, 0, 0));
+    return 0;
+}
+#if CUDART_VERSION >= 12080
+// The step switch after deps: branch sel.br[g] runs library graph g.
+static int add_step_switch(cudaGraph_t body, const GcpuBoot &b, const cudaGraphNode_t *deps, size_t ndeps, const GraphSel &sel,
+                           cudaGraphNode_t *out) {
+    cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
+    ip.conditional.handle = sel.h; ip.conditional.type = cudaGraphCondTypeSwitch; ip.conditional.size = sel.n;
+    TRY(GCPU_GRAPH_ADD_NODE(out, body, deps, ndeps, &ip));
+    for (uint32_t g = 0; g < b.n_graphs; ++g) {
+        if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;
+        cudaGraphNode_t child;
+        TRY(cudaGraphAddChildGraphNode(&child, ip.conditional.phGraph_out[sel.br[g]], nullptr, 0, (cudaGraph_t)b.graphs[g]));
+    }
+    return 0;
+}
+// EAGLE-style draft rounds as switches: round j's branch g replays draft bucket g; each round waits for the previous.
+static int add_draft_switch_chain(cudaGraph_t body, const GcpuBoot &b, const uint32_t *dr_graph, uint32_t n_dr,
+                                  const GraphSel &sel, std::vector<cudaGraphNode_t> &deps) {
+    for (uint32_t j = 0; j < b.spec_k; ++j) {
+        cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
+        ip.conditional.handle = sel.dr[j]; ip.conditional.type = cudaGraphCondTypeSwitch; ip.conditional.size = n_dr;
+        cudaGraphNode_t in; TRY(GCPU_GRAPH_ADD_NODE(&in, body, deps.data(), deps.size(), &ip));
+        for (uint32_t g = 0; g < n_dr; ++g) {
+            cudaGraphNode_t child;
+            TRY(cudaGraphAddChildGraphNode(&child, ip.conditional.phGraph_out[g], nullptr, 0, (cudaGraph_t)b.graphs[dr_graph[g]]));
+        }
+        deps.assign(1, in);
+    }
+    return 0;
+}
+#else
+static int add_step_switch(cudaGraph_t, const GcpuBoot &, const cudaGraphNode_t *, size_t, const GraphSel &, cudaGraphNode_t *) {
+    return -1;
+}
+static int add_draft_switch_chain(cudaGraph_t, const GcpuBoot &, const uint32_t *, uint32_t, const GraphSel &,
+                                  std::vector<cudaGraphNode_t> &) { return -1; }
+#endif
 static int classify_drafts(const GcpuBoot &b, uint32_t *dr_size, uint32_t *dr_graph, uint32_t *n_dr) {
     std::vector<std::pair<uint32_t, uint32_t>> dr;
     for (uint32_t g = 0; g < b.n_graphs; ++g)
@@ -2563,12 +2652,17 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     wp.conditional.handle = d.loop_h; wp.conditional.type = cudaGraphCondTypeWhile; wp.conditional.size = 1;
     cudaGraphNode_t wn; TRY(GCPU_GRAPH_ADD_NODE(&wn, E->graph, nullptr, 0, &wp));
     cudaGraph_t body = wp.conditional.phGraph_out[0];
+    const bool eagle = d.spec_method == GCPU_SPEC_EAGLE;
+    const bool sw = want_switch(b.tp_size);
+    d.sel = GraphSel{};
+    if (sw) { const int rc = prep_switch(body, b, eagle ? b.spec_k : 0u, d.sel); if (rc) return rc; }
+    else {
     for (uint32_t g = 0; g < b.n_graphs; ++g)   // a handle without a node makes cudaGraphInstantiate fail
         if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) TRY(cudaGraphConditionalHandleCreate(&d.if_h[g], body, 0, 0));
-    const bool eagle = d.spec_method == GCPU_SPEC_EAGLE;
     if (eagle)
         for (uint32_t j = 0; j < b.spec_k; ++j)
             for (uint32_t g = 0; g < d.n_dr; ++g) TRY(cudaGraphConditionalHandleCreate(&d.dr_h[j][g], body, 0, 0));
+    }
     TRY(cudaMalloc(&E->d_dev, sizeof(Dev)));
     TRY(cudaMemcpy(E->d_dev, &d, sizeof d, cudaMemcpyHostToDevice));
     void *args[] = {&E->d_dev};
@@ -2590,10 +2684,13 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     cudaGraphNode_t before = cn;                                // the model step waits for this node
     if (eagle) {                                                // sched -> draft replays -> fill -> model step
         std::vector<cudaGraphNode_t> deps{cn};
-        { const int rc = add_draft_chain(body, b, d.dr_graph, d.n_dr, d.dr_h, deps); if (rc) return rc; }
+        { const int rc = sw ? add_draft_switch_chain(body, b, d.dr_graph, d.n_dr, d.sel, deps)
+                            : add_draft_chain(body, b, d.dr_graph, d.n_dr, d.dr_h, deps); if (rc) return rc; }
         kp.func = (void *)fill_kernel; kp.gridDim = dim3(1); kp.blockDim = dim3(MAXB);
         TRY(cudaGraphAddKernelNode(&before, body, deps.data(), deps.size(), &kp));
     }
+    if (sw) { cudaGraphNode_t sn_; const int rc = add_step_switch(body, b, &before, 1, d.sel, &sn_); if (rc) return rc; }
+    else
     for (uint32_t g = 0; g < b.n_graphs; ++g) {
         if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;      // draft graphs run only in the replay chain
         cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
@@ -2757,14 +2854,19 @@ extern "C" int gcpu_follower_create(const GcpuBoot *bp, const void *plan_handle,
     wp.conditional.handle = f.loop_h; wp.conditional.type = cudaGraphCondTypeWhile; wp.conditional.size = 1;
     cudaGraphNode_t wn; TRY(GCPU_GRAPH_ADD_NODE(&wn, E->graph, nullptr, 0, &wp));
     cudaGraph_t body = wp.conditional.phGraph_out[0];
-    for (uint32_t g = 0; g < b.n_graphs; ++g)
-        if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) TRY(cudaGraphConditionalHandleCreate(&f.if_h[g], body, 0, 0));
+    const bool sw = want_switch(b.tp_size);
     uint32_t dr_size[GCPU_MAX_GRAPHS], dr_graph[GCPU_MAX_GRAPHS];
     { const int rc = classify_drafts(b, dr_size, dr_graph, &f.n_dr); if (rc) return rc; }
     const bool eagle = b.spec_method == GCPU_SPEC_EAGLE;
     if (!eagle) f.n_dr = 0;
+    f.sel = GraphSel{};
+    if (sw) { const int rc = prep_switch(body, b, eagle ? b.spec_k : 0u, f.sel); if (rc) return rc; }
+    else {
+    for (uint32_t g = 0; g < b.n_graphs; ++g)
+        if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) TRY(cudaGraphConditionalHandleCreate(&f.if_h[g], body, 0, 0));
     for (uint32_t j = 0; j < (eagle ? b.spec_k : 0u); ++j)
         for (uint32_t g = 0; g < f.n_dr; ++g) TRY(cudaGraphConditionalHandleCreate(&f.dr_h[j][g], body, 0, 0));
+    }
     TRY(cudaMalloc(&E->d_fdev, sizeof(FDev)));
     TRY(cudaMemcpy(E->d_fdev, &f, sizeof f, cudaMemcpyHostToDevice));
     void *args[] = {&E->d_fdev};
@@ -2773,12 +2875,14 @@ extern "C" int gcpu_follower_create(const GcpuBoot *bp, const void *plan_handle,
     cudaGraphNode_t fn; TRY(cudaGraphAddKernelNode(&fn, body, nullptr, 0, &kp));
     if (eagle) {                                                // follow -> draft replays -> fill -> model step
         std::vector<cudaGraphNode_t> deps{fn};
-        { const int rc = add_draft_chain(body, b, dr_graph, f.n_dr, f.dr_h, deps); if (rc) return rc; }
+        { const int rc = sw ? add_draft_switch_chain(body, b, dr_graph, f.n_dr, f.sel, deps)
+                            : add_draft_chain(body, b, dr_graph, f.n_dr, f.dr_h, deps); if (rc) return rc; }
         kp.func = (void *)ffill_kernel; kp.gridDim = dim3(1); kp.blockDim = dim3(MAXB);
         TRY(cudaGraphAddKernelNode(&fn, body, deps.data(), deps.size(), &kp));
     }
     std::vector<cudaGraphNode_t> ifs;
-    for (uint32_t g = 0; g < b.n_graphs; ++g) {
+    if (sw) { cudaGraphNode_t sn_; const int rc = add_step_switch(body, b, &fn, 1, f.sel, &sn_); if (rc) return rc; ifs.push_back(sn_); }
+    for (uint32_t g = 0; g < (sw ? 0u : b.n_graphs); ++g) {
         if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;
         cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
         ip.conditional.handle = f.if_h[g]; ip.conditional.type = cudaGraphCondTypeIf; ip.conditional.size = 1;
