@@ -40,6 +40,34 @@ def claim_shm(name, probe_s=0.3):
     os.unlink(path)
 
 
+def resident_blocks(a):
+    """Thread blocks of GCPU's own kernels that stay resident while the model runs: agentd's dispatcher and workers,
+    python3's serve kernels (plus the bridge kernel of its MPS sidecar) and the C toolchain's slots. Each can take a
+    whole SM (up to 255 registers per thread)."""
+    if not a.agentd:
+        return 0
+    w = max(1, min(a.agentd_workers or int(os.environ.get("AGENTD_WORKERS") or 4), a.agentd))
+    n = w + 1
+    if os.environ.get("AGENTD_PYTHON_NATIVE") or a.agentd_python or a.agentd_py_cubin:
+        n += a.agentd_py_slots or int(os.environ.get("AGENTD_PY_SLOTS") or w)
+        n += os.environ.get("AGENTD_NPY_MPS") == "1"
+    if os.environ.get("AGENTD_CC_FS"):
+        n += int(os.environ.get("AGENTD_CC_SLOTS") or w)
+    return n
+
+
+def reserve_resident_sms(a):
+    """Blackwell: vLLM runs the MoE of models like Qwen4 with TRT-LLM's kernels (FlashInfer), whose routing kernel for
+    medium token counts is a grid-synchronized kernel with one block on every SM but a reserve
+    (FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS, default 8). Its blocks wait for each other, so if GCPU's resident
+    kernels hold more SMs than the reserve, it never finishes and the engine stops (seen on B300: agentd + python3 =
+    10 blocks). Add them to the reserve, unless it was set by hand."""
+    key = "FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS"
+    n = resident_blocks(a)
+    if n and key not in os.environ:
+        os.environ[key] = str(8 + n)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -124,6 +152,7 @@ def main(argv=None):
     ap.add_argument("--rank", type=int, default=0, help=argparse.SUPPRESS)       # set for ranks > 0 by rank 0
     ap.add_argument("--dist-init", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    reserve_resident_sms(a)
     if a.kv_block and a.adapter == "vllm32" and not os.environ.get("GCPU_KV_BLOCK"):
         os.environ["GCPU_KV_BLOCK"] = str(a.kv_block)    # read by the vllm32 adapter when it builds vLLM's config
     if a.tenant_isolation:
