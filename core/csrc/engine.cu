@@ -57,7 +57,7 @@
 #define MAX_TP 8                // tensor-parallel ranks
 #define MAX_DRAFT 7             // draft tokens per row at most
 #define MAX_SLOTS 256
-#define MAX_CK 256              // hybrid prompt cache: checkpoints
+#define MAX_CK 1024             // hybrid prompt cache: checkpoints
 #define MAXCP 512               // pages copied per iteration (snapshots and restores)
 #define ADMIT_PER_ITER 64       // request records consumed per loop iteration at most
 #define ALLOC_PER_ITER 64       // waiting requests given KV per loop iteration at most
@@ -85,6 +85,7 @@ struct Slot {
     uint32_t ckpt;                    // hybrid prompt cache: checkpoint the state after this many tokens (0: none)
     uint32_t ckpt2;                   //   and at the end of the prompt (whole blocks): the next turn of a conversation
                                       //   starts with this prompt, so it resumes from there instead of the start
+    uint32_t begun;                   // this turn's prefill has run a step (prefill order: never overtaken then)
     float acc;                        // speculation: running acceptance rate of this request's drafts
     uint32_t rot;                     // hybrid: rotation of the slot's state blocks (0: vLLM's num_accepted scheme)
     uint32_t nacc;                    // hybrid + speculation: tokens accepted by the slot's last step (1 + drafts)
@@ -202,6 +203,8 @@ struct Dev {
     uint32_t n_ck, ck_base;    // hybrid prompt cache: checkpoints; first reserved page (n_ck * nfg pages)
     uint32_t ck_tail;          // also checkpoint the end of every new prompt (GCPU_PROMPT_CACHE_TAIL=0: only `ckpt`)
     uint32_t ck_stride;        // and every ck_stride prompt tokens of a prefill (GCPU_PROMPT_CACHE_STRIDE, whole blocks; 0: off)
+    uint32_t srpt;             // prefill order: least remaining prompt first (not overtaking a running prefill), aged by
+                               // this many tokens per ms waited (GCPU_PREFILL_SRPT, e.g. 48); 0 (default): arrival order
     uint32_t *ck_blk;          // [n_ck, max_blocks_per_seq] the prefix KV blocks each checkpoint pins
     // PREFILL_FRESH / PREFILL_CONT graphs by (tokens per row, rows): every row runs exactly pf_size tokens
     uint32_t n_pf, pf_size[GCPU_MAX_GRAPHS], pf_rows[GCPU_MAX_GRAPHS], pf_graph[GCPU_MAX_GRAPHS];
@@ -471,6 +474,22 @@ __device__ __forceinline__ uint64_t sched_key(const Slot &sl, uint64_t now) {
     uint64_t slack = 0xFFFFFFull;
     if (sl.deadline) slack = sl.deadline > now ? min((unsigned long long)((sl.deadline - now) >> 16), 0xFFFFFEull) : 0ull;   // 65.5 us units
     return ((uint64_t)(255u - min(sl.priority, 255u)) << 56) | (slack << 32) | sl.order;
+}
+
+// Prefill rows with GCPU_PREFILL_SRPT set (off by default): priority, then deadline, then a prefill already running,
+// then the least remaining prompt, then arrival. AgentX replays on B300 (Qwen4, 8 sessions): first token p90 262 ms vs
+// 281 ms in arrival order, but p99 862 vs 827 ms, as the slowest first tokens are long first turns. Arrival order is the
+// default. A short turn (a tool result resuming from the prompt cache) no longer waits behind another request's long
+// prefill that has not started (60k tokens take ~1 s on a B300), but a running prefill is never overtaken: the long
+// first turns of sessions are the slowest first tokens, and letting short turns cut in made them slower still. Every
+// millisecond a request has waited counts as D->srpt tokens done, so a long prompt is not passed for long either.
+__device__ __forceinline__ uint64_t prefill_key(const Dev *D, const Slot &sl, uint64_t now) {
+    const uint64_t k = sched_key(sl, now);
+    if (!D->srpt) return k;
+    const uint64_t waited_ms = now > sl.t_ready ? (now - sl.t_ready) / 1000000ull : 0ull;
+    const uint64_t rem = sl.len > sl.kv ? sl.len - sl.kv : 0ull, age = waited_ms * D->srpt;
+    const uint64_t eff = sl.begun ? 0ull : rem > age ? rem - age : 0ull;
+    return (k & ~0xFFFFFFFFull) | (min(eff, (uint64_t)0x1FFFF) << 15) | (sl.order & 0x7FFFu);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1166,7 +1185,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                             } else S->stat[GCPU_STAT_RESUMED]++;
                             s_dst = (int)(sl - D->slots); s_off = len0;
                             sl->lane = lane;                       // this turn's tokens go to the lane that asked
-                            sl->len = len; sl->state = SLOT_WAIT; sl->gen = 0; sl->max_new = max_new;
+                            sl->len = len; sl->state = SLOT_WAIT; sl->gen = 0; sl->max_new = max_new; sl->begun = 0;
                             sl->temperature = h->temperature; sl->seed = h->seed; sl->priority = h->priority;
                             sl->top_kp = h->top_kp;
                             sl->flags = h->flags;
@@ -1382,7 +1401,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         for (uint32_t sc = 0, s = S->rr % NS; sc < NS; ++sc, s = (s + 1) % NS) {   // decode rows round-robin
             if (s_st[s] == 1) dec[ndec++] = s;
             else if (s_st[s] == 2) {                           // prefill rows in scheduling order
-                const uint64_t key = sched_key(D->slots[s], now);
+                const uint64_t key = prefill_key(D, D->slots[s], now);
                 uint32_t k = npf++;
                 while (k > 0 && pkey[k - 1] > key) { pf[k] = pf[k - 1]; pkey[k] = pkey[k - 1]; --k; }
                 pf[k] = s; pkey[k] = key;
@@ -1467,6 +1486,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 const Slot &o = D->slots[cand[r]];
                 S->rows[r] = cand[r]; S->row_n[r] = T; S->row_p0[r] = o.kv; S->row_sample[r] = T == o.len - o.kv;
                 S->row_qs[r] = r * T; S->row_d[r] = 0; S->row_lg[r] = r;
+                D->slots[cand[r]].begun = 1;
             }
             S->row_qs[P] = P * T;
             n = P; used = P * T; nlg = P;
@@ -1557,6 +1577,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                     const Slot &sl = D->slots[cand[j]];
                     const uint32_t take = min(csz[j], cap - used);
                     S->rows[n] = cand[j]; S->row_n[n] = take; S->row_p0[n] = sl.kv; S->row_sample[n] = take == csz[j];
+                    D->slots[cand[j]].begun = 1;
                     S->row_qs[n] = used; S->row_d[n] = 0; S->row_lg[n] = nlg++; ++n; used += take;
                     S->stat[GCPU_STAT_MIXED_PREFILL_ROWS]++; S->stat[GCPU_STAT_PREFILL_TOKENS] += take;
                 }
@@ -1565,6 +1586,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                     const Slot &sl = D->slots[pf[k]];
                     const uint32_t rem = sl.len - sl.kv, take = min(rem, T - used);
                     S->rows[n] = pf[k]; S->row_n[n] = take; S->row_p0[n] = sl.kv; S->row_sample[n] = take == rem;
+                    D->slots[pf[k]].begun = 1;
                     S->row_qs[n] = used; S->row_d[n] = 0; S->row_lg[n] = nlg++; ++n; used += take;
                     S->stat[GCPU_STAT_MIXED_PREFILL_ROWS]++; S->stat[GCPU_STAT_PREFILL_TOKENS] += take;
                 }
@@ -2635,6 +2657,7 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     d.n_ck = d.hybrid && b.prefix_cache && b.tp_size <= 1 && b.kv_pool && b.kv_page_bytes % 16 == 0 ?
              std::min(b.n_ckpt, (uint32_t)MAX_CK) : 0u;
     { const char *ct = getenv("GCPU_PROMPT_CACHE_TAIL"); d.ck_tail = d.n_ck && !(ct && ct[0] == '0') ? 1u : 0u; }
+    { const char *sp = getenv("GCPU_PREFILL_SRPT"); d.srpt = sp && *sp ? (uint32_t)atoi(sp) : 0u; }
     {   // a later prompt that departs from this one before its end resumes from the last stride point before that
         const char *cs = getenv("GCPU_PROMPT_CACHE_STRIDE");
         const uint32_t v = cs && *cs ? (uint32_t)atoi(cs) : 16384u;

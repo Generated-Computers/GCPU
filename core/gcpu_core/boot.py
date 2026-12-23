@@ -73,7 +73,7 @@ def main(argv=None):
     ap.add_argument("--model", required=True)
     ap.add_argument("--adapter", default="vllm", choices=["vllm", "hf", "vllm32"],
                     help="vllm32: vLLM >= 0.32 runner for hybrid state-space models (Qwen4-35B-A3B)")
-    ap.add_argument("--prefill-sizes", default="1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192",
+    ap.add_argument("--prefill-sizes", default="1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,16384",
                     help="vllm32: exact prefill graph sizes per row (a prompt is split into these)")
     ap.add_argument("--prefill-rows", default="1,2,4,8,16",
                     help="vllm32: rows of the prefill graphs (P rows x T tokens, P*T <= the largest size)")
@@ -116,8 +116,8 @@ def main(argv=None):
                     help="vllm32: tokens per attention KV page (0: vLLM's choice, 16). On hybrid models vLLM pads small "
                          "attention pages up to the recurrent-state page; Qwen4-35B-A3B: 64 fills the same 2.1 MiB pages "
                          "with 4x the tokens, at the same decode speed")
-    ap.add_argument("--prompt-cache", type=int, default=256, metavar="N",
-                    help="vllm32 (hybrid models): keep N recurrent-state checkpoints (at most 256, least recently used "
+    ap.add_argument("--prompt-cache", type=int, default=1024, metavar="N",
+                    help="vllm32 (hybrid models): keep N recurrent-state checkpoints (at most 1024, least recently used "
                          "first out, also when KV blocks run short) of prompt prefixes: a SUBMIT's ckpt field (e.g. the "
                          "shared system + tools prompt), the end of every new prompt, where the next turn of a "
                          "conversation resumes (GCPU_PROMPT_CACHE_TAIL=0: off), and every GCPU_PROMPT_CACHE_STRIDE "
