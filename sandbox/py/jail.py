@@ -460,8 +460,13 @@ exit $rc
             open(os.path.join(stage, "sync.py"), "w").write(SYNC)
             open(os.path.join(stage, "marker"), "w").close()
             os.utime(os.path.join(stage, "marker"), (t_old + 1, t_old + 1))
-            fd = os.open(os.path.join(self._tmp, "bpf"), os.O_RDONLY)
             flat = jail_mode() == "bwrap"
+            if flat and len(files) + len(dirs) + 1 > int(L["inodes"]):
+                # bwrap's tmpfs has no inode limit: a snapshot over it is refused here, as the outer stage's copy would be
+                return {"exit": 125, "out": "Error: could not copy the workspace into the host jail (it must fit in %s and "
+                        "%d inodes).\n" % (L["disk"], int(L["inodes"])), "err": "", "wall": 0.0, "killed": False,
+                        "changed": {}, "deleted": [], "dirs": []}
+            fd = os.open(os.path.join(self._tmp, "bpf"), os.O_RDONLY)
             rfd = wfd = None
             try:
                 if flat:
@@ -483,6 +488,8 @@ exit $rc
                 os.close(fd)
                 if wfd is not None:
                     os.close(wfd)
+                if p is None and rfd is not None:      # the jail did not start: nothing reads the pipe
+                    os.close(rfd)
             result = []
             if flat:                            # the changes, at most the workspace size limit (+ the lists)
                 cap = size_bytes(L["disk"]) + (64 << 20)

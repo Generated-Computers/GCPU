@@ -4,14 +4,16 @@
 set -e
 cd "$(dirname "$0")/.."
 PY=${PY:-python3}
-# The jail's outer stage needs `unshare --user`. Where the host forbids it (Ubuntu 23.10+ AppArmor, see
-# docs/SECURITY_DEPLOYMENT.md item 4) every jail call fails, and the bash comparison would report each of its ~570
-# cases as a mismatch. Say why instead, run everything else, and still fail at the end.
+# Where the jail cannot run a command at all (no bwrap, or no user namespaces even for bwrap), the bash comparison
+# would report each of its ~570 cases as a mismatch. Say why instead, run everything else, and still fail at the end.
+# (Where only `unshare --user` is blocked, as on Ubuntu 23.10+, the jail runs on bwrap alone: sandbox/py/jail.py.)
 JAIL=1
-if ! err=$(unshare --user --map-root-user --mount -- true 2>&1); then
+if ! err=$(cd sandbox/py && $PY -c 'import jail; r = jail.Jail(limits={"disk": "16m"}).run("echo ok"); assert r["out"] == "ok\n", r; print(jail.jail_mode())' 2>&1); then
   JAIL=0
-  echo "!! host jail unavailable: \`unshare --user\` failed: $err"
+  echo "!! host jail unavailable: $err" | tail -3
   echo "!! skipping the two jail tests (shell vs bash, jail unit). See docs/SECURITY_DEPLOYMENT.md, item 4."
+else
+  echo "== host jail: $err mode"
 fi
 if [ $JAIL = 1 ]; then
   echo "== shell: GPU shell (host build) vs bash, unit cases"

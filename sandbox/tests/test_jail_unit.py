@@ -42,6 +42,8 @@ def case_too_many(j):
 
 
 def case_inode_cap(j):
+    if jail.jail_mode() == "bwrap":
+        return None                      # bwrap's tmpfs has no inode limit (jail.py): the snapshot check is all there is
     # the command itself cannot create more files than the cap
     r = j.run("i=0; while [ $i -lt 500 ]; do touch f$i 2>/dev/null || break; i=$((i+1)); done; echo made=$i")
     made = int(r["out"].strip().split("=")[1]) if r["out"].startswith("made=") else -1
@@ -117,6 +119,9 @@ def main():
         for name, fn, cleanup in CASES:
             fd0 = nfds()
             ok = fn(j)
+            if ok is None:
+                print("  %-60s %s" % (name, "n/a (%s mode)" % jail.jail_mode()))
+                continue
             ok = ok and not stages(j) and (not cleanup or nfds() == fd0)
             print("  %-60s %s" % (name, "ok" if ok else "FAIL"))
             bad += not ok
