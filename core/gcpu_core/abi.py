@@ -31,7 +31,8 @@ STATS = ["iters", "idle_iters", "decode_steps", "decode_rows", "decode_pad_rows"
          "resumed", "parked", "waiting", "kv_cached_blocks", "prefix_query_tokens", "prefix_hit_tokens",
          "cache_inserts", "cache_dedups", "cache_evictions", "preemptions", "deadline_misses", "ph_cache_ns",
          "coalesce_holds", "planned_steps", "pad_fill_tokens", "record_waits",
-         "verify_steps", "draft_tokens", "accepted_tokens", "tp_wait_ns", "step_ns", "draft_ns"]
+         "verify_steps", "draft_tokens", "accepted_tokens", "tp_wait_ns", "step_ns", "draft_ns",
+         "verify_cap_sum", "verify_room_clamps", "verify_nodraft_rows"]
 GEOM = ("magic", "version", "req_cap", "req_rec_bytes", "tok_cap", "tok_rec_bytes", "req_off", "tok_off", "max_prompt",
         "vocab", "max_model_len", "nslots", "block_size", "nblocks", "prefix_cache", "nlanes")
 

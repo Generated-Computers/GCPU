@@ -75,7 +75,7 @@ def main(argv=None):
                     help="vllm32: vLLM >= 0.32 runner for hybrid state-space models (Qwen4-35B-A3B)")
     ap.add_argument("--prefill-sizes", default="1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,16384",
                     help="vllm32: exact prefill graph sizes per row (a prompt is split into these)")
-    ap.add_argument("--prefill-rows", default="1,2,4,8,16",
+    ap.add_argument("--prefill-rows", default="1,2,4,8,16,32,64",
                     help="vllm32: rows of the prefill graphs (P rows x T tokens, P*T <= the largest size)")
     ap.add_argument("--gpu-mem", type=float, default=0.85, help="vllm32: gpu_memory_utilization for the KV pool")
     ap.add_argument("--debug-steps", action="store_true",

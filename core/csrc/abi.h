@@ -28,7 +28,7 @@
 #define GCPU_REQ_MAGIC 0x51455247u  /* 'GREQ' */
 #define GCPU_MAX_CLIENTS 64     /* lanes */
 #define GCPU_MAX_EOS 8
-#define GCPU_MAX_GRAPHS 192
+#define GCPU_MAX_GRAPHS 320
 #define GCPU_CLIENT_OFF 0xFFFFFFFFFFFFFFFFull
 
 enum { GCPU_REQ_SUBMIT = 1, GCPU_REQ_CANCEL = 2, GCPU_REQ_RESUME = 3 };
@@ -81,7 +81,10 @@ enum {  /* GcpuCtrl.stat[] */
     GCPU_STAT_VERIFY_STEPS, GCPU_STAT_DRAFT_TOKENS, GCPU_STAT_ACCEPTED_TOKENS,   /* drafts proposed / accepted */
     GCPU_STAT_TP_WAIT_NS,                           /* rank 0 waiting for the other ranks' sampling results */
     GCPU_STAT_STEP_NS, GCPU_STAT_DRAFT_NS,          /* sched end -> next sample start; EAGLE: sched end -> fill */
-    GCPU_NSTAT = 46
+    GCPU_STAT_VERIFY_CAP_SUM, GCPU_STAT_VERIFY_ROOM_CLAMPS,   /* drafts per row of each VERIFY step, summed; steps whose
+                                                    depth a row's output limit (max_new) or the context kept below spec_k */
+    GCPU_STAT_VERIFY_NODRAFT_ROWS,                  /* VERIFY rows with fewer real drafts than the step's depth */
+    GCPU_NSTAT = 49
 };
 
 typedef struct {               /* client-written, one per lane */

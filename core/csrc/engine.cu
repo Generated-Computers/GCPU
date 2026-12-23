@@ -985,8 +985,14 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 }
                 if (nd) {
                     stat_add(S, GCPU_STAT_DRAFT_TOKENS, nd); stat_add(S, GCPU_STAT_ACCEPTED_TOKENS, acc);
-                    sl.acc = 0.75f * sl.acc + 0.25f * ((float)acc / (float)nd);
-                    atomicAdd(&s_nd, nd); atomicAdd(&s_nacc, acc);
+                    // acc: the chance that a draft is accepted given that the ones before it were, which the planner
+                    // multiplies per position. Drafts after the first rejected one are never tried, so it is accepted /
+                    // positions tried (the accepted ones and the first rejected one), a running ratio over about 6
+                    // tries. (accepted / drafted, as before, averages ~0.49 where the rate is 0.65 with 3 drafts, which
+                    // made deeper drafts look worse than they are.)
+                    const uint32_t tried = acc + (acc < nd ? 1u : 0u);
+                    sl.acc = (6.0f * sl.acc + (float)acc) / (6.0f + (float)tried);
+                    atomicAdd(&s_nd, tried); atomicAdd(&s_nacc, acc);
                 }
             }
             // KV is valid for the row's input tokens up to the last accepted draft (rejected drafts' entries are
@@ -1017,7 +1023,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         if (tid == 0) {
             for (uint32_t j = 0; j < nprev; ++j) S->tok_tail[D->slots[S->rows[j]].lane] += s_prod[j];
             S->op = OP_NONE;
-            if (s_nd) S->acc_all = 0.9f * S->acc_all + 0.1f * ((float)s_nacc / (float)s_nd);
+            if (s_nd) S->acc_all = (64.0f * S->acc_all + (float)s_nacc) / (64.0f + (float)s_nd);   // same, over ~64 tries
         }
     }
     __syncthreads();
@@ -1687,6 +1693,17 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                    }()) {
             const uint32_t k = (uint32_t)s_size, cap = (uint32_t)s_rows;
             uint32_t dmax = 0;
+            {
+                uint32_t room = min(D->spec_k, (uint32_t)MAX_DRAFT), nod = 0;
+                for (uint32_t i = 0; i < ndec; ++i) {
+                    const Slot &o = D->slots[dec[i]];
+                    room = min(room, min(o.max_new - o.gen - 1, L - o.len));
+                    nod += dcap(dec[i], cap) < cap;
+                }
+                S->stat[GCPU_STAT_VERIFY_CAP_SUM] += cap;
+                S->stat[GCPU_STAT_VERIFY_ROOM_CLAMPS] += room < min(D->spec_k, (uint32_t)MAX_DRAFT);
+                S->stat[GCPU_STAT_VERIFY_NODRAFT_ROWS] += nod;
+            }
             for (uint32_t i = 0; i < ndec; ++i) {
                 const uint32_t s = dec[i], d = D->hybrid ? cap : dcap(s, cap);
                 S->rows[n] = s; S->row_n[n] = 1 + d; S->row_d[n] = d; S->row_p0[n] = s_kv[s]; S->row_sample[n] = 1;
@@ -2656,6 +2673,15 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     // handed out
     d.n_ck = d.hybrid && b.prefix_cache && b.tp_size <= 1 && b.kv_pool && b.kv_page_bytes % 16 == 0 ?
              std::min(b.n_ckpt, (uint32_t)MAX_CK) : 0u;
+    if (d.n_ck && b.nfg) {   // checkpoints take at most 1/8 of the KV pool (a large model has fewer, larger pages)
+        const uint64_t slot_res = (uint64_t)b.nslots * d.b.fg_spb;
+        const uint64_t avail = NB > 1 + slot_res + b.max_blocks_per_seq ? NB - 1 - slot_res - b.max_blocks_per_seq : 0;
+        const uint32_t cap = (uint32_t)std::min<uint64_t>(avail / 8 / b.nfg, (uint64_t)MAX_CK);
+        if (d.n_ck > cap) {
+            fprintf(stderr, "gcpu: prompt cache: %u checkpoints (asked %u): at most 1/8 of the %u KV pages\n", cap, d.n_ck, NB);
+            d.n_ck = cap;
+        }
+    }
     { const char *ct = getenv("GCPU_PROMPT_CACHE_TAIL"); d.ck_tail = d.n_ck && !(ct && ct[0] == '0') ? 1u : 0u; }
     { const char *sp = getenv("GCPU_PREFILL_SRPT"); d.srpt = sp && *sp ? (uint32_t)atoi(sp) : 0u; }
     {   // a later prompt that departs from this one before its end resumes from the last stride point before that
