@@ -7,6 +7,7 @@ verifies all 7 tests pass and VRAM stays bounded, and cleanly shuts
 down the MPS daemon.
 """
 import argparse
+import ctypes
 import os
 import shutil
 import subprocess
@@ -16,6 +17,20 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SBX = os.path.dirname(HERE)
+
+
+def sm_count(gpu):
+    """Streaming multiprocessors of nvidia-smi's GPU `gpu` (PCI bus order), or 108 (A100) if the driver cannot say."""
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    try:
+        cu = ctypes.CDLL("libcuda.so.1")
+        d, n = ctypes.c_int(0), ctypes.c_int(0)
+        if cu.cuInit(0) == 0 and cu.cuDeviceGet(ctypes.byref(d), int(gpu)) == 0 and \
+                cu.cuDeviceGetAttribute(ctypes.byref(n), 16, d) == 0 and n.value > 0:   # CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+            return n.value
+    except OSError:
+        pass
+    return 108
 
 
 def main():
@@ -70,7 +85,10 @@ def main():
         wall = time.monotonic() - t0
         print(f"test_npyvm_mps: exit={p.returncode} wall={wall:.2f}s peak_gpu_vram={peak_mib} MiB (pct={a.pct}%)")
         assert p.returncode == 0, f"agentd_py.py failed under MPS (rc={p.returncode})"
-        assert peak_mib < 9000, f"expected bounded VRAM under MPS, saw {peak_mib} MiB"     # agentd's stacks 3.4 GiB, python3's 2 GiB
+        # agentd's stacks 3.4 GiB and python3's 2 GiB on an A100 (108 SMs): stack memory is reserved per SM, so the
+        # bound grows with the GPU (B300, 148 SMs: 12.3 GB; measured 11.2 GB)
+        bound = 9000 * sm_count(a.gpu) // 108
+        assert peak_mib < bound, f"expected bounded VRAM under MPS (< {bound} MiB), saw {peak_mib} MiB"
     finally:
         subprocess.run(["nvidia-cuda-mps-control"], input="quit\n", text=True, env=env,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
