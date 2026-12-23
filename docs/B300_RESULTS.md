@@ -159,28 +159,37 @@ GPU). The remaining gap on some prompts is the loop's other per-step work and th
 `vllm serve ... --enable-prefix-caching --max-model-len 131072`, MTP 3 on both, one GPU each. Prompts average 79k
 tokens, outputs ~300; successive turns share almost all of their prompt.
 
-| 8 sessions | vLLM 0.32 | GCPU before | GCPU after |
-|---|---:|---:|---:|
-| Prompt tokens served from the prefix cache | 94% | 0% | 86% |
-| Time to first token p50 / p90 / p99 (ms) | 230 / 330 / 835 | 3652 / - / - | **121** / 1071 / 2669 |
-| Request latency p50 / p90 / p99 (ms) | 1183 / 4379 / 15737 | 9179 / - / - | **1008 / 3895 / 14067** |
-| Inter-token latency p50 / p99 (ms) | 2.8 / 4.5 | 14.5 / - | **2.0** / 14.6 |
-| Output tokens/s per session, p50 | 357 | 69 | **490** |
-| Requests in 600 s / output tokens/s | 328 / 381 | 261 / 220 | **333 / 387** |
+| 8 sessions | vLLM 0.32 | GCPU, no reuse | GCPU, end-of-prompt checkpoints | GCPU, all changes |
+|---|---:|---:|---:|---:|
+| Prompt tokens served from the prefix cache | 94% | 0% | 86-88% | 92% |
+| Time to first token p50 / p90 / p99 (ms) | 230 / 330 / 835 | 3652 / - / - | 121 / 1071 / 2669 | **115 / 248** / 935 |
+| Request latency p50 / p90 / p99 (ms) | 1183 / 4379 / 15737 | 9179 / - / - | 1008 / 3895 / 14067 | **818 / 3130 / 11426** |
+| Inter-token latency p50 / p90 / p99 (ms) | 2.8 / 3.6 / 4.5 | 14.5 / - / - | 2.0 / 3.3 / 14.6 | **2.0 / 2.7 / 3.9** |
+| Requests in 600 s / output tokens/s | 328 / 381 | 261 / 220 | 333 / 387 | **340 / 395** |
 
 Both generate the traces' output lengths (`ignore_eos`, which the AgentX scenario sends; GCPU's chat API accepts it
-now; "GCPU before" ignored it and stopped at end-of-turn tokens). vLLM was measured alone and next to another replay
-with the same result.
+now; the "no reuse" run ignored it and stopped at end-of-turn tokens). vLLM was measured alone and next to another
+replay with the same result.
 
-At 16 sessions the two replays sampled different requests (average output 997 tokens on vLLM, 545 on GCPU), so only
-the per-token figures compare: time to first token p50 119 ms (vLLM 228), p90 1473 ms (359); inter-token latency p50
-2.1 ms (3.2), p99 14.4 ms (6.1).
+What closed the gap, in order:
+- **A hybrid model's prefix hit needs its recurrent state at the end of the hit.** The chat API checkpointed only the
+  shared system + tools prefix, so every turn recomputed its whole history. The engine now also checkpoints the end of
+  every new prompt.
+- **The slow first tokens that remained were mid-session turns recomputing everything.** Capturing the prompts the
+  server received and replaying them through the checkpoint pool reproduced the engine's hit rate exactly: with 32
+  checkpoints, sessions and their sub-agents evicted each other's, and a prompt that departs from an earlier one before
+  its end found no checkpoint before that point. Now: 256 checkpoints, one every 16384 prompt tokens of a prefill
+  (`GCPU_PROMPT_CACHE_STRIDE`), and checkpoints are dropped (least recently used) when KV blocks run short.
+- **Prefill of new context** was 17% slower than vLLM's (47k vs 56k tokens/s); 4096- and 8192-token prefill graphs
+  (now in the defaults) bring it to 56k.
+- **The previous answer:** the chat API keeps a finished conversation parked (KV + state after its last token) and
+  resumes it when the next request starts with its prompt + answer (`gcpu_serve --api-parked`). A replay of recorded
+  traces sends recorded answers, so it rarely resumes (4 of 340); a real agent loop sends the model's own answer back
+  (a 5-turn chat: 4 of 5 turns resumed, answers identical to the run without it).
 
-A hybrid model's prefix hit needs its recurrent state at the end of the hit. The chat API checkpointed only the shared
-system + tools prefix, so a conversation's next turn recomputed its whole history (72k tokens per request here). The
-engine now also checkpoints the end of every new prompt (`GCPU_PROMPT_CACHE_TAIL=0`: off; up to 64 checkpoints,
-default 32), where the next turn resumes. The first turn of a session still prefills everything, which is GCPU's
-p90/p99 time to first token; vLLM also caches the previous answer.
+At 16 sessions (before the last two changes) the two replays sampled different requests (average output 997 tokens on
+vLLM, 545 on GCPU), so only the per-token figures compare: time to first token p50 119 ms (vLLM 228), p90 1473 ms
+(359); inter-token latency p50 2.1 ms (3.2), p99 14.4 ms (6.1).
 
 ## Not done yet
 
