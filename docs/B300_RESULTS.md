@@ -193,6 +193,10 @@ What closed the gap, in order:
   traces sends recorded answers, so it rarely resumes (4 of 340); a real agent loop sends the model's own answer back
   (a 5-turn chat: 4 of 5 turns resumed, answers identical to the run without it).
 
+Prefill rows of any length (see the chat-prompt section below), A/B at the same time on two GPUs, 8 sessions, one run
+each: time to first token p50 / p90 / p99 87 / 213 / 934 ms with it, 110 / 246 / 950 ms with exact rows; request
+latency p50 / p90 790 / 2852 ms vs 843 / 3054 ms (p99 13115 vs 12138 ms: a few requests); inter-token latency equal.
+
 At 16 sessions (before the last two changes) the two replays sampled different requests (average output 997 tokens on
 vLLM, 545 on GCPU), so only the per-token figures compare: time to first token p50 119 ms (vLLM 228), p90 1473 ms
 (359); inter-token latency p50 2.1 ms (3.2), p99 14.4 ms (6.1).
