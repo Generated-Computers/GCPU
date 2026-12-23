@@ -265,6 +265,8 @@ Hybrid prompt cache (Qwen4-35B-A3B, 1.3k-token prefix): **54–58 ms** warm vs. 
 **Note:** these are A100 results, and they don't all carry over to other GPUs. In particular, the single-stream MTP speedup
 (B=1, +34.8%) is specific to the A100: in an [independent H100 test](docs/H100_RESULTS.md),
 GCPU was 14.9% slower than vLLM at B=1 and 27.1% faster at B=64.
+On a B300 (`ARCH=sm_103`), plain decoding of Qwen3-8B is 7-8% slower than vLLM up to B=32 and even at B=64, with
+64/64 tokens identical; see [B300 results](docs/B300_RESULTS.md).
 
 On plain decoding with Llama-3.1-8B, Qwen3-8B, OLMoE-1B-7B and Qwen3-32B, GCPU is within about 1% of vLLM while using 0.0 s
 of server CPU.
