@@ -27,7 +27,7 @@ libibverbs headers `core/build.sh` now builds the engine and skips only the RDMA
 | `core/tests/acceptance.py --batch-invariant`, Qwen3-8B bf16, 64 requests, 4 client processes | **64/64** token-identical to vLLM; boot process frozen (`T`, 0 CPU ticks) for the whole run; cancel and corrupt-record checks pass |
 | `sandbox/csrc/sh_gpu_test` (GPU shell vs its host build, 585 commands) | **585/585** with an 8 KiB stack; 565/585 with the 6 KiB the test used to suggest (20 commands decline: see "GPU stack" below) |
 | `scripts/demo.py` (forks, GPU shell, encrypted enclave) | all checks pass; RFC 8439 / 7748 self-test PASS |
-| `scripts/test_cpu.sh` | passes, except the two host-jail tests, which cannot run on Ubuntu 23.10+ without an AppArmor profile for `unshare` (see SECURITY_DEPLOYMENT.md item 4) |
+| `scripts/test_cpu.sh` | passes; the host jail runs on bwrap alone here (Ubuntu 26.04 blocks `unshare --user`, SECURITY_DEPLOYMENT.md item 4): jail unit 8/8 (1 n/a), shell vs bash 554/566, the 12 others differ because of this host's tools (uutils coreutils messages, no `tree`, gawk), not the GPU shell |
 
 ## Speed
 
@@ -102,9 +102,91 @@ print temp-file names, need ctypes, or ResourceWarnings), unittest 0.124 s (A100
 Per-call overhead is higher than on the A100: 100 encrypted Python + SQLite jobs take 5.6 s (A100: 1.7 s); not
 profiled yet. The released package stays sm_80-only; `package.py --arch sm_100` names a Blackwell package.
 
+## Qwen4-35B-A3B FP8: agentic tasks
+
+`Qwen/Qwen4-35B-A3B-FP8` through `scripts/make_qwen4_view.py`, one GPU, MTP 3 (as in `bench/agentic`).
+
+### What had to change for B300
+
+- **The engine stopped at its first prefill of 512 tokens or more** whenever agentd and the python3 sidecar were
+  resident. On Blackwell, vLLM runs the MoE with TRT-LLM's kernels (FlashInfer); their routing kernel for medium token
+  counts is grid-synchronized over all SMs but a reserve of 8, and agentd (5 blocks) plus the sidecar (5) held 10.
+  `boot.py` now adds GCPU's resident blocks to `FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS`.
+- **The host jail** could not start on Ubuntu 26.04 (above); `bench/agentic` grades in it and the vLLM baseline runs its
+  tools in it. It now runs on bwrap alone where `unshare --user` is blocked.
+- `core/tests/q4proto.py` was missing (four Qwen4 tests import it); task 30's hidden test needed Python < 3.12.
+
+### `bench/agentic`, tasks 1-40, 8 in flight (GCPU and vLLM on separate GPUs)
+
+| Run | Passed | Sum of task times | Median task | Median turn | Model time per generated token |
+|---|---:|---:|---:|---:|---:|
+| vLLM 0.32 + host agent loop, 3 runs | 31, 34, 32 | 915, 801, 658 s | 13.7, 13.6, 14.7 s | 0.86-0.91 s | 3.66, 3.66, 4.08 ms |
+| GCPU GPU-only (python3 on the GPU) | 31 | 1541 s | 23.9 s | 1.37 s | 5.09 ms |
+| GCPU + host jail, python3 moved to the host after 0.5 s, 3 runs | 36, 35, 32 | 938, 948, 950 s | 19.5, 19.1, 17.7 s | 1.10-1.15 s | 4.02, 3.98, 3.86 ms |
+| same, after 0.15 s | 33 | 762 s | 14.9 s | 1.10 s | 4.02 ms |
+| same + SWITCH loop + FlashInfer autotune | 35 | 925 s | 18.6 s | 1.08 s | 3.85 ms |
+| same + end-of-prompt checkpoints (all changes, 0.15 s) | **38** | 807 s | 18.1 s | 1.09 s | 4.16 ms |
+
+- **Python on one GPU thread is the bottleneck of GPU-only agents.** A CPU-bound loop that takes 0.013 s in host
+  CPython takes 6.1 s in the GPU build (~3.4 us per bytecode, latency-bound): in the GPU-only run, 252 python3 calls
+  took 651 s, a third of all task time, and they shared the GPU with the model. Where the profile grants the host jail,
+  agentd now moves a python3 call that is still running after `AGENTD_PY_SPILL_MS` (default 150) to the host: the GPU
+  shell declines the command, the workspace is rolled back, and the jail runs it once from the start (also when every
+  python3 slot is busy). Short calls stay on the GPU.
+- **Per generated token the model is about as fast as vLLM's** (3.85-4.16 ms vs 3.66-4.08 ms within the agent runs).
+  Task totals vary by +-20% from run to run on both stacks (the agents write different programs: one run generated
+  155k tokens, another 212k), so single runs do not rank the stacks; AgentX below replays fixed traces.
+
+### One request at a time, MTP 3 (`core/tests/qwen4_spec.py` vs vLLM 0.32 `LLM`), tokens/s
+
+| Prompt | GCPU, IF loop | GCPU, SWITCH loop | vLLM |
+|---|---:|---:|---:|
+| copy | 594 | **675** | 589 |
+| edit | 568 | **618** | 604 |
+| chat4 | 314 | **353** | 349 |
+| chat0 | 350 | 368 | 372 |
+| chat1 | 530 | 533 | 593 |
+| chat2 | 442 | 447 | 500 |
+
+Draft acceptance is the same on both (chat1: 182 vs 188 accepted of 210). The loop's IF nodes cost ~1.8 us each per
+iteration on B300 and a hybrid model with MTP has ~100 of them; one SWITCH node replaces them (on by default for one
+GPU). The remaining gap on some prompts is the loop's other per-step work and the outputs differing (other lengths).
+
+### AgentX (SemiAnalysis InferenceX): replayed Claude Code traces
+
+`agentx-harness` 1.1.x (`agentx profile --public-dataset semianalysis_cc_traces_weka_062126_256k --concurrency 8
+--benchmark-duration 600 --max-context-length 131072`) against `gcpu_serve.py --agents 0 --max-model-len 131072` and
+`vllm serve ... --enable-prefix-caching --max-model-len 131072`, MTP 3 on both, one GPU each. Prompts average 79k
+tokens, outputs ~300; successive turns share almost all of their prompt.
+
+| 8 sessions | vLLM 0.32 | GCPU before | GCPU after |
+|---|---:|---:|---:|
+| Prompt tokens served from the prefix cache | 94% | 0% | 86% |
+| Time to first token p50 / p90 / p99 (ms) | 230 / 330 / 835 | 3652 / - / - | **121** / 1071 / 2669 |
+| Request latency p50 / p90 / p99 (ms) | 1183 / 4379 / 15737 | 9179 / - / - | **1008 / 3895 / 14067** |
+| Inter-token latency p50 / p99 (ms) | 2.8 / 4.5 | 14.5 / - | **2.0** / 14.6 |
+| Output tokens/s per session, p50 | 357 | 69 | **490** |
+| Requests in 600 s / output tokens/s | 328 / 381 | 261 / 220 | **333 / 387** |
+
+Both generate the traces' output lengths (`ignore_eos`, which the AgentX scenario sends; GCPU's chat API accepts it
+now; "GCPU before" ignored it and stopped at end-of-turn tokens). vLLM was measured alone and next to another replay
+with the same result.
+
+At 16 sessions the two replays sampled different requests (average output 997 tokens on vLLM, 545 on GCPU), so only
+the per-token figures compare: time to first token p50 119 ms (vLLM 228), p90 1473 ms (359); inter-token latency p50
+2.1 ms (3.2), p99 14.4 ms (6.1).
+
+A hybrid model's prefix hit needs its recurrent state at the end of the hit. The chat API checkpointed only the shared
+system + tools prefix, so a conversation's next turn recomputed its whole history (72k tokens per request here). The
+engine now also checkpoints the end of every new prompt (`GCPU_PROMPT_CACHE_TAIL=0`: off; up to 64 checkpoints,
+default 32), where the next turn resumes. The first turn of a session still prefills everything, which is GCPU's
+p90/p99 time to first token; vLLM also caches the previous answer.
+
 ## Not done yet
 
 - **RDMA lanes:** not tested (no libibverbs headers on this node); streaming numbers above use shared memory.
-- **Qwen4 / hybrid models, MTP, tensor parallel:** not run yet.
+- **Tensor parallel:** NCCL could not initialize in vLLM's own setup on this node (TP=2, GPUs 0,1), so neither TP nor
+  the SWITCH loop for TP followers (off by default there) was run.
+- **Qwen4 exactness vs vLLM** (`qwen4_exact.py`): its reference script (`proto/q4ref.py`) is not in the repository.
 - **`--slots 1`** cannot boot (any GPU): a one-slot KV pool is exactly one sequence long and the engine asks for one
   block more; the error says "hybrid:" for a non-hybrid model. Not changed here.
