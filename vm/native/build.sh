@@ -16,13 +16,23 @@
 # and vm/native/package.py.
 # Knobs (environment): MICROMAMBA (default ~/bin/micromamba), MAKE_JOBS (make -j of musl and cpython, default 48),
 # NJOBS (parallel llc + ptxas in cubin, default 16), CUDA (default /usr/local/cuda-12.8).
+# Other GPUs: ARCH=sm_100 (B200, and B300: same SASS) or sm_90 ...; PTX_ATTR follows ARCH. Set ARCH from the toolchain step
+# on (it is baked into ncc), and use a CUDA that knows the GPU (sm_100: 12.8 or newer).
 # Toolchain notes: llvm-link's --only-needed applies to every input but the first (link the program first, then
 # libc); musl's libc.a has duplicate member names (merge obj/ instead); libm calls must stay calls (-fmath-errno: NVPTX cannot lower llvm.pow & co.).
 set -e
 NPY=${NPY:-/opt/gcpu-data/npy}
 PYRV=${PYRV:-/opt/gcpu-data/pyrv}
 ARCH=${ARCH:-sm_80}
-PTX_ATTR=${PTX_ATTR:-+ptx78}
+# the lowest PTX ISA version that llc accepts for $ARCH (older ones are refused: +ptx78 cannot target sm_100)
+case $ARCH in
+*f|sm_103*|sm_121*) PTX_DEF=+ptx88 ;;
+sm_10[01]*) PTX_DEF=+ptx86 ;;   # Blackwell B200/GB200; sm_100 SASS also runs on B300 (compute capability 10.3)
+sm_12*) PTX_DEF=+ptx87 ;;
+sm_90a) PTX_DEF=+ptx80 ;;
+*) PTX_DEF=+ptx78 ;;            # sm_80 .. sm_90
+esac
+PTX_ATTR=${PTX_ATTR:-$PTX_DEF}
 MAKE_JOBS=${MAKE_JOBS:-48}
 L=$NPY/llvm/bin
 CUDA=${CUDA:-/usr/local/cuda-12.8}
