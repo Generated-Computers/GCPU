@@ -103,7 +103,11 @@ int main(int argc, char **argv) {
     double t_all = now();
     CK(cuInit(0));
     CUdevice dev; CK(cuDeviceGet(&dev, 0));
+#if CUDA_VERSION >= 13000   // CUDA 13: cuCtxCreate takes a CUctxCreateParams* (NULL: none) before the flags
+    CUcontext ctx; CK(cuCtxCreate(&ctx, nullptr, 0, dev));
+#else
     CUcontext ctx; CK(cuCtxCreate(&ctx, 0, dev));
+#endif
     CK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, stack));
     std::vector<char> img = slurp(cubin);
     double tl = now();
