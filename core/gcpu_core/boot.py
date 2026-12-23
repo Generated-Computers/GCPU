@@ -116,9 +116,10 @@ def main(argv=None):
                     help="vllm32: tokens per attention KV page (0: vLLM's choice, 16). On hybrid models vLLM pads small "
                          "attention pages up to the recurrent-state page; Qwen4-35B-A3B: 64 fills the same 2.1 MiB pages "
                          "with 4x the tokens, at the same decode speed")
-    ap.add_argument("--prompt-cache", type=int, default=4, metavar="N",
-                    help="vllm32 (hybrid models): keep N recurrent-state checkpoints of shared prompt prefixes (a SUBMIT's "
-                         "ckpt field, e.g. agentd's system + tools prompt), so later prompts skip that prefill; 0 = off")
+    ap.add_argument("--prompt-cache", type=int, default=32, metavar="N",
+                    help="vllm32 (hybrid models): keep N recurrent-state checkpoints (at most 64) of prompt prefixes: a "
+                         "SUBMIT's ckpt field (e.g. the shared system + tools prompt) and the end of every new prompt, "
+                         "where the next turn of a conversation resumes (GCPU_PROMPT_CACHE_TAIL=0: only ckpt); 0 = off")
     ap.add_argument("--tenant-isolation", action="store_true",
                     help="prefix cache per client lane: no cross-tenant prefix sharing (and no timing side channel on it)")
     ap.add_argument("--agentd", type=int, default=0, metavar="N",

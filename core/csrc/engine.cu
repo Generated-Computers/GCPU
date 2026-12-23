@@ -57,7 +57,7 @@
 #define MAX_TP 8                // tensor-parallel ranks
 #define MAX_DRAFT 7             // draft tokens per row at most
 #define MAX_SLOTS 256
-#define MAX_CK 16               // hybrid prompt cache: checkpoints
+#define MAX_CK 64               // hybrid prompt cache: checkpoints
 #define MAXCP 512               // pages copied per iteration (snapshots and restores)
 #define ADMIT_PER_ITER 64       // request records consumed per loop iteration at most
 #define ALLOC_PER_ITER 64       // waiting requests given KV per loop iteration at most
@@ -83,6 +83,8 @@ struct Slot {
     uint32_t lane;                    // client lane the request came from (its tokens go to that lane's ring)
     uint32_t owner;                   // lane that submitted it: only that lane may RESUME or CANCEL it
     uint32_t ckpt;                    // hybrid prompt cache: checkpoint the state after this many tokens (0: none)
+    uint32_t ckpt2;                   //   and at the end of the prompt (whole blocks): the next turn of a conversation
+                                      //   starts with this prompt, so it resumes from there instead of the start
     float acc;                        // speculation: running acceptance rate of this request's drafts
     uint32_t rot;                     // hybrid: rotation of the slot's state blocks (0: vLLM's num_accepted scheme)
     uint32_t nacc;                    // hybrid + speculation: tokens accepted by the slot's last step (1 + drafts)
@@ -198,6 +200,7 @@ struct Dev {
     uint32_t spec_method, n_dr, dr_size[GCPU_MAX_GRAPHS], dr_graph[GCPU_MAX_GRAPHS];   // EAGLE draft graphs
     uint32_t hybrid;           // state-space hybrid model: exact single-row prefill steps alternate with decode steps
     uint32_t n_ck, ck_base;    // hybrid prompt cache: checkpoints; first reserved page (n_ck * nfg pages)
+    uint32_t ck_tail;          // also checkpoint the end of every new prompt (GCPU_PROMPT_CACHE_TAIL=0: only `ckpt`)
     uint32_t *ck_blk;          // [n_ck, max_blocks_per_seq] the prefix KV blocks each checkpoint pins
     // PREFILL_FRESH / PREFILL_CONT graphs by (tokens per row, rows): every row runs exactly pf_size tokens
     uint32_t n_pf, pf_size[GCPU_MAX_GRAPHS], pf_rows[GCPU_MAX_GRAPHS], pf_graph[GCPU_MAX_GRAPHS];
@@ -584,7 +587,10 @@ __device__ __forceinline__ uint32_t fixed_block(const GcpuBoot &b, uint32_t s, u
 
 // prompt tokens the next prefill chunk may take: up to the checkpoint first, if one is pending
 __device__ __forceinline__ uint32_t ck_rem(const Slot &o) {
-    return (o.ckpt > o.kv && o.ckpt < o.len ? o.ckpt : o.len) - o.kv;
+    uint32_t e = o.len;
+    if (o.ckpt > o.kv && o.ckpt < e) e = o.ckpt;
+    if (o.ckpt2 > o.kv && o.ckpt2 < e) e = o.ckpt2;
+    return e - o.kv;
 }
 __device__ __forceinline__ uint32_t ck_page(const Dev *D, uint32_t v, uint32_t g) { return D->ck_base + v * D->b.nfg + g; }
 
@@ -603,11 +609,11 @@ __device__ void ck_unpin(const Dev *D, State *S, uint32_t v) {
     S->ck_valid[v] = 0; S->ck_h[v] = 0;
 }
 
-// Slot s has just computed exactly its checkpoint prefix (kv == ckpt, all its blocks published): save its state.
-// Thread 0.
-__device__ void ck_save(const Dev *D, State *S, uint32_t s) {
+// Slot s has just computed exactly a checkpoint prefix of `at` tokens (kv == at, all its blocks published): save its
+// state. Thread 0.
+__device__ void ck_save(const Dev *D, State *S, uint32_t s, uint32_t at) {
     const Slot &sl = D->slots[s];
-    const uint32_t BS = D->b.block_size, MB = D->b.max_blocks_per_seq, h = sl.ckpt / BS, nfg = D->b.nfg;
+    const uint32_t BS = D->b.block_size, MB = D->b.max_blocks_per_seq, h = at / BS, nfg = D->b.nfg;
     if (h == 0 || sl.cached != h) return;
     const uint64_t key = cache_key(sl.pfx, h - 1, tenant_scope(D, sl));
     for (uint32_t v = 0; v < D->n_ck; ++v)
@@ -1030,7 +1036,8 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         if (tid == 0)                                          // prefix saves its state (before the turn may end)
             for (uint32_t r = 0; r < nprev; ++r) {
                 const Slot &sl = D->slots[S->rows[r]];
-                if (sl.ckpt && sl.kv == sl.ckpt && sl.cached * BS >= sl.ckpt) ck_save(D, S, S->rows[r]);
+                const uint32_t at = sl.ckpt && sl.kv == sl.ckpt ? sl.ckpt : sl.ckpt2 && sl.kv == sl.ckpt2 ? sl.ckpt2 : 0u;
+                if (at && sl.cached * BS >= at) ck_save(D, S, S->rows[r], at);
             }
         __syncthreads();
     }
@@ -1146,6 +1153,8 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                                 sl->owner = lane;
                                 const uint32_t ck = D->n_ck ? h->ckpt / BS * BS : 0u;   // prompt cache checkpoint
                                 sl->ckpt = ck >= BS && ck <= n ? ck : 0u;
+                                const uint32_t ce = D->ck_tail ? n / BS * BS : 0u;   // the end of the prompt
+                                sl->ckpt2 = ce >= BS && ce > sl->ckpt ? ce : 0u;
                                 sl->cancel = 0; sl->acc = S->acc_all;
                                 S->stat[GCPU_STAT_ADMITTED]++;
                             } else S->stat[GCPU_STAT_RESUMED]++;
@@ -2606,6 +2615,7 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     // handed out
     d.n_ck = d.hybrid && b.prefix_cache && b.tp_size <= 1 && b.kv_pool && b.kv_page_bytes % 16 == 0 ?
              std::min(b.n_ckpt, (uint32_t)MAX_CK) : 0u;
+    { const char *ct = getenv("GCPU_PROMPT_CACHE_TAIL"); d.ck_tail = d.n_ck && !(ct && ct[0] == '0') ? 1u : 0u; }
     CHECK(d.n_ck == 0 || b.nfg * 2u <= MAXCP, "prompt cache: too many state groups for one iteration's copies");
     d.ck_base = 1u + (d.hybrid ? b.nslots * d.b.fg_spb : 0u);
     const uint32_t reserved = d.hybrid ? b.nslots * d.b.fg_spb + d.n_ck * b.nfg : 0u;
