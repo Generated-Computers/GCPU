@@ -204,11 +204,11 @@ output tokens/s over the whole batch.
 
 | Model | Engine | B=1 | B=8 | B=32 | B=64 |
 |---|---|---:|---:|---:|---:|
-| Qwen4-35B-A3B FP8 | GCPU | 396 | 2041 | 5002 | 8103 |
+| Qwen4-35B-A3B FP8 | GCPU | 396 | 2032 | 5437 | 8708 |
 | | vLLM 0.32 | 421 | 2103 | 5691 | 8852 |
-| Qwen3.8-Flash-Next NVFP4 (124 GB, 512 experts) | GCPU | 351 | 1644 | 3969 | 5796 |
+| Qwen3.8-Flash-Next NVFP4 (124 GB, 512 experts) | GCPU | 344 | 1669 | 4059 | 6075 |
 | | vLLM 0.32 | 365 | 1722 | 4228 | 6401 |
-| Qwen3.5-27B bf16 (dense), no speculation | GCPU | 92.5 | 686 | 2298 | 3827 |
+| Qwen3.5-27B bf16 (dense), no speculation | GCPU | 92.5 | 689 | 2390 | 4067 |
 | | vLLM 0.32 | 93.6 | 705 | 2447 | 4189 |
 
 - **Without speculation the engines are even per step** (Qwen3.5-27B: 1% at B=1, 3% at B=8). GCPU's loop costs 0.1-0.2 ms
@@ -218,8 +218,25 @@ output tokens/s over the whole batch.
   often as vLLM's: accepted per drafted token, GCPU vs vLLM, each prompt alone 0.50 vs 0.48 (mean of 8); 2, 4 or 8
   prompts together 0.48-0.51 vs 0.42-0.46. GCPU's planner drafts 2.5-2.65 tokens per step at these sizes, vLLM always 3.
   Drafting the full depth on every step was slower at every batch size, so the planner's shorter drafts stay.
-- **A burst of different prompts** prefills in many steps on hybrid models: their prefill steps take rows of exactly the
-  same length, so 64 prompts of 35-60 tokens need ~30 steps (first tokens after ~500 ms) where vLLM uses one.
+- **A burst of different prompts prefills in one or a few steps.** All three models are hybrids (GDN layers), whose
+  prefill steps used to take rows of exactly the graph's length: 64 prompts of 41-48 tokens needed ~30 steps. A PREFILL
+  graph now holds up to P prompt rows of 1..T tokens each plus P padding rows on the null block for the rest of its
+  P x T tokens, and the scheduler picks the graph with the most prompt tokens per measured ns. Slowest first token
+  at B=64, before and after:
+
+  | Model | Before | After |
+  |---|---:|---:|
+  | Qwen4-35B-A3B FP8 | 498 ms | 121 ms |
+  | Qwen3.8-Flash-Next NVFP4 | 508 ms | 175 ms |
+  | Qwen3.5-27B bf16 | 822 ms | 268 ms |
+
+  Outputs (`core/tests/qwen4_burst.py`, Qwen4, greedy): the first token equals vLLM's for 64/64 prompts of a burst and
+  8/8 single prompts, and the output agrees with vLLM's as long as with exact rows (mean common prefix 23.5 and 17.1
+  tokens, exact rows 22.1 and 17.6; vLLM itself diverges from its own burst run after 8-36 tokens). Two parts of
+  vLLM's capture-time metadata had to change for padding rows: the Triton GDN prefill's chunk tables (each row gets
+  the largest row's chunk count; else the padding rows' chunk states overwrite the next rows') and the short
+  convolution's output for padding tokens (zeroed, as decode padding rows get; else uninitialized memory reaches the
+  MoE router and the null block). `GCPU_PREFILL_PAD=0` restores exact rows; tensor parallel (tp > 1) keeps them.
 - Qwen3.5-27B with MTP does not run on GCPU yet: its draft head is compiled by vLLM for inputs GCPU's catch-up step does
   not give it.
 

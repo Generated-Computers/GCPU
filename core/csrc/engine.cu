@@ -199,14 +199,17 @@ struct Dev {
     uint32_t ver_cap[GCPU_MAX_GRAPHS], ver_rows_max;   // hybrid: drafts per row of each VERIFY graph (uniform)
     uint32_t spec_states;      // hybrid: state blocks per recurrent group per slot (1 + the adapter's spec_k)
     uint32_t spec_method, n_dr, dr_size[GCPU_MAX_GRAPHS], dr_graph[GCPU_MAX_GRAPHS];   // EAGLE draft graphs
-    uint32_t hybrid;           // state-space hybrid model: exact single-row prefill steps alternate with decode steps
+    uint32_t hybrid;           // state-space hybrid model: PREFILL-graph steps alternate with decode steps
     uint32_t n_ck, ck_base;    // hybrid prompt cache: checkpoints; first reserved page (n_ck * nfg pages)
     uint32_t ck_tail;          // also checkpoint the end of every new prompt (GCPU_PROMPT_CACHE_TAIL=0: only `ckpt`)
     uint32_t ck_stride;        // and every ck_stride prompt tokens of a prefill (GCPU_PROMPT_CACHE_STRIDE, whole blocks; 0: off)
     uint32_t srpt;             // prefill order: least remaining prompt first (not overtaking a running prefill), aged by
                                // this many tokens per ms waited (GCPU_PREFILL_SRPT, e.g. 48); 0 (default): arrival order
     uint32_t *ck_blk;          // [n_ck, max_blocks_per_seq] the prefix KV blocks each checkpoint pins
-    // PREFILL_FRESH / PREFILL_CONT graphs by (tokens per row, rows): every row runs exactly pf_size tokens
+    // PREFILL_FRESH / PREFILL_CONT graphs by (tokens per row, rows), sorted by (tokens, rows). pf_pad 0: every row
+    // runs exactly pf_size tokens. pf_pad 1: up to pf_rows rows of 1..pf_size tokens each, packed; the rest of the
+    // graph's tokens go to its pf_rows padding rows (null blocks, at most pf_size tokens each)
+    uint32_t pf_pad;
     uint32_t n_pf, pf_size[GCPU_MAX_GRAPHS], pf_rows[GCPU_MAX_GRAPHS], pf_graph[GCPU_MAX_GRAPHS];
     uint32_t n_pc, pc_size[GCPU_MAX_GRAPHS], pc_rows[GCPU_MAX_GRAPHS], pc_graph[GCPU_MAX_GRAPHS];
     cudaGraphConditionalHandle dr_h[MAX_DRAFT][GCPU_MAX_GRAPHS];   // replay j, draft bucket g
@@ -1457,11 +1460,10 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         uint32_t n = 0, used = 0, last = NONE32, nlg = 0;   // nlg: logits rows used
         S->dk_run = 0;
         if (D->hybrid && !stop && npf > 0 && (ndec == 0 || !S->last_was_mixed)) {
-            // Hybrid model: prefill rows of exactly T tokens each (padding tokens would run through the recurrent
-            // state). T: the largest single-row graph size that fits the rest of the first row's prompt; the other
-            // rows of the same kind (fresh at kv 0, else continuing) with at least T tokens left join it, up to
-            // the largest graph of (kind, T) with that many rows. Alternates with decode steps when decode rows
-            // are waiting.
+            // Hybrid model: prefill rows of the head row's kind (fresh at kv 0, else continuing), in a PREFILL graph
+            // (padding tokens inside a row would run through its recurrent state: they go to padding rows, or, with
+            // exact graphs, every row runs exactly T tokens). Alternates with decode steps when decode rows are
+            // waiting.
             const Slot &h0 = D->slots[pf[0]];
             if (h0.nacc > 1) {
                 // its last step was a spec-decode step that accepted drafts: the prefill kernels read the state at
@@ -1478,28 +1480,54 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             const uint32_t ng = fresh ? D->n_pf : D->n_pc;
             const uint32_t *gT = fresh ? D->pf_size : D->pc_size, *gP = fresh ? D->pf_rows : D->pc_rows;
             const uint32_t *gg = fresh ? D->pf_graph : D->pc_graph;
-            const uint32_t rem0 = ck_rem(h0, D->ck_stride);    // stops at a pending checkpoint
-            uint32_t T = 0;
-            for (uint32_t k = 0; k < ng; ++k) if (gP[k] == 1 && gT[k] <= rem0 && gT[k] > T) T = gT[k];
-            uint32_t cand[MAXB], nc = 0;
-            for (uint32_t j = 0; j < npf && nc < MAXB; ++j) {
+            uint32_t cand[MAXB], crem[MAXB], nc = 0;           // rows of the head row's kind, in scheduling order;
+            for (uint32_t j = 0; j < npf && nc < MAXB; ++j) {  // crem: tokens up to the row's next stop (checkpoint)
                 const Slot &o = D->slots[pf[j]];
-                if ((o.kv == 0) == fresh && ck_rem(o, D->ck_stride) >= T && o.nacc <= 1) cand[nc++] = pf[j];
+                if ((o.kv == 0) == fresh && o.nacc <= 1) { cand[nc] = pf[j]; crem[nc] = ck_rem(o, D->ck_stride); ++nc; }
             }
-            uint32_t P = 0, gsel = 0;
-            for (uint32_t k = 0; k < ng; ++k) if (gT[k] == T && gP[k] <= nc && gP[k] > P) { P = gP[k]; gsel = gg[k]; }
+            uint32_t ksel = 0, P = 0, T = 0, tok = 0;
+            if (D->pf_pad) {
+                // Rows of any length: graph (P, T) takes the first min(P, nc) rows, min(rem, T) tokens each. Pick the
+                // most prompt tokens per measured ns, so a burst of short prompts shares one step and a long prompt
+                // takes the largest chunk that pays for itself. A larger graph must be 1/32 better (timing noise would
+                // otherwise pick graphs with more padding for the same tokens).
+                uint64_t best_tok = 0, best_ns = 1;
+                uint32_t j = 0, sum = 0, lastT = 0;
+                for (uint32_t k = 0; k < ng; ++k) {           // sorted by (T, rows): the prefix sum only grows
+                    if (gT[k] != lastT) { lastT = gT[k]; j = 0; sum = 0; }
+                    const uint32_t m = min(gP[k], nc);
+                    for (; j < m; ++j) sum += min(crem[j], lastT);
+                    const uint64_t ns = max(S->gt[gg[k]], 1u);
+                    if (sum && (!best_tok || 32ull * sum * best_ns > 33ull * best_tok * ns)) {
+                        best_tok = sum; best_ns = ns; ksel = k;
+                    }
+                }
+                T = gT[ksel]; P = min(gP[ksel], nc);
+            } else {
+                // exact rows: T, the largest single-row graph size that fits the rest of the head row's prompt; the
+                // other rows of the same kind with at least T tokens left join it, up to the largest graph of (kind, T)
+                const uint32_t rem0 = crem[0];
+                for (uint32_t k = 0; k < ng; ++k) if (gP[k] == 1 && gT[k] <= rem0 && gT[k] > T) T = gT[k];
+                uint32_t m = 0;
+                for (uint32_t j = 0; j < nc; ++j) if (crem[j] >= T) { cand[m] = cand[j]; crem[m] = crem[j]; ++m; }
+                nc = m;
+                for (uint32_t k = 0; k < ng; ++k) if (gT[k] == T && gP[k] <= nc && gP[k] > P) { P = gP[k]; ksel = k; }
+            }
+            const uint32_t gsel = gg[ksel];
             for (uint32_t r = 0; r < P; ++r) {
                 const Slot &o = D->slots[cand[r]];
-                S->rows[r] = cand[r]; S->row_n[r] = T; S->row_p0[r] = o.kv; S->row_sample[r] = T == o.len - o.kv;
-                S->row_qs[r] = r * T; S->row_d[r] = 0; S->row_lg[r] = r;
+                const uint32_t tn = min(crem[r], T);
+                S->rows[r] = cand[r]; S->row_n[r] = tn; S->row_p0[r] = o.kv; S->row_sample[r] = tn == o.len - o.kv;
+                S->row_qs[r] = tok; S->row_d[r] = 0; S->row_lg[r] = r;
                 D->slots[cand[r]].begun = 1;
+                tok += tn;
             }
-            S->row_qs[P] = P * T;
-            n = P; used = P * T; nlg = P;
+            S->row_qs[P] = tok;
+            n = P; used = tok; nlg = P;
             S->nlog = P;
-            s_op = OP_MIXED; s_graph = gsel; s_size = P * T; s_rows = P;
+            s_op = OP_MIXED; s_graph = gsel; s_size = D->b.graph_size[gsel]; s_rows = D->b.graph_rows[gsel];
             S->last_was_mixed = 1;
-            S->stat[GCPU_STAT_MIXED_STEPS]++; S->stat[GCPU_STAT_MIXED_PREFILL_ROWS] += P; S->stat[GCPU_STAT_PREFILL_TOKENS] += P * T;
+            S->stat[GCPU_STAT_MIXED_STEPS]++; S->stat[GCPU_STAT_MIXED_PREFILL_ROWS] += P; S->stat[GCPU_STAT_PREFILL_TOKENS] += tok;
             }
         } else if (!D->hybrid && !stop && can_mx && !hold) {
             const uint32_t T = D->mx_size[D->n_mx - 1];
@@ -1793,11 +1821,15 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 }
             }
         }
-        // hybrid padding rows: pq tokens each (1 in DECODE steps, 1 + drafts in VERIFY steps), on the null block
-        const uint32_t pq = hyb && R > n ? (size - used) / (R - n) : 1u;
+        // hybrid padding rows on the null block share the step's other tokens: pb + 1 tokens each for the first px,
+        // pb for the rest (DECODE steps: 1 each, VERIFY steps: 1 + drafts each; PREFILL graphs with padding rows:
+        // at most the graph's tokens per row)
+        const uint32_t npad = R > n ? R - n : 0u, left = size - used;
+        const uint32_t pb = hyb && npad ? left / npad : 1u, px = hyb && npad ? left % npad : 0u;
         for (uint32_t t = used + tid; t < size; t += blockDim.x) {
             if (b.ids_i32) ids32[t] = 0; else b.input_ids[t] = 0;
-            b.positions[t] = hyb ? (t - used) % pq : 0;
+            const uint32_t o = t - used, big = px * (pb + 1);
+            b.positions[t] = hyb ? (o < big ? o % (pb + 1) : (o - big) % max(pb, 1u)) : 0;
             b.slot_mapping[t] = hyb ? (int64_t)-1 : (int64_t)(t % BS);   // pad -> trash block 0 (hybrid: PAD slot)
             if (hyb) {
                 b.is_padding[t] = 1;
@@ -1809,7 +1841,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             const bool real = r < n;
             // hybrid decode graphs: padding rows are one-token rows on the null block (the recurrent kernels take
             // one token per row); otherwise empty rows
-            b.seq_lens[r] = real ? (int32_t)(s_qs[r + 1] - s_qs[r] + s_p0[r]) : (hyb ? (int32_t)pq : 0);
+            b.seq_lens[r] = real ? (int32_t)(s_qs[r + 1] - s_qs[r] + s_p0[r]) : (hyb ? (int32_t)(pb + (r - n < px)) : 0);
             if (hyb) {
                 const uint32_t rot = real ? D->slots[s_rs[r]].rot : 0u;
                 if (b.nacc) b.nacc[r] = real ? (int32_t)D->slots[s_rs[r]].nacc : 1;
@@ -1854,7 +1886,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             }
         }
         for (uint32_t r = tid; r <= R; r += blockDim.x)
-            b.query_start_loc[r] = (int32_t)(r <= n ? s_qs[r] : hyb ? used + (r - n) * pq : used);
+            b.query_start_loc[r] = (int32_t)(r <= n ? s_qs[r] : hyb ? used + (r - n) * pb + min(r - n, px) : used);
         // block tables: only the blocks each row holds. Attention reads a row's table only up to its seq_len
         // (<= its blocks); empty rows have seq_len 0, so stale entries further right are never read.
         for (uint32_t r = 0; r < n; ++r) {
@@ -2520,7 +2552,9 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
             mx.push_back({b.graph_size[g], g});
         } else if (b.graph_kind[g] == GCPU_GRAPH_PREFILL_FRESH || b.graph_kind[g] == GCPU_GRAPH_PREFILL_CONT) {
             CHECK(b.hybrid, "prefill graphs need hybrid mode");
-            const uint32_t P = b.graph_rows[g];
+            // pf_pad: the graph has P rows for prompts and P padding rows
+            const uint32_t P = b.pf_pad ? b.graph_rows[g] / 2 : b.graph_rows[g];
+            CHECK(!b.pf_pad || b.graph_rows[g] % 2 == 0, "prefill graph with padding rows: rows must be 2P");
             CHECK(b.graph_size[g] >= 1 && b.graph_size[g] <= b.max_tokens && P >= 1 && P <= b.max_rows &&
                   P <= b.max_logits && b.graph_size[g] % P == 0, "bad prefill graph");
             (b.graph_kind[g] == GCPU_GRAPH_PREFILL_FRESH ? pfv : pcv).push_back({b.graph_size[g] / P, g});
@@ -2536,13 +2570,21 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     d.hybrid = b.hybrid ? 1u : 0u;
     if (d.hybrid) {
         d.spec_states = hybrid_layout(d.b);
-        std::sort(pfv.begin(), pfv.end()); std::sort(pcv.begin(), pcv.end());
+        d.pf_pad = b.pf_pad ? 1u : 0u;
+        CHECK(!d.pf_pad || b.tp_size <= 1, "hybrid: prefill graphs with padding rows need tp 1");
+        auto pf_real = [&](uint32_t g) { return d.pf_pad ? b.graph_rows[g] / 2 : b.graph_rows[g]; };
+        auto by_rows = [&](const std::pair<uint32_t, uint32_t> &x, const std::pair<uint32_t, uint32_t> &y) {
+            return x.first != y.first ? x.first < y.first : pf_real(x.second) != pf_real(y.second) ?
+                   pf_real(x.second) < pf_real(y.second) : x.second < y.second;
+        };
+        std::sort(pfv.begin(), pfv.end(), by_rows); std::sort(pcv.begin(), pcv.end(), by_rows);
         auto has1 = [&](const std::vector<std::pair<uint32_t, uint32_t>> &v) {
-            for (auto &x : v) if (x.first == 1 && b.graph_rows[x.second] == 1) return true;
+            for (auto &x : v) if (x.first == 1 && pf_real(x.second) == 1) return true;
             return false;
         };
-        CHECK(has1(pfv) && has1(pcv),
-              "hybrid: need single-row PREFILL_FRESH and PREFILL_CONT graphs of size 1 (prompts split into exact sizes)");
+        CHECK(d.pf_pad ? !pfv.empty() && !pcv.empty() : has1(pfv) && has1(pcv),
+              "hybrid: need PREFILL_FRESH and PREFILL_CONT graphs (exact rows: single-row graphs of size 1, prompts are "
+              "split into exact sizes)");
         CHECK(b.nfg <= GCPU_MAX_FIXED, "hybrid: too many fixed cache groups");
         CHECK(d.spec_k == 0 || d.spec_k + 1 <= d.spec_states,
               "hybrid speculation: at most the adapter's spec_k drafts (its state blocks per request - 1)");
@@ -2550,10 +2592,10 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
         CHECK(b.nblocks > 1 + b.nslots * d.b.fg_spb + b.max_blocks_per_seq, "hybrid: KV pool too small for the reserved state blocks");
         d.n_pf = pfv.size(); d.n_pc = pcv.size();
         for (size_t i = 0; i < pfv.size(); ++i) {
-            d.pf_size[i] = pfv[i].first; d.pf_graph[i] = pfv[i].second; d.pf_rows[i] = b.graph_rows[pfv[i].second];
+            d.pf_size[i] = pfv[i].first; d.pf_graph[i] = pfv[i].second; d.pf_rows[i] = pf_real(pfv[i].second);
         }
         for (size_t i = 0; i < pcv.size(); ++i) {
-            d.pc_size[i] = pcv[i].first; d.pc_graph[i] = pcv[i].second; d.pc_rows[i] = b.graph_rows[pcv[i].second];
+            d.pc_size[i] = pcv[i].first; d.pc_graph[i] = pcv[i].second; d.pc_rows[i] = pf_real(pcv[i].second);
         }
     } else CHECK(!mx.empty(), "need at least one mixed graph");
     std::sort(dec.begin(), dec.end()); std::sort(mx.begin(), mx.end());

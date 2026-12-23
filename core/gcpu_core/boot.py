@@ -74,9 +74,10 @@ def main(argv=None):
     ap.add_argument("--adapter", default="vllm", choices=["vllm", "hf", "vllm32"],
                     help="vllm32: vLLM >= 0.32 runner for hybrid state-space models (Qwen4-35B-A3B)")
     ap.add_argument("--prefill-sizes", default="1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,16384",
-                    help="vllm32: exact prefill graph sizes per row (a prompt is split into these)")
+                    help="vllm32: prefill graph sizes per row (rows of up to this many tokens; GCPU_PREFILL_PAD=0: "
+                         "exactly, a prompt is split into these; with padding rows, sizes <= 1 + spec_k are skipped)")
     ap.add_argument("--prefill-rows", default="1,2,4,8,16,32,64",
-                    help="vllm32: rows of the prefill graphs (P rows x T tokens, P*T <= the largest size)")
+                    help="vllm32: prompt rows of the prefill graphs (P rows x T tokens, P*T <= the largest size)")
     ap.add_argument("--gpu-mem", type=float, default=0.85, help="vllm32: gpu_memory_utilization for the KV pool")
     ap.add_argument("--debug-steps", action="store_true",
                     help="debugging: the GPU loop stops after each iteration; this process relaunches it, syncs and logs "
@@ -245,11 +246,11 @@ def main(argv=None):
     if session is not None:
         session.__enter__()
     graphs = [(GRAPH_DECODE, b, b, ad.capture(GRAPH_DECODE, b, b)) for b in dec]
-    if a.adapter == "vllm32":                            # hybrid: exact prefill graphs (P rows x T tokens), fresh and continuing
+    if a.adapter == "vllm32":                            # hybrid: prefill graphs (P rows x T tokens), fresh and continuing
         prs = sorted(int(x) for x in a.prefill_rows.split(","))
-        for k in (GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT):
-            graphs += [(k, P * t, P, ad.capture(k, P * t, P)) for t in pfs for P in prs
-                       if P == 1 or (P * t <= max(pfs) and P <= max(dec))]
+        for k in (GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT):   # rows: P prompt rows (+ P padding rows: see vllm32)
+            graphs += [(k, P * t, ad.prefill_rows(P), ad.capture(k, P * t, ad.prefill_rows(P)))
+                       for t in ad.prefill_sizes(pfs) for P in prs if P == 1 or (P * t <= max(pfs) and P <= max(dec))]
         mx = []
     graphs += [(GRAPH_MIXED, c, min(c, ad.mixed_rows), ad.capture(GRAPH_MIXED, c, min(c, ad.mixed_rows))) for c in mx]
     if a.adapter == "vllm32":                            # hybrid: uniform VERIFY(R rows x (1 + c drafts))
