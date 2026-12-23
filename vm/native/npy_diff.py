@@ -22,7 +22,7 @@ ARGV = ["python3", "-m", "unittest", "discover", "-s", "tests", "-q"]
 
 
 def host_run(repo):
-    d = tempfile.mkdtemp(prefix="npydiff_")
+    d = os.path.realpath(tempfile.mkdtemp(prefix="npydiff_"))   # (the child's getcwd() is the real path)
     ws = os.path.join(d, "workspace")
     shutil.copytree(repo, ws)
     h = subprocess.run([HOSTPY] + ARGV[1:], cwd=ws, capture_output=True, env=dict(PATH="/usr/bin:/bin", HOME=ws, LANG="C.UTF-8"))

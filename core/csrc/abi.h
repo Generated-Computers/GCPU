@@ -28,7 +28,7 @@
 #define GCPU_REQ_MAGIC 0x51455247u  /* 'GREQ' */
 #define GCPU_MAX_CLIENTS 64     /* lanes */
 #define GCPU_MAX_EOS 8
-#define GCPU_MAX_GRAPHS 192
+#define GCPU_MAX_GRAPHS 320
 #define GCPU_CLIENT_OFF 0xFFFFFFFFFFFFFFFFull
 
 enum { GCPU_REQ_SUBMIT = 1, GCPU_REQ_CANCEL = 2, GCPU_REQ_RESUME = 3 };
@@ -81,7 +81,10 @@ enum {  /* GcpuCtrl.stat[] */
     GCPU_STAT_VERIFY_STEPS, GCPU_STAT_DRAFT_TOKENS, GCPU_STAT_ACCEPTED_TOKENS,   /* drafts proposed / accepted */
     GCPU_STAT_TP_WAIT_NS,                           /* rank 0 waiting for the other ranks' sampling results */
     GCPU_STAT_STEP_NS, GCPU_STAT_DRAFT_NS,          /* sched end -> next sample start; EAGLE: sched end -> fill */
-    GCPU_NSTAT = 46
+    GCPU_STAT_VERIFY_CAP_SUM, GCPU_STAT_VERIFY_ROOM_CLAMPS,   /* drafts per row of each VERIFY step, summed; steps whose
+                                                    depth a row's output limit (max_new) or the context kept below spec_k */
+    GCPU_STAT_VERIFY_NODRAFT_ROWS,                  /* VERIFY rows with fewer real drafts than the step's depth */
+    GCPU_NSTAT = 49
 };
 
 typedef struct {               /* client-written, one per lane */
@@ -159,7 +162,7 @@ typedef struct {
     uint32_t mixed_nlog, n_ckpt;            /* logits rows of every MIXED graph (0: one per row); with speculation
                                                a mixed step's decode rows carry drafts, so they need more.
                                                n_ckpt: hybrid prompt cache, recurrent-state checkpoints kept */
-    /* Hybrid state-space models (vLLM >= 0.32 adapter): prefill steps take rows of an exact graph size and
+    /* Hybrid state-space models (vLLM >= 0.32 adapter): prefill steps run PREFILL graphs (see pf_pad) and
      * alternate with decode steps; every cache group except the paged one needs fg_nblk[g] blocks per request
      * (recurrent and conv states: 1 + spec_k with speculation, the state after each verified token; circular
      * buffers: 1), reserved statically: slot s, fixed group g, column c owns block
@@ -170,7 +173,10 @@ typedef struct {
     uint32_t ngram_n, ngram_eos, ngram_stride;   /* n-gram context: ngram_n tokens before a row's input */
     uint32_t debug_step;                    /* 1: the loop ends after every iteration (the host relaunches it) */
     uint32_t fg_bs[GCPU_MAX_FIXED], fg_width[GCPU_MAX_FIXED], fg_circular[GCPU_MAX_FIXED], fg_sm_row[GCPU_MAX_FIXED];
-    uint32_t fg_nblk[GCPU_MAX_FIXED], fg_off[GCPU_MAX_FIXED], fg_spb, fg_pad;
+    uint32_t fg_nblk[GCPU_MAX_FIXED], fg_off[GCPU_MAX_FIXED], fg_spb;
+    uint32_t pf_pad;                        /* hybrid: 1 = a PREFILL graph of 2P rows takes up to P prompt rows of 1..T
+                                               tokens each (T = size / P), packed; its other rows are padding rows
+                                               (null blocks) holding the rest of its tokens, at most T each */
     uint32_t graph_kind[GCPU_MAX_GRAPHS];
     uint32_t graph_size[GCPU_MAX_GRAPHS];   /* tokens */
     uint32_t graph_rows[GCPU_MAX_GRAPHS];   /* rows (sequences); == size for DECODE */

@@ -67,6 +67,8 @@ struct SbxSh {
     const char *why;            // reason for SBX_UNSUPPORTED
     SbxArg why_arg;             // the program the GPU shell does not have (when that is the reason)
     bool gpu_only;              // the system has nothing but the GPU (which / command -v answer from this shell)
+    bool host_ok;               // a declined command may run on the host (the profile grants the jail): agentd then
+                                // moves a python3 call that runs long on the GPU there (AGENTD_PY_SPILL_MS)
     // executor
     ShFrame *fr; int nfr;
     int ctl, ctl_n, ctl_st;     // pending control transfer: break / continue / return / exit

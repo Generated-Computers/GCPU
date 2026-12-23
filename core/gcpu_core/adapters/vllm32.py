@@ -5,8 +5,16 @@ vLLM's own Worker does the setup the way its engine would (model, KV caches for 
 groups, block tables, model state). gcpu then captures its own graphs:
 
   DECODE(B)          B rows of one token (padding rows point at the null block 0)
-  PREFILL_FRESH(PxT) P rows, exactly T tokens each, no prior state (prompts' first chunks)
-  PREFILL_CONT(PxT)  P rows, exactly T tokens each, continuing the rows' recurrent states
+  PREFILL_FRESH(PxT) P rows of up to T tokens each, no prior state (prompts' first chunks)
+  PREFILL_CONT(PxT)  P rows of up to T tokens each, continuing the rows' recurrent states
+
+A PREFILL graph has 2P rows (pf_pad, the default at tp 1): up to P prompt rows of 1..T tokens, packed, then padding rows
+on the null block that take the rest of its P x T tokens, at most T each, so one step takes a burst of prompts of
+different lengths. The builders' CPU-side results are constants of the capture layout (P rows of T tokens, P empty
+rows), which bounds what a replay may hold: the short-conv kernels have programs for T tokens of each of the first P
+rows, and T > 1 + spec_k keeps every row a prefill row for the attention side caches (their decode path needs rows
+of one length). The GDN prefill kernel (FlashInfer) and the attention kernels read the row lengths on the GPU.
+GCPU_PREFILL_PAD=0: P rows of exactly T tokens each (the scheduler splits prompts into the graph sizes).
 
 Inside each captured step, vLLM's attention-metadata builders run (model_state.prepare_attn): their CPU-side results
 are constants of the graph's shape, and their GPU work (state-index copies, the indexer's derived tensors) is
@@ -19,7 +27,9 @@ per request (recurrent states, short-conv states, circular buffers). gcpu reserv
 """
 import ctypes
 import os
+import sys
 import tempfile
+import time
 
 import numpy as np
 import torch
@@ -49,6 +59,89 @@ def _exact_fp8_engram_reduce():
             cls._gcpu_exact = True
 
 
+_ZERO_PAD = None
+
+
+def _zero_padding_conv_outputs():
+    """PREFILL graphs with padding rows: the padding tokens' short-convolution outputs must be zeros. vLLM's
+    causal_conv1d_fn leaves them unset (an empty_like buffer: padding rows sit on the null block, and the rows after the
+    first P have no programs), and the GDN prefill kernel, which runs every row, would turn that memory into garbage
+    outputs (NaN router logits disturb the whole step's MoE routing) and a garbage final state in the null block, which
+    every padding row reads. With zero q, k, v a padding row's output and state stay zero, as for decode padding rows.
+    Wraps the function the Qwen GDN layers call: after it, the padding tokens (forward context is_padding) are zeroed,
+    one program per token, which returns at once for prompt tokens."""
+    global _ZERO_PAD
+    import triton
+    import triton.language as tl
+    from vllm.forward_context import get_forward_context
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+    if getattr(gdn.causal_conv1d_fn, "_gcpu_pad_zero", False):
+        return
+
+    @triton.jit
+    def _zero_pad(x_ptr, pad_ptr, stride_t, D, BLOCK: tl.constexpr):
+        t = tl.program_id(0)
+        if tl.load(pad_ptr + t) != 0:
+            base = x_ptr + t.to(tl.int64) * stride_t
+            for d0 in range(0, D, BLOCK):
+                offs = d0 + tl.arange(0, BLOCK)
+                tl.store(base + offs, tl.zeros([BLOCK], dtype=x_ptr.dtype.element_ty), mask=offs < D)
+    _ZERO_PAD = _zero_pad
+    orig = gdn.causal_conv1d_fn
+
+    def causal_conv1d_fn(x, *args, **kwargs):
+        out = orig(x, *args, **kwargs)
+        try:
+            pad = get_forward_context().is_padding
+        except AssertionError:                          # no forward context (warm-up outside a step)
+            pad = None
+        if pad is not None and out.dim() == 2:
+            D, N = out.shape                            # (channels, tokens), channels contiguous per token
+            if out.stride(0) == 1:
+                _zero_pad[(N,)](out, pad[:N], out.stride(1), D, BLOCK=1024)
+            else:
+                out.masked_fill_(pad[:N].view(1, N), 0)
+        return out
+    causal_conv1d_fn._gcpu_pad_zero = True
+    gdn.causal_conv1d_fn = causal_conv1d_fn
+
+
+_PINNED = []
+
+
+def _padding_row_chunks():
+    """PREFILL graphs with padding rows, Triton (FLA) GDN prefill: the builder derives the chunk tables (chunk_indices,
+    chunk_offsets: each row's 64-token chunks and where its chunk states start) from the capture layout, where the
+    padding rows are empty, and the kernels read them as constants of the graph. At a replay padding rows hold tokens,
+    so the state kernel (which counts a row's chunks from its length on the GPU) would write their chunk states into
+    the next rows' and past the buffer. In the padded layout (trailing empty rows) every row gets the largest row's
+    number of chunks instead: chunks past a row's end are masked inside the kernels. FlashInfer and CuTe DSL GDN
+    prefill read the row lengths on the GPU and are left alone."""
+    from vllm.v1.attention.backends import gdn_attn
+    B = gdn_attn.GDNAttentionMetadataBuilder
+    if getattr(B._build_chunk_metadata, "_gcpu_pad", False):
+        return
+    orig = B._build_chunk_metadata
+
+    def _build_chunk_metadata(self, prefill_query_start_loc, prefill_query_start_loc_cpu, device):
+        q = prefill_query_start_loc_cpu
+        lens = q[1:] - q[:-1]
+        if self.gdn_prefill_backend != "triton" or not bool((lens == 0).any()) or not bool((lens > 0).any()):
+            return orig(self, prefill_query_start_loc, prefill_query_start_loc_cpu, device)
+        from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE as C
+        n, K = int(lens.numel()), (int(lens.max()) + C - 1) // C
+        idx = torch.stack([torch.arange(n).repeat_interleave(K), torch.arange(K).repeat(n)], 1).to(q.dtype)
+        offs = (torch.arange(n + 1) * K).to(q.dtype)
+        out = []
+        for t in (idx, offs):                           # pinned and kept: a graph replay copies from it again
+            h = torch.empty(t.shape, dtype=t.dtype, pin_memory=True).copy_(t)
+            _PINNED.append(h)
+            out.append(h.to(device, non_blocking=True))
+        return tuple(out)
+    _build_chunk_metadata._gcpu_pad = True
+    B._build_chunk_metadata = _build_chunk_metadata
+
+
 class VLLM32Adapter:
     name = "vllm32"
     mixed_rows = 1                  # one prefill row per step (exact sizes)
@@ -67,7 +160,22 @@ class VLLM32Adapter:
         self.spec_k = spec_k
         self.mtp = bool(mtp and spec_k)                 # draft with the model's MTP head (else: gcpu's n-gram drafts)
         self.max_logits_req = max_logits
+        # PREFILL graphs with padding rows (see the module docstring); vLLM's buffers then hold 2 x max_rows rows
+        self.pf_pad = tp == 1 and os.environ.get("GCPU_PREFILL_PAD", "1") != "0"
+        self.vrows = max_rows * (2 if self.pf_pad else 1)
         self._keep, self._ib = [], {}
+
+    def prefill_rows(self, P):
+        """Rows of the PREFILL graph that takes up to P prompt rows."""
+        return 2 * P if self.pf_pad else P
+
+    def prefill_sizes(self, sizes):
+        """The PREFILL graph sizes (tokens per row) this adapter captures: with padding rows, only sizes above
+        1 + spec_k (smaller rows run in the smallest of them)."""
+        if not self.pf_pad:
+            return sorted(sizes)
+        big = sorted(t for t in sizes if t > 1 + self.spec_k)
+        return big or [max(8, 2 + self.spec_k)]
 
     # ---- load: what vLLM's EngineCore + Worker do, in this process ------------------------------------------
     @torch.inference_mode()
@@ -79,7 +187,7 @@ class VLLM32Adapter:
         from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
         from vllm.v1.worker.gpu_worker import Worker
         args = EngineArgs(model=self.model_path, tokenizer=self.tokenizer, dtype=self.dtype_name,
-                          max_model_len=self.max_model_len, max_num_seqs=self.max_rows,
+                          max_model_len=self.max_model_len, max_num_seqs=self.vrows,
                           max_num_batched_tokens=self.max_tokens, enable_prefix_caching=False, seed=0,
                           limit_mm_per_prompt={"image": 0, "video": 0},
                           gpu_memory_utilization=self.gpu_memory_utilization, tensor_parallel_size=self.tp,
@@ -120,6 +228,10 @@ class VLLM32Adapter:
         kvc.kv_cache_layout = cfg.cache_config.kv_cache_layout
         w.initialize_from_config(kvc)
         self.mr = mr = w.model_runner
+        if self.pf_pad:
+            _zero_padding_conv_outputs()
+            _padding_row_chunks()
+        self._flashinfer_autotune(cfg, mr)
         self.device = mr.device
         self.vocab = cfg.model_config.get_vocab_size()
         if self.tp > 1:
@@ -141,6 +253,28 @@ class VLLM32Adapter:
         self.kv_bytes = sum(t.size for t in kvc.kv_cache_tensors[:1])
         self.backend = sorted({type(g.backend).__name__ if not isinstance(g.backend, type) else g.backend.__name__
                                for grp in mr.attn_groups for g in grp})
+
+    def _flashinfer_autotune(self, cfg, mr):
+        """What vLLM's own start does (kernel_warmup) and gcpu skipped: benchmark FlashInfer's implementations of each
+        operation (on Hopper and Blackwell; on a B300 the TRT-LLM FP8 MoE kernels of Qwen4) and keep the fastest, before
+        gcpu captures its graphs, which then use them. Without it FlashInfer picks by heuristics. The results are
+        cached in a file per model and rank, so the next boot loads them. GCPU_FLASHINFER_AUTOTUNE=0 turns it off."""
+        if os.environ.get("GCPU_FLASHINFER_AUTOTUNE", "1") == "0":
+            return
+        try:
+            from vllm.platforms import current_platform
+            from vllm.utils.flashinfer import has_flashinfer
+            if not (has_flashinfer() and current_platform.has_device_capability(90)):
+                return
+            if getattr(cfg.kernel_config, "enable_flashinfer_autotune", None) is False:
+                return
+            from vllm.model_executor.warmup.kernel_warmup import flashinfer_autotune
+        except ImportError:
+            return
+        t0 = time.time()
+        flashinfer_autotune(mr)
+        torch.cuda.synchronize()
+        print(f"gcpu: FlashInfer autotune {time.time() - t0:.1f} s", file=sys.stderr, flush=True)
 
     def _groups(self):
         """Classify the cache groups: one paged group, the rest one block per request."""
@@ -175,8 +309,22 @@ class VLLM32Adapter:
     def _input_batch(self, kind, size, rows):
         from vllm.v1.worker.gpu.input_batch import InputBatch
         L = self.cfg.model_config.max_model_len
-        ib = InputBatch.make_dummy(num_reqs=rows, num_tokens=size, input_buffers=self.mr.input_buffers, is_padding=False)
-        if kind == GRAPH_DECODE:
+        pad = self.pf_pad and kind in (GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT)
+        b = self.mr.input_buffers
+        ib = InputBatch.make_dummy(num_reqs=rows, num_tokens=max(size, rows), input_buffers=b, is_padding=False)
+        if pad:                                           # P rows of T tokens, then P empty rows
+            fresh, P = kind == GRAPH_PREFILL_FRESH, rows // 2
+            T = size // P
+            nst = np.zeros(rows, dtype=np.int32); nst[:P] = T
+            qsl = np.zeros(rows + 1, dtype=np.int32); np.cumsum(nst, out=qsl[1:])
+            ib.num_scheduled_tokens, ib.query_start_loc_np = nst, qsl
+            ib.num_tokens = ib.num_tokens_after_padding = size
+            ib.input_ids, ib.positions, ib.is_padding = b.input_ids[:size], b.positions[:size], b.is_padding[:size]
+            ib.seq_lens_cpu_upper_bound = torch.from_numpy(np.where(nst > 0, T if fresh else L, 0).astype(np.int32))
+            ib.num_computed_tokens_np = np.where(nst > 0, 0 if fresh else L - T, 0).astype(np.int32)
+            ib.is_prefilling_np = np.ones(rows, dtype=np.bool_); ib.has_prefill = True; ib.decode_graph_eligible = False
+            ib.max_query_len = T
+        elif kind == GRAPH_DECODE:
             ib.seq_lens_cpu_upper_bound = torch.full((rows,), L, dtype=torch.int32)
             ib.is_prefilling_np = np.zeros(rows, dtype=np.bool_); ib.max_query_len = 1
             if self.spec_k:                               # spec-decode rows without drafts: the only path that
@@ -240,6 +388,8 @@ class VLLM32Adapter:
             # logits first: the model's output hidden states live in the hyper-connection mixer's workspace,
             # which the MTP head's own mixer reuses
             nlog = size if kind == GRAPH_VERIFY else rows     # VERIFY: every token's logits; else one per row
+            if self.pf_pad and kind in (GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT):
+                nlog = rows // 2                              # not the padding rows
             hs = h[self.logits_idx[:nlog]]
             if self.tp == 1:
                 lg = mr.model.compute_logits(hs)[:, :self.vocab]
@@ -260,13 +410,16 @@ class VLLM32Adapter:
         b.input_ids.zero_(); b.positions.zero_(); b.is_padding.fill_(True)
         per = 1 if kind == GRAPH_DECODE else size // rows
         q = torch.arange(rows + 1, dtype=torch.int32, device=self.device) * per
+        if self.pf_pad and kind in (GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT):   # the capture layout (_input_batch)
+            per = size // (rows // 2)
+            q = (torch.arange(rows + 1, dtype=torch.int32, device=self.device) * per).clamp_(max=size)
         b.query_start_loc.fill_(int(q[-1])); b.query_start_loc[:rows + 1] = q
-        b.seq_lens.zero_(); b.seq_lens[:rows] = per
+        b.seq_lens.zero_(); b.seq_lens[:rows] = q[1:] - q[:-1]
         for t in self.mr.block_tables.input_block_tables:
             t.zero_()
         self.SM.fill_(-1)
         self.logits_idx.zero_()
-        self.logits_idx[:rows] = q[1:].long() - 1
+        self.logits_idx[:rows] = (q[1:].long() - 1).clamp_(min=0)
         if kind == GRAPH_VERIFY:
             self.logits_idx[:size] = torch.arange(size, device=self.device)
         ms = self.mr.model_state
@@ -413,7 +566,7 @@ class VLLM32Adapter:
 
     @torch.inference_mode()
     def capture(self, kind, size, rows):
-        assert kind in GRAPH_KINDS and rows <= self.max_rows and size <= self.max_tokens
+        assert kind in GRAPH_KINDS and rows <= self.vrows and size <= self.max_tokens
         assert (kind == GRAPH_DECODE and rows == size) or (kind != GRAPH_DECODE and size % rows == 0)
         assert kind != GRAPH_VERIFY or (self.spec_k and size // rows <= 1 + self.spec_k and size <= self.max_logits)
         if kind == GRAPH_DRAFT:
@@ -531,6 +684,7 @@ class VLLM32Adapter:
             nblocks=self.num_blocks, block_size=self.block_size, max_blocks_per_seq=self.max_blocks_per_seq,
             max_model_len=self.max_model_len, max_prompt=self.max_model_len - 1,
             hybrid=1, ids_i32=1, is_padding=b.is_padding.data_ptr(), sm_base=self.SM.data_ptr(), pg_sm_row=self.pg,
+            pf_pad=int(self.pf_pad),
             nacc=ms.num_accepted_tokens_gpu.data_ptr() if self.spec_k else 0,
             fixed=[dict(bt=d["bt"].data_ptr(), width=d["width"], block_size=d["block_size"],
                         circular=int(d["kind"] == "circular"), sm_row=d["g"], nblk=d["nblk"]) for d in self.fixed],

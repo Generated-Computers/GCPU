@@ -103,7 +103,11 @@ int main(int argc, char **argv) {
     double t_all = now();
     CK(cuInit(0));
     CUdevice dev; CK(cuDeviceGet(&dev, 0));
+#if CUDA_VERSION >= 13000   // CUDA 13: cuCtxCreate takes a CUctxCreateParams* (NULL: none) before the flags
+    CUcontext ctx; CK(cuCtxCreate(&ctx, nullptr, 0, dev));
+#else
     CUcontext ctx; CK(cuCtxCreate(&ctx, 0, dev));
+#endif
     CK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, stack));
     std::vector<char> img = slurp(cubin);
     double tl = now();
@@ -114,8 +118,8 @@ int main(int argc, char **argv) {
     CUfunction fn; CK(cuModuleGetFunction(&fn, mod, "gcpu_entry"));
     int regs = 0, lmem = 0; cuFuncGetAttribute(&regs, CU_FUNC_ATTRIBUTE_NUM_REGS, fn); cuFuncGetAttribute(&lmem, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn);
     size_t stk = 0; cuCtxGetLimit(&stk, CU_LIMIT_STACK_SIZE);
-    fprintf(stderr, "npy_run: module %.1f MiB loaded in %.2f s; gcpu_entry %d regs, %d B local, stack limit %zu\n",
-            img.size() / 1048576.0, now() - tl, regs, lmem, stk);
+    fprintf(stderr, "npy_run: module %.1f MiB loaded in %.2f s; gcpu_entry %d regs, %d B local, stack limit %zu, stack top 0x%x\n",
+            img.size() / 1048576.0, now() - tl, regs, lmem, stk, npy_probe_stack_top(mod));
     CUdeviceptr dctl; size_t ctl_sz; CK(cuModuleGetGlobal(&dctl, &ctl_sz, mod, "gcpu_ctl"));
     CUdeviceptr dfault, dover; size_t fsz;
     CK(cuModuleGetGlobal(&dfault, &fsz, mod, "gcpu_fault")); CK(cuModuleGetGlobal(&dover, &fsz, mod, "gcpu_stack_over"));
@@ -139,7 +143,7 @@ int main(int argc, char **argv) {
 
     auto run = [&](const char *what) {
         double t = now();
-        CK(cuLaunchKernel(fn, 1, 1, 1, c.deadline ? 2 : 1, 1, 1, 0, 0, nullptr, nullptr));
+        CK(cuLaunchKernel(fn, 1, 1, 1, c.deadline ? npy_serve_watcher(0) + 1 : 1, 1, 1, 0, 0, nullptr, nullptr));   // (the watcher: a warp of its own)
         CUresult r;
         if (c.deadline) {
             while ((r = cuStreamQuery(0)) == CUDA_ERROR_NOT_READY && now() - t < limit + 5) std::this_thread::sleep_for(std::chrono::microseconds(200));

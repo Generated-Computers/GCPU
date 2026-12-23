@@ -2,7 +2,8 @@
 unit + language cases, optionally the escalation corpus commands (escal_corpus.jsonl, run on the sh_diff fixture).
 
   python3 sh_gpu_cases.py OUT.bin [--corpus]
-  csrc/sh_gpu_test OUT.bin 64 6144        # grid, per-thread stack bytes
+  csrc/sh_gpu_test OUT.bin 64 8192        # grid, per-thread stack bytes (sm_80: 6144 is enough; sm_103's frames
+                                          # are larger and 20 commands decline at 6144)
 
 format: u32 nfix, (u32 plen, path, u32 dlen | 0xFFFFFFFF for a directory, data)*, u32 ncases, (u32 len, cmd)*
 """

@@ -14,22 +14,36 @@
 #   vm/native/build.sh harness     host test harness -> $NPY/bin/npy_run
 # The python3 that GCPU ships: cpython, sqlite, pass, rt, then  build.sh cubin $NPY/out/py_sql.bc $NPY/out/python_sql ,
 # and vm/native/package.py.
+# Knobs (environment): MICROMAMBA (default ~/bin/micromamba), MAKE_JOBS (make -j of musl and cpython, default 48),
+# NJOBS (parallel llc + ptxas in cubin, default 16), CUDA (default /usr/local/cuda-12.8).
+# Other GPUs: ARCH=sm_100 (B200, and B300: same SASS) or sm_90 ...; PTX_ATTR follows ARCH. Set ARCH from the toolchain step
+# on (it is baked into ncc), and use a CUDA that knows the GPU (sm_100: 12.8 or newer).
 # Toolchain notes: llvm-link's --only-needed applies to every input but the first (link the program first, then
 # libc); musl's libc.a has duplicate member names (merge obj/ instead); libm calls must stay calls (-fmath-errno: NVPTX cannot lower llvm.pow & co.).
 set -e
 NPY=${NPY:-/opt/gcpu-data/npy}
 PYRV=${PYRV:-/opt/gcpu-data/pyrv}
 ARCH=${ARCH:-sm_80}
-PTX_ATTR=${PTX_ATTR:-+ptx78}
+# the lowest PTX ISA version that llc accepts for $ARCH (older ones are refused: +ptx78 cannot target sm_100)
+case $ARCH in
+*f|sm_103*|sm_121*) PTX_DEF=+ptx88 ;;
+sm_10[01]*) PTX_DEF=+ptx86 ;;   # Blackwell B200/GB200; sm_100 SASS also runs on B300 (compute capability 10.3)
+sm_12*) PTX_DEF=+ptx87 ;;
+sm_90a) PTX_DEF=+ptx80 ;;
+*) PTX_DEF=+ptx78 ;;            # sm_80 .. sm_90
+esac
+PTX_ATTR=${PTX_ATTR:-$PTX_DEF}
+MAKE_JOBS=${MAKE_JOBS:-48}
 L=$NPY/llvm/bin
 CUDA=${CUDA:-/usr/local/cuda-12.8}
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p $NPY/obj $NPY/bin $NPY/out $NPY/src $NPY/build
 case $1 in
 toolchain)
-  MAMBA_ROOT_PREFIX=$NPY/mamba ~/bin/micromamba create -y -p $NPY/llvm -c conda-forge 'clang>=20' llvm-tools lld
+  MAMBA=${MICROMAMBA:-~/bin/micromamba}
+  MAMBA_ROOT_PREFIX=$NPY/mamba $MAMBA create -y -p $NPY/llvm -c conda-forge 'clang>=20' llvm-tools lld
   # headers of the same LLVM, for sandbox_pass.cpp
-  MAMBA_ROOT_PREFIX=$NPY/mamba ~/bin/micromamba create -y -p $NPY/llvmdev -c conda-forge "llvmdev=$($L/opt --version | sed -n 's/.*LLVM version //p')"
+  MAMBA_ROOT_PREFIX=$NPY/mamba $MAMBA create -y -p $NPY/llvmdev -c conda-forge "llvmdev=$($L/opt --version | sed -n 's/.*LLVM version //p')"
   cp $HERE/ncc.py $NPY/bin/ncc.py && chmod +x $NPY/bin/ncc.py
   printf '#!/bin/sh\nexec %s/clang --target=nvptx64-nvidia-cuda -march=%s -nogpulib -emit-llvm "$@"\n' $L $ARCH > $NPY/bin/ncc
   chmod +x $NPY/bin/ncc ;;
@@ -65,7 +79,7 @@ MALLOC_DIR = mallocng
 SHARED_LIBS =
 EOF
   cp $M/Makefile . && sed -i "s|^srcdir = .*||" Makefile
-  make -j48 lib/libc.a && make install-headers install-libs prefix=$NPY/sysroot
+  make -j$MAKE_JOBS lib/libc.a && make install-headers install-libs prefix=$NPY/sysroot
   mkdir -p $NPY/sysroot/bc
   # merge the objects (not the archive: duplicate member names such as free.o would be lost)
   $L/llvm-link -o $NPY/sysroot/bc/libc.bc $(find obj/src -name '*.o' | sort) ;;
@@ -80,7 +94,7 @@ cpython)
     AR=$L/llvm-ar RANLIB=$L/llvm-ranlib CFLAGS="-O2 -g0" $P/configure --host=riscv64-unknown-linux-musl \
     --build=x86_64-pc-linux-gnu --with-build-python=$PYRV/build/host-inst/bin/python3.12 --prefix=/usr --disable-shared \
     --disable-ipv6 --without-ensurepip --disable-test-modules --without-computed-gotos
-  make -j48 libpython3.12.a
+  make -j$MAKE_JOBS libpython3.12.a
   $NPY/bin/ncc.py -O2 -I. -I$P/Include -I$P/Include/internal -c -o npy_glue.bc $HERE/npy_glue.c
   $L/llvm-link -o $NPY/out/cpy.bc $(find . -name '*.o' -not -path './Programs/*' | sort)
   $L/llvm-link -o $NPY/out/py.bc npy_glue.bc $NPY/out/cpy.bc ;;

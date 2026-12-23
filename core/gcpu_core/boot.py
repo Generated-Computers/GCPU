@@ -40,15 +40,44 @@ def claim_shm(name, probe_s=0.3):
     os.unlink(path)
 
 
+def resident_blocks(a):
+    """Thread blocks of GCPU's own kernels that stay resident while the model runs: agentd's dispatcher and workers,
+    python3's serve kernels (plus the bridge kernel of its MPS sidecar) and the C toolchain's slots. Each can take a
+    whole SM (up to 255 registers per thread)."""
+    if not a.agentd:
+        return 0
+    w = max(1, min(a.agentd_workers or int(os.environ.get("AGENTD_WORKERS") or 4), a.agentd))
+    n = w + 1
+    if os.environ.get("AGENTD_PYTHON_NATIVE") or a.agentd_python or a.agentd_py_cubin:
+        n += a.agentd_py_slots or int(os.environ.get("AGENTD_PY_SLOTS") or w)
+        n += os.environ.get("AGENTD_NPY_MPS") == "1"
+    if os.environ.get("AGENTD_CC_FS"):
+        n += int(os.environ.get("AGENTD_CC_SLOTS") or w)
+    return n
+
+
+def reserve_resident_sms(a):
+    """Blackwell: vLLM runs the MoE of models like Qwen4 with TRT-LLM's kernels (FlashInfer), whose routing kernel for
+    medium token counts is a grid-synchronized kernel with one block on every SM but a reserve
+    (FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS, default 8). Its blocks wait for each other, so if GCPU's resident
+    kernels hold more SMs than the reserve, it never finishes and the engine stops (seen on B300: agentd + python3 =
+    10 blocks). Add them to the reserve, unless it was set by hand."""
+    key = "FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS"
+    n = resident_blocks(a)
+    if n and key not in os.environ:
+        os.environ[key] = str(8 + n)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--adapter", default="vllm", choices=["vllm", "hf", "vllm32"],
                     help="vllm32: vLLM >= 0.32 runner for hybrid state-space models (Qwen4-35B-A3B)")
-    ap.add_argument("--prefill-sizes", default="1,2,4,8,16,32,64,128,256,512,1024,2048",
-                    help="vllm32: exact prefill graph sizes per row (a prompt is split into these)")
-    ap.add_argument("--prefill-rows", default="1,2,4,8,16",
-                    help="vllm32: rows of the prefill graphs (P rows x T tokens, P*T <= the largest size)")
+    ap.add_argument("--prefill-sizes", default="1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,16384",
+                    help="vllm32: prefill graph sizes per row (rows of up to this many tokens; GCPU_PREFILL_PAD=0: "
+                         "exactly, a prompt is split into these; with padding rows, sizes <= 1 + spec_k are skipped)")
+    ap.add_argument("--prefill-rows", default="1,2,4,8,16,32,64",
+                    help="vllm32: prompt rows of the prefill graphs (P rows x T tokens, P*T <= the largest size)")
     ap.add_argument("--gpu-mem", type=float, default=0.85, help="vllm32: gpu_memory_utilization for the KV pool")
     ap.add_argument("--debug-steps", action="store_true",
                     help="debugging: the GPU loop stops after each iteration; this process relaunches it, syncs and logs "
@@ -88,9 +117,12 @@ def main(argv=None):
                     help="vllm32: tokens per attention KV page (0: vLLM's choice, 16). On hybrid models vLLM pads small "
                          "attention pages up to the recurrent-state page; Qwen4-35B-A3B: 64 fills the same 2.1 MiB pages "
                          "with 4x the tokens, at the same decode speed")
-    ap.add_argument("--prompt-cache", type=int, default=4, metavar="N",
-                    help="vllm32 (hybrid models): keep N recurrent-state checkpoints of shared prompt prefixes (a SUBMIT's "
-                         "ckpt field, e.g. agentd's system + tools prompt), so later prompts skip that prefill; 0 = off")
+    ap.add_argument("--prompt-cache", type=int, default=1024, metavar="N",
+                    help="vllm32 (hybrid models): keep N recurrent-state checkpoints (at most 1024, least recently used "
+                         "first out, also when KV blocks run short) of prompt prefixes: a SUBMIT's ckpt field (e.g. the "
+                         "shared system + tools prompt), the end of every new prompt, where the next turn of a "
+                         "conversation resumes (GCPU_PROMPT_CACHE_TAIL=0: off), and every GCPU_PROMPT_CACHE_STRIDE "
+                         "(16384) tokens of a prefill (0: off); 0 = no cache")
     ap.add_argument("--tenant-isolation", action="store_true",
                     help="prefix cache per client lane: no cross-tenant prefix sharing (and no timing side channel on it)")
     ap.add_argument("--agentd", type=int, default=0, metavar="N",
@@ -124,6 +156,7 @@ def main(argv=None):
     ap.add_argument("--rank", type=int, default=0, help=argparse.SUPPRESS)       # set for ranks > 0 by rank 0
     ap.add_argument("--dist-init", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    reserve_resident_sms(a)
     if a.kv_block and a.adapter == "vllm32" and not os.environ.get("GCPU_KV_BLOCK"):
         os.environ["GCPU_KV_BLOCK"] = str(a.kv_block)    # read by the vllm32 adapter when it builds vLLM's config
     if a.tenant_isolation:
@@ -213,11 +246,11 @@ def main(argv=None):
     if session is not None:
         session.__enter__()
     graphs = [(GRAPH_DECODE, b, b, ad.capture(GRAPH_DECODE, b, b)) for b in dec]
-    if a.adapter == "vllm32":                            # hybrid: exact prefill graphs (P rows x T tokens), fresh and continuing
+    if a.adapter == "vllm32":                            # hybrid: prefill graphs (P rows x T tokens), fresh and continuing
         prs = sorted(int(x) for x in a.prefill_rows.split(","))
-        for k in (GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT):
-            graphs += [(k, P * t, P, ad.capture(k, P * t, P)) for t in pfs for P in prs
-                       if P == 1 or (P * t <= max(pfs) and P <= max(dec))]
+        for k in (GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT):   # rows: P prompt rows (+ P padding rows: see vllm32)
+            graphs += [(k, P * t, ad.prefill_rows(P), ad.capture(k, P * t, ad.prefill_rows(P)))
+                       for t in ad.prefill_sizes(pfs) for P in prs if P == 1 or (P * t <= max(pfs) and P <= max(dec))]
         mx = []
     graphs += [(GRAPH_MIXED, c, min(c, ad.mixed_rows), ad.capture(GRAPH_MIXED, c, min(c, ad.mixed_rows))) for c in mx]
     if a.adapter == "vllm32":                            # hybrid: uniform VERIFY(R rows x (1 + c drafts))

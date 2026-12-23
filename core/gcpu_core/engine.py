@@ -4,7 +4,7 @@ import os
 
 GRAPH_DECODE, GRAPH_MIXED, GRAPH_VERIFY, GRAPH_DRAFT, GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT = 1, 2, 3, 4, 5, 6
 MAX_FIXED = 64
-MAX_GRAPHS = 192
+MAX_GRAPHS = 320
 _LIB = None
 
 
@@ -41,7 +41,7 @@ class GcpuBoot(ctypes.Structure):
                 ("hybrid", U32), ("ids_i32", U32), ("nfg", U32), ("pg_sm_row", U32),
                 ("ngram_n", U32), ("ngram_eos", U32), ("ngram_stride", U32), ("debug_step", U32),
                 ("fg_bs", U32 * 64), ("fg_width", U32 * 64), ("fg_circular", U32 * 64), ("fg_sm_row", U32 * 64),
-                ("fg_nblk", U32 * 64), ("fg_off", U32 * 64), ("fg_spb", U32), ("fg_pad", U32),
+                ("fg_nblk", U32 * 64), ("fg_off", U32 * 64), ("fg_spb", U32), ("pf_pad", U32),
                 ("graph_kind", U32 * MAX_GRAPHS), ("graph_size", U32 * MAX_GRAPHS), ("graph_rows", U32 * MAX_GRAPHS), ("graph_ns", U32 * MAX_GRAPHS),
                 ("graphs", VP * MAX_GRAPHS),
                 ("input_ids", VP), ("positions", VP), ("slot_mapping", VP), ("block_table", VP),
@@ -64,6 +64,7 @@ def _graph_fields(b, abi, graphs):
         setattr(b, k, abi[k])
     if abi.get("hybrid"):                                # state-space hybrid model (vllm32 adapter)
         b.hybrid, b.ids_i32, b.pg_sm_row = 1, abi.get("ids_i32", 0), abi["pg_sm_row"]
+        b.pf_pad = abi.get("pf_pad", 0)                 # PREFILL graphs: P prompt rows + P padding rows
         fx = abi["fixed"]
         assert len(fx) <= MAX_FIXED
         b.nfg = len(fx)

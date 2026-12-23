@@ -55,7 +55,9 @@ make python        # a 51 MB download into sandbox/data, checked against vm/nati
 Run it again after you update GCPU: the server and this package must be of the same version, and the server says so if they are
 not. Then restart the server; `/health` shows `"python": true`. Other GPUs need their own build: run `vm/native/build.sh` (a long
 build with its own LLVM; see the comments in the script), pack it with `vm/native/package.py`, and install the archive with
-`make python FILE=...`. Without python3 everything else works: the server says so at startup, and agents are told not to try.
+`make python FILE=...`. For Blackwell B200 and B300 set `ARCH=sm_100` from the `toolchain` step on and `CUDA=` to a CUDA
+12.8 or newer: one build runs on both (tested on a B300 with CUDA 13.1 and LLVM 23.1.7; build the sandbox libraries with
+`make ARCH=sm_103` there). Without python3 everything else works: the server says so at startup, and agents are told not to try.
 
 python3 runs on the GPU only. The server starts a private MPS daemon (`nvidia-cuda-mps-control`, part of the NVIDIA driver)
 and gives python3 its own GPU address space, with about 2 GiB of stack. A call that runs past its time limit is stopped by

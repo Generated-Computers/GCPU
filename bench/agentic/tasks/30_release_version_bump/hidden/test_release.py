@@ -43,8 +43,8 @@ class Hidden(unittest.TestCase):
         values = {}
         for node in tree.body:
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                if isinstance(node.value, ast.Str):
-                    values[node.targets[0].id] = node.value.s
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):   # ast.Str: gone in 3.12
+                    values[node.targets[0].id] = node.value.value
         self.assertEqual((values.get("release"), values.get("version")), ("2.4.0", "2.4"))
         with open("README.md") as f:
             self.assertIn("tinyqueue==2.4.0", f.read())

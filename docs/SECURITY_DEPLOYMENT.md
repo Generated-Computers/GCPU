@@ -71,6 +71,17 @@ This is the simplest strong option. It works on any GPU.
    - Use one protection domain and one set of queue pairs per tenant, and do not share NIC virtual functions between tenants.
 4. **One jail worker per tenant, under the tenant's uid.**
    - It runs bwrap in unprivileged user namespaces and needs `kernel.unprivileged_userns_clone=1`.
+   - On Ubuntu 23.10 and later, AppArmor also restricts them (`kernel.apparmor_restrict_unprivileged_userns=1`): bwrap
+     ships a profile that allows it, but the jail's outer stage runs `unshare --user`, which has none. There the jail
+     runs on bwrap alone (`jail.jail_mode()` is `bwrap`; `GCPU_JAIL_MODE=outer|bwrap` overrides the probe): bwrap mounts
+     the workspace tmpfs with the byte limit, and the snapshot is unpacked and the changes packed inside the jail and
+     sent back through a pipe the command does not inherit. Two things are weaker than the outer stage: bwrap sets no
+     inode limit on that tmpfs (a snapshot over the limit is still refused, but a command can create files until the
+     byte limit or its time runs out), and a process the command left running could write into the result stream (it
+     can only report changes it could have made to its own workspace, at most the byte limit plus 64 MiB). For the
+     full outer stage, allow user namespaces for `/usr/bin/unshare` with a profile (an `unshare` profile with the
+     `userns,` rule in `/etc/apparmor.d/`) rather than setting that sysctl to 0 for every program.
+     `sh scripts/test_cpu.sh` runs one jail call first and says which mode it uses.
    - Put the worker in a cgroup with CPU, memory and pids limits. RLIMIT_NPROC counts per uid, which is another reason for one uid per tenant.
    - Give each tenant its own egress proxy and allow-list.
 5. **Seccomp.**
@@ -82,6 +93,8 @@ This is the simplest strong option. It works on any GPU.
    - Also set `kernel.yama.ptrace_scope` ≥ 1 (it is 1 on this machine), so other processes of the same uid cannot attach to it and rewrite device memory through the driver.
 7. **Rebuild agentd with the fixed userland headers.** It compiles `sbx_*.h` into the kernel (see the report).
    - Keep `AGENTD_STACK` at 7168 or more. The recursion limits were validated to fit a 6144-byte stack in `sh_gpu_test` (compute-sanitizer, fuzz corpus), which is 1 KiB below agentd's 7168.
+     On Blackwell (sm_100 and newer) agentd's static chain is larger (5008 B on sm_103), and its guard budgets 5120 B
+     for it (`SBX_AGD_CHAIN`); check a build for a new GPU with `make stack-check ARCH=... LOG=...`.
 8. **Bound the model's output per turn** (`max_new`). Command size bounds how much work a single tool call can request.
 
 Several GPUs per tenant (tensor parallelism) are fine as long as no GPU is shared with another tenant.

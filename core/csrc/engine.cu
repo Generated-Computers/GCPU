@@ -57,7 +57,7 @@
 #define MAX_TP 8                // tensor-parallel ranks
 #define MAX_DRAFT 7             // draft tokens per row at most
 #define MAX_SLOTS 256
-#define MAX_CK 16               // hybrid prompt cache: checkpoints
+#define MAX_CK 1024             // hybrid prompt cache: checkpoints
 #define MAXCP 512               // pages copied per iteration (snapshots and restores)
 #define ADMIT_PER_ITER 64       // request records consumed per loop iteration at most
 #define ALLOC_PER_ITER 64       // waiting requests given KV per loop iteration at most
@@ -83,6 +83,9 @@ struct Slot {
     uint32_t lane;                    // client lane the request came from (its tokens go to that lane's ring)
     uint32_t owner;                   // lane that submitted it: only that lane may RESUME or CANCEL it
     uint32_t ckpt;                    // hybrid prompt cache: checkpoint the state after this many tokens (0: none)
+    uint32_t ckpt2;                   //   and at the end of the prompt (whole blocks): the next turn of a conversation
+                                      //   starts with this prompt, so it resumes from there instead of the start
+    uint32_t begun;                   // this turn's prefill has run a step (prefill order: never overtaken then)
     float acc;                        // speculation: running acceptance rate of this request's drafts
     uint32_t rot;                     // hybrid: rotation of the slot's state blocks (0: vLLM's num_accepted scheme)
     uint32_t nacc;                    // hybrid + speculation: tokens accepted by the slot's last step (1 + drafts)
@@ -171,6 +174,19 @@ static inline PlanArrays plan_arrays(void *base, const GcpuBoot &b) {
     return a;
 }
 
+// How the resident loop picks the step's graph. With an IF node per captured graph the loop pays for every one of them
+// on every iteration (each is evaluated, and the scheduler sets each handle): about 1.8 us per graph on a B300, ~0.2 ms
+// per step for the ~100 graphs of a hybrid model with MTP, more with the draft rounds' IF nodes. One SWITCH node
+// (CUDA 12.8+) whose branch is the step's graph costs the same as a single IF node whatever the number of graphs.
+// GCPU_GRAPH_SWITCH=0: the IF nodes.
+struct GraphSel {
+    uint32_t on;                                   // SWITCH nodes are in the graph
+    uint32_t n;                                    // branches of the step switch (the non-draft graphs)
+    uint32_t br[GCPU_MAX_GRAPHS];                  // graph -> branch (n: none)
+    cudaGraphConditionalHandle h;                  // the step switch
+    cudaGraphConditionalHandle dr[MAX_DRAFT];      // draft round j: branch = draft bucket
+};
+
 struct Dev {
     GcpuBoot b;
     uint32_t tp;               // tensor-parallel ranks (1: single GPU)
@@ -183,10 +199,17 @@ struct Dev {
     uint32_t ver_cap[GCPU_MAX_GRAPHS], ver_rows_max;   // hybrid: drafts per row of each VERIFY graph (uniform)
     uint32_t spec_states;      // hybrid: state blocks per recurrent group per slot (1 + the adapter's spec_k)
     uint32_t spec_method, n_dr, dr_size[GCPU_MAX_GRAPHS], dr_graph[GCPU_MAX_GRAPHS];   // EAGLE draft graphs
-    uint32_t hybrid;           // state-space hybrid model: exact single-row prefill steps alternate with decode steps
+    uint32_t hybrid;           // state-space hybrid model: PREFILL-graph steps alternate with decode steps
     uint32_t n_ck, ck_base;    // hybrid prompt cache: checkpoints; first reserved page (n_ck * nfg pages)
+    uint32_t ck_tail;          // also checkpoint the end of every new prompt (GCPU_PROMPT_CACHE_TAIL=0: only `ckpt`)
+    uint32_t ck_stride;        // and every ck_stride prompt tokens of a prefill (GCPU_PROMPT_CACHE_STRIDE, whole blocks; 0: off)
+    uint32_t srpt;             // prefill order: least remaining prompt first (not overtaking a running prefill), aged by
+                               // this many tokens per ms waited (GCPU_PREFILL_SRPT, e.g. 48); 0 (default): arrival order
     uint32_t *ck_blk;          // [n_ck, max_blocks_per_seq] the prefix KV blocks each checkpoint pins
-    // PREFILL_FRESH / PREFILL_CONT graphs by (tokens per row, rows): every row runs exactly pf_size tokens
+    // PREFILL_FRESH / PREFILL_CONT graphs by (tokens per row, rows), sorted by (tokens, rows). pf_pad 0: every row
+    // runs exactly pf_size tokens. pf_pad 1: up to pf_rows rows of 1..pf_size tokens each, packed; the rest of the
+    // graph's tokens go to its pf_rows padding rows (null blocks, at most pf_size tokens each)
+    uint32_t pf_pad;
     uint32_t n_pf, pf_size[GCPU_MAX_GRAPHS], pf_rows[GCPU_MAX_GRAPHS], pf_graph[GCPU_MAX_GRAPHS];
     uint32_t n_pc, pc_size[GCPU_MAX_GRAPHS], pc_rows[GCPU_MAX_GRAPHS], pc_graph[GCPU_MAX_GRAPHS];
     cudaGraphConditionalHandle dr_h[MAX_DRAFT][GCPU_MAX_GRAPHS];   // replay j, draft bucket g
@@ -214,6 +237,7 @@ struct Dev {
     uint32_t mx_size[GCPU_MAX_GRAPHS], mx_rows[GCPU_MAX_GRAPHS], mx_graph[GCPU_MAX_GRAPHS];   // sorted by size
     cudaGraphConditionalHandle loop_h;
     cudaGraphConditionalHandle if_h[GCPU_MAX_GRAPHS];
+    GraphSel sel;              // SWITCH nodes (one per step, one per draft round) instead of an IF node per graph
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -455,6 +479,22 @@ __device__ __forceinline__ uint64_t sched_key(const Slot &sl, uint64_t now) {
     return ((uint64_t)(255u - min(sl.priority, 255u)) << 56) | (slack << 32) | sl.order;
 }
 
+// Prefill rows with GCPU_PREFILL_SRPT set (off by default): priority, then deadline, then a prefill already running,
+// then the least remaining prompt, then arrival. AgentX replays on B300 (Qwen4, 8 sessions): first token p90 262 ms vs
+// 281 ms in arrival order, but p99 862 vs 827 ms, as the slowest first tokens are long first turns. Arrival order is the
+// default. A short turn (a tool result resuming from the prompt cache) no longer waits behind another request's long
+// prefill that has not started (60k tokens take ~1 s on a B300), but a running prefill is never overtaken: the long
+// first turns of sessions are the slowest first tokens, and letting short turns cut in made them slower still. Every
+// millisecond a request has waited counts as D->srpt tokens done, so a long prompt is not passed for long either.
+__device__ __forceinline__ uint64_t prefill_key(const Dev *D, const Slot &sl, uint64_t now) {
+    const uint64_t k = sched_key(sl, now);
+    if (!D->srpt) return k;
+    const uint64_t waited_ms = now > sl.t_ready ? (now - sl.t_ready) / 1000000ull : 0ull;
+    const uint64_t rem = sl.len > sl.kv ? sl.len - sl.kv : 0ull, age = waited_ms * D->srpt;
+    const uint64_t eff = sl.begun ? 0ull : rem > age ? rem - age : 0ull;
+    return (k & ~0xFFFFFFFFull) | (min(eff, (uint64_t)0x1FFFF) << 15) | (sl.order & 0x7FFFu);
+}
+
 // ------------------------------------------------------------------------------------------------
 // prefix cache and KV blocks. Block i of a history covers positions [i*BS, (i+1)*BS). Its prefix hash is
 // P_i = sum_{j < (i+1)*BS} (t_j + 1) * R^j mod p; its table key mixes P_i with i.
@@ -569,8 +609,15 @@ __device__ __forceinline__ uint32_t fixed_block(const GcpuBoot &b, uint32_t s, u
 // prefill from there. Copies run in copy_kernel, between sched and the model step of the same iteration.
 
 // prompt tokens the next prefill chunk may take: up to the checkpoint first, if one is pending
-__device__ __forceinline__ uint32_t ck_rem(const Slot &o) {
-    return (o.ckpt > o.kv && o.ckpt < o.len ? o.ckpt : o.len) - o.kv;
+__device__ __forceinline__ uint32_t ck_rem(const Slot &o, uint32_t stride) {
+    uint32_t e = o.len;
+    if (o.ckpt > o.kv && o.ckpt < e) e = o.ckpt;
+    if (o.ckpt2 > o.kv && o.ckpt2 < e) e = o.ckpt2;
+    if (stride && o.gen == 0) {                        // the next stride point of the prompt
+        const uint32_t n = (o.kv / stride + 1) * stride;
+        if (n < e) e = n;
+    }
+    return e - o.kv;
 }
 __device__ __forceinline__ uint32_t ck_page(const Dev *D, uint32_t v, uint32_t g) { return D->ck_base + v * D->b.nfg + g; }
 
@@ -589,11 +636,11 @@ __device__ void ck_unpin(const Dev *D, State *S, uint32_t v) {
     S->ck_valid[v] = 0; S->ck_h[v] = 0;
 }
 
-// Slot s has just computed exactly its checkpoint prefix (kv == ckpt, all its blocks published): save its state.
-// Thread 0.
-__device__ void ck_save(const Dev *D, State *S, uint32_t s) {
+// Slot s has just computed exactly a checkpoint prefix of `at` tokens (kv == at, all its blocks published): save its
+// state. Thread 0.
+__device__ void ck_save(const Dev *D, State *S, uint32_t s, uint32_t at) {
     const Slot &sl = D->slots[s];
-    const uint32_t BS = D->b.block_size, MB = D->b.max_blocks_per_seq, h = sl.ckpt / BS, nfg = D->b.nfg;
+    const uint32_t BS = D->b.block_size, MB = D->b.max_blocks_per_seq, h = at / BS, nfg = D->b.nfg;
     if (h == 0 || sl.cached != h) return;
     const uint64_t key = cache_key(sl.pfx, h - 1, tenant_scope(D, sl));
     for (uint32_t v = 0; v < D->n_ck; ++v)
@@ -941,8 +988,14 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 }
                 if (nd) {
                     stat_add(S, GCPU_STAT_DRAFT_TOKENS, nd); stat_add(S, GCPU_STAT_ACCEPTED_TOKENS, acc);
-                    sl.acc = 0.75f * sl.acc + 0.25f * ((float)acc / (float)nd);
-                    atomicAdd(&s_nd, nd); atomicAdd(&s_nacc, acc);
+                    // acc: the chance that a draft is accepted given that the ones before it were, which the planner
+                    // multiplies per position. Drafts after the first rejected one are never tried, so it is accepted /
+                    // positions tried (the accepted ones and the first rejected one), a running ratio over about 6
+                    // tries. (accepted / drafted, as before, averages ~0.49 where the rate is 0.65 with 3 drafts, which
+                    // made deeper drafts look worse than they are.)
+                    const uint32_t tried = acc + (acc < nd ? 1u : 0u);
+                    sl.acc = (6.0f * sl.acc + (float)acc) / (6.0f + (float)tried);
+                    atomicAdd(&s_nd, tried); atomicAdd(&s_nacc, acc);
                 }
             }
             // KV is valid for the row's input tokens up to the last accepted draft (rejected drafts' entries are
@@ -973,7 +1026,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         if (tid == 0) {
             for (uint32_t j = 0; j < nprev; ++j) S->tok_tail[D->slots[S->rows[j]].lane] += s_prod[j];
             S->op = OP_NONE;
-            if (s_nd) S->acc_all = 0.9f * S->acc_all + 0.1f * ((float)s_nacc / (float)s_nd);
+            if (s_nd) S->acc_all = (64.0f * S->acc_all + (float)s_nacc) / (64.0f + (float)s_nd);   // same, over ~64 tries
         }
     }
     __syncthreads();
@@ -1016,7 +1069,9 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         if (tid == 0)                                          // prefix saves its state (before the turn may end)
             for (uint32_t r = 0; r < nprev; ++r) {
                 const Slot &sl = D->slots[S->rows[r]];
-                if (sl.ckpt && sl.kv == sl.ckpt && sl.cached * BS >= sl.ckpt) ck_save(D, S, S->rows[r]);
+                uint32_t at = sl.ckpt && sl.kv == sl.ckpt ? sl.ckpt : sl.ckpt2 && sl.kv == sl.ckpt2 ? sl.ckpt2 : 0u;
+                if (!at && D->ck_stride && sl.gen == 0 && sl.kv && sl.kv < sl.len && sl.kv % D->ck_stride == 0) at = sl.kv;
+                if (at && sl.cached * BS >= at) ck_save(D, S, S->rows[r], at);
             }
         __syncthreads();
     }
@@ -1132,12 +1187,14 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                                 sl->owner = lane;
                                 const uint32_t ck = D->n_ck ? h->ckpt / BS * BS : 0u;   // prompt cache checkpoint
                                 sl->ckpt = ck >= BS && ck <= n ? ck : 0u;
+                                const uint32_t ce = D->ck_tail ? n / BS * BS : 0u;   // the end of the prompt
+                                sl->ckpt2 = ce >= BS && ce > sl->ckpt ? ce : 0u;
                                 sl->cancel = 0; sl->acc = S->acc_all;
                                 S->stat[GCPU_STAT_ADMITTED]++;
                             } else S->stat[GCPU_STAT_RESUMED]++;
                             s_dst = (int)(sl - D->slots); s_off = len0;
                             sl->lane = lane;                       // this turn's tokens go to the lane that asked
-                            sl->len = len; sl->state = SLOT_WAIT; sl->gen = 0; sl->max_new = max_new;
+                            sl->len = len; sl->state = SLOT_WAIT; sl->gen = 0; sl->max_new = max_new; sl->begun = 0;
                             sl->temperature = h->temperature; sl->seed = h->seed; sl->priority = h->priority;
                             sl->top_kp = h->top_kp;
                             sl->flags = h->flags;
@@ -1191,7 +1248,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     // looks its history up in the prefix cache. Strict order: when the first one cannot get its blocks, later
     // ones wait too (no starvation of large requests).
     __shared__ uint32_t s_wl[MAX_SLOTS], s_wait_s[MAX_SLOTS], s_nwait0, s_nw, s_cnt;
-    __shared__ int s_ok, s_victim;
+    __shared__ int s_ok, s_victim, s_ckv;
     if (tid == 0) s_nwait0 = 0;
     __syncthreads();
     for (uint32_t s = tid; s < NS; s += blockDim.x)            // waiting requests (parallel scan)
@@ -1241,11 +1298,24 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                         if (key < best) { best = key; s_victim = (int)v; }
                     }
                 }
+                s_ckv = -1;
+                if (!s_ok && s_victim < 0 && D->n_ck) {   // then drop the least recently used prompt-cache checkpoint
+                    // (not the most recent one: this admission may just have taken it), which unpins its prefix
+                    uint64_t lo = ~0ull, hi = 0;
+                    for (uint32_t v = 0; v < D->n_ck; ++v) if (S->ck_valid[v] && S->ck_used[v] > hi) hi = S->ck_used[v];
+                    for (uint32_t v = 0; v < D->n_ck; ++v)
+                        if (S->ck_valid[v] && S->ck_used[v] < hi && S->ck_used[v] < lo) { lo = S->ck_used[v]; s_ckv = (int)v; }
+                }
             }
             __syncthreads();
-            if (s_ok || s_victim < 0) break;
-            release_blocks(D, S, (uint32_t)s_victim);
-            if (tid == 0) S->stat[GCPU_STAT_PREEMPTIONS]++;
+            if (s_ok || (s_victim < 0 && s_ckv < 0)) break;
+            if (s_victim >= 0) {
+                release_blocks(D, S, (uint32_t)s_victim);
+                if (tid == 0) S->stat[GCPU_STAT_PREEMPTIONS]++;
+            } else {
+                if (tid == 0) ck_unpin(D, S, (uint32_t)s_ckv);
+                __syncthreads();
+            }
         }
         if (!s_ok) {
             if (!fresh) release_blocks(D, S, s);               // hold nothing while waiting (no deadlock)
@@ -1340,7 +1410,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         for (uint32_t sc = 0, s = S->rr % NS; sc < NS; ++sc, s = (s + 1) % NS) {   // decode rows round-robin
             if (s_st[s] == 1) dec[ndec++] = s;
             else if (s_st[s] == 2) {                           // prefill rows in scheduling order
-                const uint64_t key = sched_key(D->slots[s], now);
+                const uint64_t key = prefill_key(D, D->slots[s], now);
                 uint32_t k = npf++;
                 while (k > 0 && pkey[k - 1] > key) { pf[k] = pf[k - 1]; pkey[k] = pkey[k - 1]; --k; }
                 pf[k] = s; pkey[k] = key;
@@ -1390,11 +1460,10 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         uint32_t n = 0, used = 0, last = NONE32, nlg = 0;   // nlg: logits rows used
         S->dk_run = 0;
         if (D->hybrid && !stop && npf > 0 && (ndec == 0 || !S->last_was_mixed)) {
-            // Hybrid model: prefill rows of exactly T tokens each (padding tokens would run through the recurrent
-            // state). T: the largest single-row graph size that fits the rest of the first row's prompt; the other
-            // rows of the same kind (fresh at kv 0, else continuing) with at least T tokens left join it, up to
-            // the largest graph of (kind, T) with that many rows. Alternates with decode steps when decode rows
-            // are waiting.
+            // Hybrid model: prefill rows of the head row's kind (fresh at kv 0, else continuing), in a PREFILL graph
+            // (padding tokens inside a row would run through its recurrent state: they go to padding rows, or, with
+            // exact graphs, every row runs exactly T tokens). Alternates with decode steps when decode rows are
+            // waiting.
             const Slot &h0 = D->slots[pf[0]];
             if (h0.nacc > 1) {
                 // its last step was a spec-decode step that accepted drafts: the prefill kernels read the state at
@@ -1411,27 +1480,54 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             const uint32_t ng = fresh ? D->n_pf : D->n_pc;
             const uint32_t *gT = fresh ? D->pf_size : D->pc_size, *gP = fresh ? D->pf_rows : D->pc_rows;
             const uint32_t *gg = fresh ? D->pf_graph : D->pc_graph;
-            const uint32_t rem0 = ck_rem(h0);                  // stops at a pending checkpoint
-            uint32_t T = 0;
-            for (uint32_t k = 0; k < ng; ++k) if (gP[k] == 1 && gT[k] <= rem0 && gT[k] > T) T = gT[k];
-            uint32_t cand[MAXB], nc = 0;
-            for (uint32_t j = 0; j < npf && nc < MAXB; ++j) {
+            uint32_t cand[MAXB], crem[MAXB], nc = 0;           // rows of the head row's kind, in scheduling order;
+            for (uint32_t j = 0; j < npf && nc < MAXB; ++j) {  // crem: tokens up to the row's next stop (checkpoint)
                 const Slot &o = D->slots[pf[j]];
-                if ((o.kv == 0) == fresh && ck_rem(o) >= T && o.nacc <= 1) cand[nc++] = pf[j];
+                if ((o.kv == 0) == fresh && o.nacc <= 1) { cand[nc] = pf[j]; crem[nc] = ck_rem(o, D->ck_stride); ++nc; }
             }
-            uint32_t P = 0, gsel = 0;
-            for (uint32_t k = 0; k < ng; ++k) if (gT[k] == T && gP[k] <= nc && gP[k] > P) { P = gP[k]; gsel = gg[k]; }
+            uint32_t ksel = 0, P = 0, T = 0, tok = 0;
+            if (D->pf_pad) {
+                // Rows of any length: graph (P, T) takes the first min(P, nc) rows, min(rem, T) tokens each. Pick the
+                // most prompt tokens per measured ns, so a burst of short prompts shares one step and a long prompt
+                // takes the largest chunk that pays for itself. A larger graph must be 1/32 better (timing noise would
+                // otherwise pick graphs with more padding for the same tokens).
+                uint64_t best_tok = 0, best_ns = 1;
+                uint32_t j = 0, sum = 0, lastT = 0;
+                for (uint32_t k = 0; k < ng; ++k) {           // sorted by (T, rows): the prefix sum only grows
+                    if (gT[k] != lastT) { lastT = gT[k]; j = 0; sum = 0; }
+                    const uint32_t m = min(gP[k], nc);
+                    for (; j < m; ++j) sum += min(crem[j], lastT);
+                    const uint64_t ns = max(S->gt[gg[k]], 1u);
+                    if (sum && (!best_tok || 32ull * sum * best_ns > 33ull * best_tok * ns)) {
+                        best_tok = sum; best_ns = ns; ksel = k;
+                    }
+                }
+                T = gT[ksel]; P = min(gP[ksel], nc);
+            } else {
+                // exact rows: T, the largest single-row graph size that fits the rest of the head row's prompt; the
+                // other rows of the same kind with at least T tokens left join it, up to the largest graph of (kind, T)
+                const uint32_t rem0 = crem[0];
+                for (uint32_t k = 0; k < ng; ++k) if (gP[k] == 1 && gT[k] <= rem0 && gT[k] > T) T = gT[k];
+                uint32_t m = 0;
+                for (uint32_t j = 0; j < nc; ++j) if (crem[j] >= T) { cand[m] = cand[j]; crem[m] = crem[j]; ++m; }
+                nc = m;
+                for (uint32_t k = 0; k < ng; ++k) if (gT[k] == T && gP[k] <= nc && gP[k] > P) { P = gP[k]; ksel = k; }
+            }
+            const uint32_t gsel = gg[ksel];
             for (uint32_t r = 0; r < P; ++r) {
                 const Slot &o = D->slots[cand[r]];
-                S->rows[r] = cand[r]; S->row_n[r] = T; S->row_p0[r] = o.kv; S->row_sample[r] = T == o.len - o.kv;
-                S->row_qs[r] = r * T; S->row_d[r] = 0; S->row_lg[r] = r;
+                const uint32_t tn = min(crem[r], T);
+                S->rows[r] = cand[r]; S->row_n[r] = tn; S->row_p0[r] = o.kv; S->row_sample[r] = tn == o.len - o.kv;
+                S->row_qs[r] = tok; S->row_d[r] = 0; S->row_lg[r] = r;
+                D->slots[cand[r]].begun = 1;
+                tok += tn;
             }
-            S->row_qs[P] = P * T;
-            n = P; used = P * T; nlg = P;
+            S->row_qs[P] = tok;
+            n = P; used = tok; nlg = P;
             S->nlog = P;
-            s_op = OP_MIXED; s_graph = gsel; s_size = P * T; s_rows = P;
+            s_op = OP_MIXED; s_graph = gsel; s_size = D->b.graph_size[gsel]; s_rows = D->b.graph_rows[gsel];
             S->last_was_mixed = 1;
-            S->stat[GCPU_STAT_MIXED_STEPS]++; S->stat[GCPU_STAT_MIXED_PREFILL_ROWS] += P; S->stat[GCPU_STAT_PREFILL_TOKENS] += P * T;
+            S->stat[GCPU_STAT_MIXED_STEPS]++; S->stat[GCPU_STAT_MIXED_PREFILL_ROWS] += P; S->stat[GCPU_STAT_PREFILL_TOKENS] += tok;
             }
         } else if (!D->hybrid && !stop && can_mx && !hold) {
             const uint32_t T = D->mx_size[D->n_mx - 1];
@@ -1515,6 +1611,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                     const Slot &sl = D->slots[cand[j]];
                     const uint32_t take = min(csz[j], cap - used);
                     S->rows[n] = cand[j]; S->row_n[n] = take; S->row_p0[n] = sl.kv; S->row_sample[n] = take == csz[j];
+                    D->slots[cand[j]].begun = 1;
                     S->row_qs[n] = used; S->row_d[n] = 0; S->row_lg[n] = nlg++; ++n; used += take;
                     S->stat[GCPU_STAT_MIXED_PREFILL_ROWS]++; S->stat[GCPU_STAT_PREFILL_TOKENS] += take;
                 }
@@ -1523,6 +1620,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                     const Slot &sl = D->slots[pf[k]];
                     const uint32_t rem = sl.len - sl.kv, take = min(rem, T - used);
                     S->rows[n] = pf[k]; S->row_n[n] = take; S->row_p0[n] = sl.kv; S->row_sample[n] = take == rem;
+                    D->slots[pf[k]].begun = 1;
                     S->row_qs[n] = used; S->row_d[n] = 0; S->row_lg[n] = nlg++; ++n; used += take;
                     S->stat[GCPU_STAT_MIXED_PREFILL_ROWS]++; S->stat[GCPU_STAT_PREFILL_TOKENS] += take;
                 }
@@ -1623,6 +1721,17 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                    }()) {
             const uint32_t k = (uint32_t)s_size, cap = (uint32_t)s_rows;
             uint32_t dmax = 0;
+            {
+                uint32_t room = min(D->spec_k, (uint32_t)MAX_DRAFT), nod = 0;
+                for (uint32_t i = 0; i < ndec; ++i) {
+                    const Slot &o = D->slots[dec[i]];
+                    room = min(room, min(o.max_new - o.gen - 1, L - o.len));
+                    nod += dcap(dec[i], cap) < cap;
+                }
+                S->stat[GCPU_STAT_VERIFY_CAP_SUM] += cap;
+                S->stat[GCPU_STAT_VERIFY_ROOM_CLAMPS] += room < min(D->spec_k, (uint32_t)MAX_DRAFT);
+                S->stat[GCPU_STAT_VERIFY_NODRAFT_ROWS] += nod;
+            }
             for (uint32_t i = 0; i < ndec; ++i) {
                 const uint32_t s = dec[i], d = D->hybrid ? cap : dcap(s, cap);
                 S->rows[n] = s; S->row_n[n] = 1 + d; S->row_d[n] = d; S->row_p0[n] = s_kv[s]; S->row_sample[n] = 1;
@@ -1662,6 +1771,13 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         S->op = s_op; S->graph = s_graph; S->nrows = n; S->ntok = used;
     }
     __syncthreads();
+    if (D->sel.on) {
+        if (tid == 0)
+            cudaGraphSetConditional(D->sel.h, s_graph >= 0 && (uint32_t)s_graph < D->b.n_graphs ? D->sel.br[s_graph] : D->sel.n);
+        if (D->spec_method == GCPU_SPEC_EAGLE)
+            for (uint32_t j = tid; j < D->spec_k; j += blockDim.x)
+                cudaGraphSetConditional(D->sel.dr[j], s_op != OP_NONE && j < S->dk_run ? S->dbi : D->n_dr);
+    } else {
     for (uint32_t g = tid; g < D->b.n_graphs; g += blockDim.x)      // (draft graphs have no node here: no handle)
         if (D->b.graph_kind[g] != GCPU_GRAPH_DRAFT) cudaGraphSetConditional(D->if_h[g], (int)g == s_graph ? 1u : 0u);
     if (D->spec_method == GCPU_SPEC_EAGLE)                      // draft replay j of bucket g
@@ -1669,6 +1785,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             const uint32_t j = q / D->n_dr, g = q % D->n_dr;
             cudaGraphSetConditional(D->dr_h[j][g], s_op != OP_NONE && g == S->dbi && j < S->dk_run ? 1u : 0u);
         }
+    }
     if (tid == 0) cudaGraphSetConditional(D->loop_h, s_stop || D->b.debug_step ? 0u : 1u);
     __syncthreads();
     const uint64_t t_ph3 = globaltimer();
@@ -1704,11 +1821,15 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 }
             }
         }
-        // hybrid padding rows: pq tokens each (1 in DECODE steps, 1 + drafts in VERIFY steps), on the null block
-        const uint32_t pq = hyb && R > n ? (size - used) / (R - n) : 1u;
+        // hybrid padding rows on the null block share the step's other tokens: pb + 1 tokens each for the first px,
+        // pb for the rest (DECODE steps: 1 each, VERIFY steps: 1 + drafts each; PREFILL graphs with padding rows:
+        // at most the graph's tokens per row)
+        const uint32_t npad = R > n ? R - n : 0u, left = size - used;
+        const uint32_t pb = hyb && npad ? left / npad : 1u, px = hyb && npad ? left % npad : 0u;
         for (uint32_t t = used + tid; t < size; t += blockDim.x) {
             if (b.ids_i32) ids32[t] = 0; else b.input_ids[t] = 0;
-            b.positions[t] = hyb ? (t - used) % pq : 0;
+            const uint32_t o = t - used, big = px * (pb + 1);
+            b.positions[t] = hyb ? (o < big ? o % (pb + 1) : (o - big) % max(pb, 1u)) : 0;
             b.slot_mapping[t] = hyb ? (int64_t)-1 : (int64_t)(t % BS);   // pad -> trash block 0 (hybrid: PAD slot)
             if (hyb) {
                 b.is_padding[t] = 1;
@@ -1720,7 +1841,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             const bool real = r < n;
             // hybrid decode graphs: padding rows are one-token rows on the null block (the recurrent kernels take
             // one token per row); otherwise empty rows
-            b.seq_lens[r] = real ? (int32_t)(s_qs[r + 1] - s_qs[r] + s_p0[r]) : (hyb ? (int32_t)pq : 0);
+            b.seq_lens[r] = real ? (int32_t)(s_qs[r + 1] - s_qs[r] + s_p0[r]) : (hyb ? (int32_t)(pb + (r - n < px)) : 0);
             if (hyb) {
                 const uint32_t rot = real ? D->slots[s_rs[r]].rot : 0u;
                 if (b.nacc) b.nacc[r] = real ? (int32_t)D->slots[s_rs[r]].nacc : 1;
@@ -1765,7 +1886,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             }
         }
         for (uint32_t r = tid; r <= R; r += blockDim.x)
-            b.query_start_loc[r] = (int32_t)(r <= n ? s_qs[r] : hyb ? used + (r - n) * pq : used);
+            b.query_start_loc[r] = (int32_t)(r <= n ? s_qs[r] : hyb ? used + (r - n) * pb + min(r - n, px) : used);
         // block tables: only the blocks each row holds. Attention reads a row's table only up to its seq_len
         // (<= its blocks); empty rows have seq_len 0, so stale entries further right are never read.
         for (uint32_t r = 0; r < n; ++r) {
@@ -1906,6 +2027,7 @@ struct FDev {
     cudaGraphConditionalHandle loop_h;
     cudaGraphConditionalHandle if_h[GCPU_MAX_GRAPHS];
     cudaGraphConditionalHandle dr_h[MAX_DRAFT][GCPU_MAX_GRAPHS];
+    GraphSel sel;
 };
 
 template <typename T> __device__ __forceinline__ T vload(const T *p) { return *(const volatile T *)p; }
@@ -2018,11 +2140,19 @@ __global__ void __launch_bounds__(FOLLOW_THREADS) follow_kernel(const FDev *__re
         }
     }
     __syncthreads();
+    if (D->sel.on) {
+        if (tid == 0)
+            cudaGraphSetConditional(D->sel.h, s_op != OP_NONE && s_graph < b.n_graphs ? D->sel.br[s_graph] : D->sel.n);
+        if (D->n_dr)
+            for (uint32_t j = tid; j < b.spec_k; j += blockDim.x)
+                cudaGraphSetConditional(D->sel.dr[j], s_dbs && j < s_dkr ? s_dbi : D->n_dr);
+    } else {
     for (uint32_t g = tid; g < b.n_graphs; g += blockDim.x)
         if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) cudaGraphSetConditional(D->if_h[g], s_op != OP_NONE && g == s_graph ? 1u : 0u);
     for (uint32_t q = tid; q < b.spec_k * D->n_dr; q += blockDim.x) {
         const uint32_t j = q / D->n_dr, g = q % D->n_dr;
         cudaGraphSetConditional(D->dr_h[j][g], s_dbs && g == s_dbi && j < s_dkr ? 1u : 0u);
+    }
     }
     if (tid == 0) {
         cudaGraphSetConditional(D->loop_h, s_stop ? 0u : 1u);
@@ -2103,6 +2233,64 @@ static int add_draft_chain(cudaGraph_t body, const GcpuBoot &b, const uint32_t *
     }
     return 0;
 }
+// SWITCH selection (GraphSel), CUDA 12.8+ (cudaGraphCondTypeSwitch): GCPU_GRAPH_SWITCH=1 on, =0 off; by default on for
+// a single GPU (measured on B300); tensor parallel keeps the IF nodes unless it is set (not yet measured there).
+static bool want_switch(uint32_t tp) {
+#if CUDART_VERSION >= 12080
+    const char *e = getenv("GCPU_GRAPH_SWITCH");
+    if (e && e[0]) return e[0] != '0';
+    return tp <= 1;
+#else
+    (void)tp;
+    return false;
+#endif
+}
+// The handles (before the device copy of the selection): the step switch's branches are the non-draft graphs in order;
+// with EAGLE-style drafts, one switch per draft round.
+static int prep_switch(cudaGraph_t body, const GcpuBoot &b, uint32_t n_draft_rounds, GraphSel &sel) {
+    sel.on = 1; sel.n = 0;
+    for (uint32_t g = 0; g < b.n_graphs; ++g) sel.br[g] = b.graph_kind[g] != GCPU_GRAPH_DRAFT ? sel.n++ : UINT32_MAX;
+    for (uint32_t g = 0; g < b.n_graphs; ++g) if (sel.br[g] == UINT32_MAX) sel.br[g] = sel.n;   // no branch
+    TRY(cudaGraphConditionalHandleCreate(&sel.h, body, 0, 0));
+    for (uint32_t j = 0; j < n_draft_rounds; ++j) TRY(cudaGraphConditionalHandleCreate(&sel.dr[j], body, 0, 0));
+    return 0;
+}
+#if CUDART_VERSION >= 12080
+// The step switch after deps: branch sel.br[g] runs library graph g.
+static int add_step_switch(cudaGraph_t body, const GcpuBoot &b, const cudaGraphNode_t *deps, size_t ndeps, const GraphSel &sel,
+                           cudaGraphNode_t *out) {
+    cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
+    ip.conditional.handle = sel.h; ip.conditional.type = cudaGraphCondTypeSwitch; ip.conditional.size = sel.n;
+    TRY(GCPU_GRAPH_ADD_NODE(out, body, deps, ndeps, &ip));
+    for (uint32_t g = 0; g < b.n_graphs; ++g) {
+        if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;
+        cudaGraphNode_t child;
+        TRY(cudaGraphAddChildGraphNode(&child, ip.conditional.phGraph_out[sel.br[g]], nullptr, 0, (cudaGraph_t)b.graphs[g]));
+    }
+    return 0;
+}
+// EAGLE-style draft rounds as switches: round j's branch g replays draft bucket g; each round waits for the previous.
+static int add_draft_switch_chain(cudaGraph_t body, const GcpuBoot &b, const uint32_t *dr_graph, uint32_t n_dr,
+                                  const GraphSel &sel, std::vector<cudaGraphNode_t> &deps) {
+    for (uint32_t j = 0; j < b.spec_k; ++j) {
+        cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
+        ip.conditional.handle = sel.dr[j]; ip.conditional.type = cudaGraphCondTypeSwitch; ip.conditional.size = n_dr;
+        cudaGraphNode_t in; TRY(GCPU_GRAPH_ADD_NODE(&in, body, deps.data(), deps.size(), &ip));
+        for (uint32_t g = 0; g < n_dr; ++g) {
+            cudaGraphNode_t child;
+            TRY(cudaGraphAddChildGraphNode(&child, ip.conditional.phGraph_out[g], nullptr, 0, (cudaGraph_t)b.graphs[dr_graph[g]]));
+        }
+        deps.assign(1, in);
+    }
+    return 0;
+}
+#else
+static int add_step_switch(cudaGraph_t, const GcpuBoot &, const cudaGraphNode_t *, size_t, const GraphSel &, cudaGraphNode_t *) {
+    return -1;
+}
+static int add_draft_switch_chain(cudaGraph_t, const GcpuBoot &, const uint32_t *, uint32_t, const GraphSel &,
+                                  std::vector<cudaGraphNode_t> &) { return -1; }
+#endif
 static int classify_drafts(const GcpuBoot &b, uint32_t *dr_size, uint32_t *dr_graph, uint32_t *n_dr) {
     std::vector<std::pair<uint32_t, uint32_t>> dr;
     for (uint32_t g = 0; g < b.n_graphs; ++g)
@@ -2364,7 +2552,9 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
             mx.push_back({b.graph_size[g], g});
         } else if (b.graph_kind[g] == GCPU_GRAPH_PREFILL_FRESH || b.graph_kind[g] == GCPU_GRAPH_PREFILL_CONT) {
             CHECK(b.hybrid, "prefill graphs need hybrid mode");
-            const uint32_t P = b.graph_rows[g];
+            // pf_pad: the graph has P rows for prompts and P padding rows
+            const uint32_t P = b.pf_pad ? b.graph_rows[g] / 2 : b.graph_rows[g];
+            CHECK(!b.pf_pad || b.graph_rows[g] % 2 == 0, "prefill graph with padding rows: rows must be 2P");
             CHECK(b.graph_size[g] >= 1 && b.graph_size[g] <= b.max_tokens && P >= 1 && P <= b.max_rows &&
                   P <= b.max_logits && b.graph_size[g] % P == 0, "bad prefill graph");
             (b.graph_kind[g] == GCPU_GRAPH_PREFILL_FRESH ? pfv : pcv).push_back({b.graph_size[g] / P, g});
@@ -2380,13 +2570,21 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     d.hybrid = b.hybrid ? 1u : 0u;
     if (d.hybrid) {
         d.spec_states = hybrid_layout(d.b);
-        std::sort(pfv.begin(), pfv.end()); std::sort(pcv.begin(), pcv.end());
+        d.pf_pad = b.pf_pad ? 1u : 0u;
+        CHECK(!d.pf_pad || b.tp_size <= 1, "hybrid: prefill graphs with padding rows need tp 1");
+        auto pf_real = [&](uint32_t g) { return d.pf_pad ? b.graph_rows[g] / 2 : b.graph_rows[g]; };
+        auto by_rows = [&](const std::pair<uint32_t, uint32_t> &x, const std::pair<uint32_t, uint32_t> &y) {
+            return x.first != y.first ? x.first < y.first : pf_real(x.second) != pf_real(y.second) ?
+                   pf_real(x.second) < pf_real(y.second) : x.second < y.second;
+        };
+        std::sort(pfv.begin(), pfv.end(), by_rows); std::sort(pcv.begin(), pcv.end(), by_rows);
         auto has1 = [&](const std::vector<std::pair<uint32_t, uint32_t>> &v) {
-            for (auto &x : v) if (x.first == 1 && b.graph_rows[x.second] == 1) return true;
+            for (auto &x : v) if (x.first == 1 && pf_real(x.second) == 1) return true;
             return false;
         };
-        CHECK(has1(pfv) && has1(pcv),
-              "hybrid: need single-row PREFILL_FRESH and PREFILL_CONT graphs of size 1 (prompts split into exact sizes)");
+        CHECK(d.pf_pad ? !pfv.empty() && !pcv.empty() : has1(pfv) && has1(pcv),
+              "hybrid: need PREFILL_FRESH and PREFILL_CONT graphs (exact rows: single-row graphs of size 1, prompts are "
+              "split into exact sizes)");
         CHECK(b.nfg <= GCPU_MAX_FIXED, "hybrid: too many fixed cache groups");
         CHECK(d.spec_k == 0 || d.spec_k + 1 <= d.spec_states,
               "hybrid speculation: at most the adapter's spec_k drafts (its state blocks per request - 1)");
@@ -2394,10 +2592,10 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
         CHECK(b.nblocks > 1 + b.nslots * d.b.fg_spb + b.max_blocks_per_seq, "hybrid: KV pool too small for the reserved state blocks");
         d.n_pf = pfv.size(); d.n_pc = pcv.size();
         for (size_t i = 0; i < pfv.size(); ++i) {
-            d.pf_size[i] = pfv[i].first; d.pf_graph[i] = pfv[i].second; d.pf_rows[i] = b.graph_rows[pfv[i].second];
+            d.pf_size[i] = pfv[i].first; d.pf_graph[i] = pfv[i].second; d.pf_rows[i] = pf_real(pfv[i].second);
         }
         for (size_t i = 0; i < pcv.size(); ++i) {
-            d.pc_size[i] = pcv[i].first; d.pc_graph[i] = pcv[i].second; d.pc_rows[i] = b.graph_rows[pcv[i].second];
+            d.pc_size[i] = pcv[i].first; d.pc_graph[i] = pcv[i].second; d.pc_rows[i] = pf_real(pcv[i].second);
         }
     } else CHECK(!mx.empty(), "need at least one mixed graph");
     std::sort(dec.begin(), dec.end()); std::sort(mx.begin(), mx.end());
@@ -2517,6 +2715,22 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     // handed out
     d.n_ck = d.hybrid && b.prefix_cache && b.tp_size <= 1 && b.kv_pool && b.kv_page_bytes % 16 == 0 ?
              std::min(b.n_ckpt, (uint32_t)MAX_CK) : 0u;
+    if (d.n_ck && b.nfg) {   // checkpoints take at most 1/8 of the KV pool (a large model has fewer, larger pages)
+        const uint64_t slot_res = (uint64_t)b.nslots * d.b.fg_spb;
+        const uint64_t avail = NB > 1 + slot_res + b.max_blocks_per_seq ? NB - 1 - slot_res - b.max_blocks_per_seq : 0;
+        const uint32_t cap = (uint32_t)std::min<uint64_t>(avail / 8 / b.nfg, (uint64_t)MAX_CK);
+        if (d.n_ck > cap) {
+            fprintf(stderr, "gcpu: prompt cache: %u checkpoints (asked %u): at most 1/8 of the %u KV pages\n", cap, d.n_ck, NB);
+            d.n_ck = cap;
+        }
+    }
+    { const char *ct = getenv("GCPU_PROMPT_CACHE_TAIL"); d.ck_tail = d.n_ck && !(ct && ct[0] == '0') ? 1u : 0u; }
+    { const char *sp = getenv("GCPU_PREFILL_SRPT"); d.srpt = sp && *sp ? (uint32_t)atoi(sp) : 0u; }
+    {   // a later prompt that departs from this one before its end resumes from the last stride point before that
+        const char *cs = getenv("GCPU_PROMPT_CACHE_STRIDE");
+        const uint32_t v = cs && *cs ? (uint32_t)atoi(cs) : 16384u;
+        d.ck_stride = d.n_ck && v >= b.block_size ? v / b.block_size * b.block_size : 0u;
+    }
     CHECK(d.n_ck == 0 || b.nfg * 2u <= MAXCP, "prompt cache: too many state groups for one iteration's copies");
     d.ck_base = 1u + (d.hybrid ? b.nslots * d.b.fg_spb : 0u);
     const uint32_t reserved = d.hybrid ? b.nslots * d.b.fg_spb + d.n_ck * b.nfg : 0u;
@@ -2563,12 +2777,17 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     wp.conditional.handle = d.loop_h; wp.conditional.type = cudaGraphCondTypeWhile; wp.conditional.size = 1;
     cudaGraphNode_t wn; TRY(GCPU_GRAPH_ADD_NODE(&wn, E->graph, nullptr, 0, &wp));
     cudaGraph_t body = wp.conditional.phGraph_out[0];
+    const bool eagle = d.spec_method == GCPU_SPEC_EAGLE;
+    const bool sw = want_switch(b.tp_size);
+    d.sel = GraphSel{};
+    if (sw) { const int rc = prep_switch(body, b, eagle ? b.spec_k : 0u, d.sel); if (rc) return rc; }
+    else {
     for (uint32_t g = 0; g < b.n_graphs; ++g)   // a handle without a node makes cudaGraphInstantiate fail
         if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) TRY(cudaGraphConditionalHandleCreate(&d.if_h[g], body, 0, 0));
-    const bool eagle = d.spec_method == GCPU_SPEC_EAGLE;
     if (eagle)
         for (uint32_t j = 0; j < b.spec_k; ++j)
             for (uint32_t g = 0; g < d.n_dr; ++g) TRY(cudaGraphConditionalHandleCreate(&d.dr_h[j][g], body, 0, 0));
+    }
     TRY(cudaMalloc(&E->d_dev, sizeof(Dev)));
     TRY(cudaMemcpy(E->d_dev, &d, sizeof d, cudaMemcpyHostToDevice));
     void *args[] = {&E->d_dev};
@@ -2590,10 +2809,13 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     cudaGraphNode_t before = cn;                                // the model step waits for this node
     if (eagle) {                                                // sched -> draft replays -> fill -> model step
         std::vector<cudaGraphNode_t> deps{cn};
-        { const int rc = add_draft_chain(body, b, d.dr_graph, d.n_dr, d.dr_h, deps); if (rc) return rc; }
+        { const int rc = sw ? add_draft_switch_chain(body, b, d.dr_graph, d.n_dr, d.sel, deps)
+                            : add_draft_chain(body, b, d.dr_graph, d.n_dr, d.dr_h, deps); if (rc) return rc; }
         kp.func = (void *)fill_kernel; kp.gridDim = dim3(1); kp.blockDim = dim3(MAXB);
         TRY(cudaGraphAddKernelNode(&before, body, deps.data(), deps.size(), &kp));
     }
+    if (sw) { cudaGraphNode_t sn_; const int rc = add_step_switch(body, b, &before, 1, d.sel, &sn_); if (rc) return rc; }
+    else
     for (uint32_t g = 0; g < b.n_graphs; ++g) {
         if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;      // draft graphs run only in the replay chain
         cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
@@ -2757,14 +2979,19 @@ extern "C" int gcpu_follower_create(const GcpuBoot *bp, const void *plan_handle,
     wp.conditional.handle = f.loop_h; wp.conditional.type = cudaGraphCondTypeWhile; wp.conditional.size = 1;
     cudaGraphNode_t wn; TRY(GCPU_GRAPH_ADD_NODE(&wn, E->graph, nullptr, 0, &wp));
     cudaGraph_t body = wp.conditional.phGraph_out[0];
-    for (uint32_t g = 0; g < b.n_graphs; ++g)
-        if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) TRY(cudaGraphConditionalHandleCreate(&f.if_h[g], body, 0, 0));
+    const bool sw = want_switch(b.tp_size);
     uint32_t dr_size[GCPU_MAX_GRAPHS], dr_graph[GCPU_MAX_GRAPHS];
     { const int rc = classify_drafts(b, dr_size, dr_graph, &f.n_dr); if (rc) return rc; }
     const bool eagle = b.spec_method == GCPU_SPEC_EAGLE;
     if (!eagle) f.n_dr = 0;
+    f.sel = GraphSel{};
+    if (sw) { const int rc = prep_switch(body, b, eagle ? b.spec_k : 0u, f.sel); if (rc) return rc; }
+    else {
+    for (uint32_t g = 0; g < b.n_graphs; ++g)
+        if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) TRY(cudaGraphConditionalHandleCreate(&f.if_h[g], body, 0, 0));
     for (uint32_t j = 0; j < (eagle ? b.spec_k : 0u); ++j)
         for (uint32_t g = 0; g < f.n_dr; ++g) TRY(cudaGraphConditionalHandleCreate(&f.dr_h[j][g], body, 0, 0));
+    }
     TRY(cudaMalloc(&E->d_fdev, sizeof(FDev)));
     TRY(cudaMemcpy(E->d_fdev, &f, sizeof f, cudaMemcpyHostToDevice));
     void *args[] = {&E->d_fdev};
@@ -2773,12 +3000,14 @@ extern "C" int gcpu_follower_create(const GcpuBoot *bp, const void *plan_handle,
     cudaGraphNode_t fn; TRY(cudaGraphAddKernelNode(&fn, body, nullptr, 0, &kp));
     if (eagle) {                                                // follow -> draft replays -> fill -> model step
         std::vector<cudaGraphNode_t> deps{fn};
-        { const int rc = add_draft_chain(body, b, dr_graph, f.n_dr, f.dr_h, deps); if (rc) return rc; }
+        { const int rc = sw ? add_draft_switch_chain(body, b, dr_graph, f.n_dr, f.sel, deps)
+                            : add_draft_chain(body, b, dr_graph, f.n_dr, f.dr_h, deps); if (rc) return rc; }
         kp.func = (void *)ffill_kernel; kp.gridDim = dim3(1); kp.blockDim = dim3(MAXB);
         TRY(cudaGraphAddKernelNode(&fn, body, deps.data(), deps.size(), &kp));
     }
     std::vector<cudaGraphNode_t> ifs;
-    for (uint32_t g = 0; g < b.n_graphs; ++g) {
+    if (sw) { cudaGraphNode_t sn_; const int rc = add_step_switch(body, b, &fn, 1, f.sel, &sn_); if (rc) return rc; ifs.push_back(sn_); }
+    for (uint32_t g = 0; g < (sw ? 0u : b.n_graphs); ++g) {
         if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;
         cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
         ip.conditional.handle = f.if_h[g]; ip.conditional.type = cudaGraphCondTypeIf; ip.conditional.size = 1;

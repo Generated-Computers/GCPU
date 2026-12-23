@@ -79,7 +79,7 @@ def boot_args(a):
         adapter = model_tok.adapter_for(a.model)
     mtp = a.spec_mtp if a.spec_mtp is not None else 3 if "qwen4" in model_tok.model_type(a.model) else 0
     spec = ["--spec-mtp", str(mtp)] if (adapter == "vllm32" and mtp > 0) else []
-    return ["--adapter", adapter, "--dtype", "bfloat16", "--slots", str(a.agents + a.api_slots),
+    return ["--adapter", adapter, "--dtype", "bfloat16", "--slots", str(a.agents + a.api_slots + a.api_parked),
             "--max-model-len", str(a.max_model_len), "--decode-buckets", a.decode_buckets, "--gpu-mem", str(a.gpu_mem),
             "--agentd", str(a.agents)] + spec + (["--agentd-gpu-only"] if a.gpu_only else []) + \
         (["--agentd-tok", a.agent_tok] if a.agents and a.agent_tok else []) + \
@@ -481,6 +481,7 @@ def create_app(rt, chat, agents, model_name, auth=None):
             p = await loop.run_in_executor(None, chat.prepare, body)
         except BadRequest as ex:
             return err(ex.code, str(ex))
+        p["scope"] = who(request)                     # a parked conversation is only resumed for its own tenant
         if p["stream"]:
             async def gen():
                 try:
@@ -639,7 +640,8 @@ def create_app(rt, chat, agents, model_name, auth=None):
         if who(request) is None:
             return err(401, "missing or invalid API key", "authentication_error")
         return dict(cpu=rt.cpu(), engine=chat.lane.c.stats(), agentd=agents.cl.r.stats() if agents else None,
-                    agents_off=rt.agents_off, api=chat.stats, api_active=chat.lane.active(),
+                    agents_off=rt.agents_off, api=dict(chat.stats, **(chat.conv.stats if chat.conv else {})),
+                    api_active=chat.lane.active(),
                     tasks=len(agents.tasks) if agents else 0)
 
     return app
@@ -653,6 +655,9 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8811)
     ap.add_argument("--agents", type=int, default=8, help="agentd agent slots (0: chat API only)")
     ap.add_argument("--api-slots", type=int, default=4, help="engine slots for the OpenAI API (on top of --agents)")
+    ap.add_argument("--api-parked", type=int, default=None,
+                    help="engine slots that keep finished chat conversations (prompt + answer) for their next turn, "
+                         "which then sends only its new tokens (default: --api-slots; 0: off)")
     ap.add_argument("--max-model-len", type=int, default=32768)
     ap.add_argument("--decode-buckets", default="1,2,4,8")
     ap.add_argument("--gpu-mem", type=float, default=0.80)
@@ -689,6 +694,8 @@ def main(argv=None):
     ap.add_argument("--keep-work", action="store_true")
     a = ap.parse_args(argv)
     a.mps = None
+    if a.api_parked is None:
+        a.api_parked = a.api_slots
     if a.allow_host_jail:
         a.gpu_only = False
         if a.profile == "gpu-only":
@@ -744,7 +751,7 @@ def main(argv=None):
             from auth import AuthRegistry
             auth = AuthRegistry(a.api_keys)
             chat = ChatService(rt.lane, tok_enc, tok_dec, model_tok.ChatTokens(tok_dec, tokdir), enc_lock, name, a.max_model_len, asyncio.Semaphore(a.api_slots),
-                               default_thinking=a.thinking, default_max_tokens=a.default_max_tokens)
+                               default_thinking=a.thinking, default_max_tokens=a.default_max_tokens, parked=a.api_parked)
             app = create_app(rt, chat, rt.agents, name, auth=auth)
             url = "http://127.0.0.1:%d" % a.port
             try:                                          # the console: GET /console, /console/screen.txt, POST /console/cmd

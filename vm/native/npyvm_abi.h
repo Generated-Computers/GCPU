@@ -15,6 +15,14 @@ static constexpr uint32_t npy_stack_soft_from(uint32_t top, uint32_t bytes) { re
 static constexpr uint32_t npy_stack_end(uint32_t bytes) { return npy_stack_end_from(GCPU_STACK_TOP, bytes); }
 static constexpr uint32_t npy_stack_soft(uint32_t bytes) { return npy_stack_soft_from(GCPU_STACK_TOP, bytes); }
 
+// ---- gcpu_serve's threads. The executor runs the program alone in its warp. Uniform registers (sm_75 and newer) belong to the
+// warp, not to a thread, and ptxas for sm_100 keeps values such as the window's upper half in them across the points where the
+// paths of a diverged warp take turns: a thread that spins in the executor's warp overwrites them (on a B300 python3 then
+// faulted in CPython's compiler, "out of range address"). So the executor's warp-mates wait in a warp barrier during a call,
+// and the watcher is the first thread of the next warp. An executor in the last warp has no watcher: the kernel retires then.
+static constexpr uint32_t npy_serve_watcher(uint32_t ex) { return (ex | 31u) + 1u; }
+static constexpr bool npy_serve_retired(uint32_t ex, uint32_t nthreads) { return npy_serve_watcher(ex) >= nthreads; }
+
 // ---- the window: 4 GiB of addresses, aligned to 4 GiB, all of them mapped. The process RAM is at its start; the rest is a
 // small block of memory that repeats (so is a margin on both sides), so no address in it can fault.
 //   RAM:  NPY_ENV_OFF    the environment, written by the host

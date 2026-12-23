@@ -7,6 +7,7 @@ records back.
 
 One lane (gcpu_core.abi.Client) serves every API request; a poll thread routes token records by request id.
 """
+import collections
 import itertools
 import json
 import math
@@ -41,11 +42,18 @@ class EngineLane:
     def new_id(self):
         return self._base | next(self._ids)
 
-    def submit(self, rid, ids, max_new, cb, eos, temperature=0.0, seed=0, ckpt=0, top_k=0, top_p=1.0):
+    def submit(self, rid, ids, max_new, cb, eos, temperature=0.0, seed=0, ckpt=0, top_k=0, top_p=1.0, park=False):
         with self._lock:
             self._subs[rid] = cb
         self.c.submit(rid, ids, max_new, temperature=temperature, seed=seed, eos=eos, ckpt=ckpt,
-                      top_k=top_k, top_p=top_p)
+                      top_k=top_k, top_p=top_p, park=park)
+        self._wake.set()
+
+    def resume(self, rid, ids, max_new, cb, eos, temperature=0.0, seed=0, top_k=0, top_p=1.0, park=True):
+        """The next turn of a parked request: only the new tokens."""
+        with self._lock:
+            self._subs[rid] = cb
+        self.c.resume(rid, ids, max_new, temperature=temperature, seed=seed, eos=eos, top_k=top_k, top_p=top_p, park=park)
         self._wake.set()
 
     def cancel(self, rid):
@@ -402,15 +410,62 @@ def template_messages(msgs):
 EFFORT = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
 
 
+class ConvCache:
+    """The previous answer. A chat request that ends normally stays parked in the engine (its KV and, for a hybrid
+    model, its recurrent state after the last token), keyed by all of its tokens: prompt + answer. A later request of
+    the same tenant whose prompt starts with them resumes it with only the new tokens, so neither the history nor the
+    answer is computed again. (The prompt cache's checkpoints only reach the end of an earlier prompt, and a client may
+    change the end of a prompt.) At most `cap` are kept; the least recently used is cancelled to make room. Parked
+    requests hold engine slots of their own (gcpu_serve --api-parked)."""
+
+    def __init__(self, lane, cap):
+        self.lane, self.cap = lane, cap
+        self._lock = threading.Lock()
+        self._e = collections.OrderedDict()            # rid -> (scope, tokens)
+        self.stats = dict(resumed=0, resumed_tokens=0, parked=0, dropped=0)
+
+    def claim(self, scope, ids):
+        """(rid, n): the parked request whose n tokens are the longest proper prefix of ids, taken out; or None."""
+        with self._lock:
+            best = None
+            for rid, (sc, toks) in self._e.items():
+                n = len(toks)
+                if (sc == scope and n < len(ids) and (best is None or n > best[1]) and ids[n - 1] == toks[-1]
+                        and ids[:n] == toks):
+                    best = (rid, n)
+            if best:
+                del self._e[best[0]]
+                self.stats["resumed"] += 1; self.stats["resumed_tokens"] += best[1]
+            return best
+
+    def put(self, rid, scope, toks):
+        drop = []
+        with self._lock:
+            self._e[rid] = (scope, toks)
+            self.stats["parked"] += 1
+            while len(self._e) > self.cap:
+                drop.append(self._e.popitem(last=False)[0])
+                self.stats["dropped"] += 1
+        for r in drop:
+            self.lane.cancel(r)
+
+    def clear(self):
+        with self._lock:
+            rids, self._e = list(self._e), collections.OrderedDict()
+        for r in rids:
+            self.lane.cancel(r)
+
+
 class ChatService:
     def __init__(self, lane, tok_enc, tok_dec, ct, enc_lock, model_name, max_model_len, slots, default_thinking=False,
-                 default_max_tokens=8192, default_temperature=0.0):
+                 default_max_tokens=8192, default_temperature=0.0, parked=0):
         self.lane, self.tok_enc, self.tok_dec, self.ct, self.enc_lock = lane, tok_enc, tok_dec, ct, enc_lock
         self._pre = {}                     # (system messages, tools) -> their rendered prefix ids (prompt cache)
         self.model_name, self.max_model_len = model_name, max_model_len
         self.default_thinking, self.default_max_tokens = default_thinking, default_max_tokens
         self.default_temperature = default_temperature
         self.slots = slots                   # asyncio.Semaphore: never more API requests in the engine than API slots
+        self.conv = ConvCache(lane, parked) if parked > 0 else None   # the previous answer (see ConvCache)
         self.stats = dict(requests=0, prompt_tokens=0, completion_tokens=0, errors=0)
 
     # -- request -> prompt ids (runs in a worker thread: template + tokenizer are host CPU work)
@@ -491,8 +546,11 @@ class ChatService:
         so = body.get("stream_options") or {}
         if not isinstance(so, dict):
             raise BadRequest("stream_options must be an object")
+        ignore_eos = body.get("ignore_eos")             # vLLM's extension: generate max_tokens whatever the model ends with
+        if ignore_eos is not None and not isinstance(ignore_eos, bool):
+            raise BadRequest("ignore_eos must be a boolean")
         return dict(ids=ids, ckpt=ckpt, max_new=min(mx, room), stop=stop, temperature=temp,
-                    top_k=top_k, top_p=top_p, seed=seed,
+                    top_k=top_k, top_p=top_p, seed=seed, ignore_eos=bool(ignore_eos),
                     thinking=self.ct.opens_thinking(ids), tools=tools or [],
                     stream=bool(body.get("stream")),
                     include_usage=bool(so.get("include_usage")))
@@ -532,13 +590,26 @@ class ChatService:
         hold = max((len(s) for s in stops), default=1) - 1
         sent = 0                               # content chars already released (stop-string hold-back)
         n_tok, finish, t_first = 0, None, None
+        gen = []                               # the answer's tokens, as the engine has them (the conversation cache)
+        eos = [] if p.get("ignore_eos") else self.ct.eos
+        cb = lambda recs: loop.call_soon_threadsafe(q.put_nowait, recs)   # noqa: E731
+        scope = p.get("scope")
+
+        def fresh():
+            self.lane.submit(rid, p["ids"], p["max_new"], cb, eos, temperature=p["temperature"], seed=p["seed"],
+                             ckpt=p.get("ckpt", 0), top_k=p.get("top_k", 0), top_p=p.get("top_p", 1.0),
+                             park=self.conv is not None)
         async with self.slots:
             if self.lane.error:
                 raise BadRequest("the engine stopped: %s" % self.lane.error, 503, "server_error")
-            self.lane.submit(rid, p["ids"], p["max_new"], lambda recs: loop.call_soon_threadsafe(q.put_nowait, recs),
-                             self.ct.eos,
-                             temperature=p["temperature"], seed=p["seed"], ckpt=p.get("ckpt", 0),
-                             top_k=p.get("top_k", 0), top_p=p.get("top_p", 1.0))
+            hit = self.conv.claim(scope, p["ids"]) if self.conv is not None else None
+            resumed = hit is not None
+            if resumed:
+                rid = hit[0]
+                self.lane.resume(rid, p["ids"][hit[1]:], p["max_new"], cb, eos, temperature=p["temperature"],
+                                 seed=p["seed"], top_k=p.get("top_k", 0), top_p=p.get("top_p", 1.0))
+            else:
+                fresh()
             self.stats["requests"] += 1
             try:
                 while finish is None:
@@ -546,6 +617,11 @@ class ChatService:
                     if recs is None:
                         raise BadRequest("the engine stopped: %s" % self.lane.error, 503, "server_error")
                     for idx, tok, fl in recs:
+                        if fl & abi.TOK_REJECTED and resumed and n_tok == 0:   # the parked request is gone: start over
+                            self.lane.forget(rid)
+                            resumed, rid = False, self.lane.new_id()
+                            fresh()
+                            break
                         if fl & abi.TOK_REJECTED:
                             raise BadRequest("the engine rejected the request (reason %d: %s)" % (
                                 tok, {2: "too long", 3: "no KV capacity", 5: "duplicate id"}.get(tok, "?")), 400)
@@ -553,6 +629,7 @@ class ChatService:
                             finish = "cancelled"
                             break
                         n_tok += 1
+                        gen.append(tok)
                         t_first = t_first or time.perf_counter()
                         for kind, val in parser.push(tok):
                             yield ("delta", kind, val)
@@ -584,6 +661,11 @@ class ChatService:
                     self.lane.forget(rid)
                     self.lane.cancel(rid)
                 raise
+        if self.conv is not None:
+            if finish in ("stop", "length"):           # ended normally: parked in the engine, kept for the next turn
+                self.conv.put(rid, scope, list(p["ids"]) + gen)
+            elif finish == "cancelled":
+                self.lane.forget(rid)
         if finish == "stop_string":
             finish = "stop"
         if parser.tool_calls and finish == "stop":

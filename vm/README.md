@@ -332,7 +332,9 @@ CPython is built with sqlite3 (SQLite 3.55 amalgamation); `guests/python/build.s
 kernel with one block per job slot forks the snapshot per call (64 MiB copy, ~18 ms) and runs it with the
 interpreter or a JIT translation: `rvvm jitc python.snap --pyvm --jit-profile calls.prof --jit-cover C --cubin-out
 pyvm.cubin` emits `pv_run()` for the hot blocks of a per-call profile (`tests/py_diff.py --profile`) and compiles it
-ahead of time (cached by source hash; the binary never changes, so this is a one-time cost per build).
+ahead of time (cached by source hash; the binary never changes, so this is a one-time cost per build). The cubin
+targets the GPU it is built on (`--arch sm_XX` to choose): a cubin loads only on its own GPU generation, so
+an sm_80 `pyvm.cubin` does not load on Hopper or Blackwell, and agentd then falls back to the interpreter.
 
 | pyvm kernel (A100, agentd, `sandbox/tests/agentd_py.py`) | compile | M instr/s | unittest call (13 M instr) |
 |---|---:|---:|---:|
@@ -355,7 +357,7 @@ build/rvvm run --tier cpu --ram 32M --stack 2M --print --mount /usr=$P/fsroot/us
     /usr/bin/python3 -m unittest discover -s tests            # RVVM_STRACE=1: syscall trace (CPU tier)
 bench/cpython_bench.sh cpu | gpu --mode 0 | jit --jit-profile $P/prof/ut.prof --jit-cover 0.9
 build/rvvm run --tier cpu ... --profile-out F ...               # per-instruction profile (1 hart)
-build/rvvm jitc prog.elf --jit-profile F --jit-cover C [-o src.cu]   # offline NVRTC timing, fills the cache
+build/rvvm jitc prog.elf --jit-profile F --jit-cover C [--arch sm_XX] [-o src.cu]   # offline NVRTC timing, fills the cache
 ```
 
 Syscalls: read write readv writev pread64 pwrite64 openat close llseek statx getdents64 faccessat(2)
