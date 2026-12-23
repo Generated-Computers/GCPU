@@ -71,6 +71,11 @@ This is the simplest strong option. It works on any GPU.
    - Use one protection domain and one set of queue pairs per tenant, and do not share NIC virtual functions between tenants.
 4. **One jail worker per tenant, under the tenant's uid.**
    - It runs bwrap in unprivileged user namespaces and needs `kernel.unprivileged_userns_clone=1`.
+   - On Ubuntu 23.10 and later, AppArmor also restricts them (`kernel.apparmor_restrict_unprivileged_userns=1`): bwrap
+     ships a profile that allows it, but the jail's outer stage runs `unshare --user`, which has none, so every jail call
+     fails with `unshare: write failed /proc/self/uid_map: Operation not permitted`. Allow user namespaces for
+     `/usr/bin/unshare` with a profile (an `unshare` profile with the `userns,` rule in `/etc/apparmor.d/`) rather than
+     setting that sysctl to 0 for every program. `sh scripts/test_cpu.sh` checks this first.
    - Put the worker in a cgroup with CPU, memory and pids limits. RLIMIT_NPROC counts per uid, which is another reason for one uid per tenant.
    - Give each tenant its own egress proxy and allow-list.
 5. **Seccomp.**

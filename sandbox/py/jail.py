@@ -258,6 +258,17 @@ NPROC_CACHE_S = 1.0               # Jail._uid_tasks() cache lifetime
 _NPROC_LOCK = threading.Lock()
 _NPROC_CACHE = [-1e9, 0]           # (monotonic time, thread count)
 
+# The outer stage needs `unshare --user` (an unprivileged user namespace). Ubuntu 23.10+ blocks that for programs
+# without an AppArmor profile allowing it (kernel.apparmor_restrict_unprivileged_userns=1; bwrap has a profile, unshare
+# has not), so every call then fails before the command runs, with only unshare's own message.
+USERNS_HINT = ("host jail: `unshare --user` may not create a user namespace on this host (Ubuntu 23.10+: AppArmor, "
+               "kernel.apparmor_restrict_unprivileged_userns=1). See docs/SECURITY_DEPLOYMENT.md, item 4.\n")
+
+
+def userns_blocked(err):
+    """True if `err` (stderr of the outer stage) says the user namespace could not be set up."""
+    return b"uid_map" in err and b"Operation not permitted" in err
+
 
 class Jail:
     """One agent's host jail.  Stateless between calls: each run() gets a
@@ -409,6 +420,8 @@ exit $rc
                 os.killpg(p.pid, signal.SIGKILL)
                 out, err = p.communicate()
                 killed = True
+            if p.returncode != 0 and userns_blocked(err):
+                err += USERNS_HINT.encode()
             changed, deleted = {}, []
             try:
                 with tarfile.open(os.path.join(stage, "out.tar")) as tf:

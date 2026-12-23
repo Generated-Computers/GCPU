@@ -4,8 +4,19 @@
 set -e
 cd "$(dirname "$0")/.."
 PY=${PY:-python3}
-echo "== shell: GPU shell (host build) vs bash, unit cases"
-$PY sandbox/tests/sh_diff.py
+# The jail's outer stage needs `unshare --user`. Where the host forbids it (Ubuntu 23.10+ AppArmor, see
+# docs/SECURITY_DEPLOYMENT.md item 4) every jail call fails, and the bash comparison would report each of its ~570
+# cases as a mismatch. Say why instead, run everything else, and still fail at the end.
+JAIL=1
+if ! err=$(unshare --user --map-root-user --mount -- true 2>&1); then
+  JAIL=0
+  echo "!! host jail unavailable: \`unshare --user\` failed: $err"
+  echo "!! skipping the two jail tests (shell vs bash, jail unit). See docs/SECURITY_DEPLOYMENT.md, item 4."
+fi
+if [ $JAIL = 1 ]; then
+  echo "== shell: GPU shell (host build) vs bash, unit cases"
+  $PY sandbox/tests/sh_diff.py
+fi
 echo "== PowerShell subset, unit cases"
 $PY sandbox/tests/ps_test.py
 echo "== Agent API K-way GPU branching + verify_cmd"
@@ -16,10 +27,16 @@ echo "== chat API request checks, cancel on disconnect"
 $PY sandbox/tests/test_openai_unit.py
 echo "== workspace diffs apply (git apply as the referee)"
 $PY sandbox/tests/test_gpu_diff.py
-echo "== host jail: tmpfs limits, cleanup on errors"
-$PY sandbox/tests/test_jail_unit.py
+if [ $JAIL = 1 ]; then
+  echo "== host jail: tmpfs limits, cleanup on errors"
+  $PY sandbox/tests/test_jail_unit.py
+fi
 if [ -f core/gcpu_core/libgcpu_core.so ]; then
   echo "== engine ABI layout (C vs Python mirror)"
   $PY core/tests/test_abi.py
+fi
+if [ $JAIL = 0 ]; then
+  echo "CPU tests passed, except the two jail tests, which could not run on this host"
+  exit 1
 fi
 echo "CPU tests passed"
