@@ -44,7 +44,7 @@ def run_one(name, prof_dir):
     gpu = dict(stdout=m.group(2) if m else "", stderr=m.group(4) if m else out[-2000:], exit=int(hart.group(2)) if hart else -1,
                status=hart.group(1) if hart else "?", seconds=summ["seconds"])
     snap_ic = None
-    d = tempfile.mkdtemp(prefix="pydiff_")
+    d = os.path.realpath(tempfile.mkdtemp(prefix="pydiff_"))   # (the child's getcwd() is the real path)
     ws = os.path.join(d, "workspace")
     shutil.copytree(repo, ws)
     h = subprocess.run([HOSTPY] + argv[1:], cwd=ws, capture_output=True, env=dict(PATH="/usr/bin:/bin", HOME=ws, LANG="C.UTF-8"))
