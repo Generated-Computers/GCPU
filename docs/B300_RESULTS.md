@@ -159,13 +159,13 @@ GPU). The remaining gap on some prompts is the loop's other per-step work and th
 `vllm serve ... --enable-prefix-caching --max-model-len 131072`, MTP 3 on both, one GPU each. Prompts average 79k
 tokens, outputs ~300; successive turns share almost all of their prompt.
 
-| 8 sessions | vLLM 0.32 | GCPU, no reuse | GCPU, end-of-prompt checkpoints | GCPU, all changes |
+| 8 sessions | vLLM 0.32 (2 runs) | GCPU, no reuse | GCPU, end-of-prompt checkpoints | GCPU, all changes (2 runs) |
 |---|---:|---:|---:|---:|
-| Prompt tokens served from the prefix cache | 94% | 0% | 86-88% | 92% |
-| Time to first token p50 / p90 / p99 (ms) | 230 / 330 / 835 | 3652 / - / - | 121 / 1071 / 2669 | **115 / 248** / 935 |
-| Request latency p50 / p90 / p99 (ms) | 1183 / 4379 / 15737 | 9179 / - / - | 1008 / 3895 / 14067 | **818 / 3130 / 11426** |
-| Inter-token latency p50 / p90 / p99 (ms) | 2.8 / 3.6 / 4.5 | 14.5 / - / - | 2.0 / 3.3 / 14.6 | **2.0 / 2.7 / 3.9** |
-| Requests in 600 s / output tokens/s | 328 / 381 | 261 / 220 | 333 / 387 | **340 / 395** |
+| Prompt tokens served from the prefix cache | 94% | 0% | 86-88% | 93% |
+| Time to first token p50 / p90 / p99 (ms) | 225 / 314 / 834 | 3652 / - / - | 121 / 1071 / 2669 | **114 / 281 / 827** |
+| Request latency p50 / p90 / p99 (ms) | 1180 / 4144 / 15665 | 9179 / - / - | 1008 / 3895 / 14067 | **820 / 3058 / 12388** |
+| Inter-token latency p50 / p99 (ms) | 2.8 / 4.4 | 14.5 / - | 2.0 / 14.6 | **2.0** / 4.6 |
+| Requests in 600 s | 328-331 | 261 | 333 | **337-338** |
 
 Both generate the traces' output lengths (`ignore_eos`, which the AgentX scenario sends; GCPU's chat API accepts it
 now; the "no reuse" run ignored it and stopped at end-of-turn tokens). vLLM was measured alone and next to another
@@ -180,8 +180,14 @@ What closed the gap, in order:
   checkpoints, sessions and their sub-agents evicted each other's, and a prompt that departs from an earlier one before
   its end found no checkpoint before that point. Now: 256 checkpoints, one every 16384 prompt tokens of a prefill
   (`GCPU_PROMPT_CACHE_STRIDE`), and checkpoints are dropped (least recently used) when KV blocks run short.
-- **Prefill of new context** was 17% slower than vLLM's (47k vs 56k tokens/s); 4096- and 8192-token prefill graphs
-  (now in the defaults) bring it to 56k.
+- **Prefill of new context** was 17% slower than vLLM's (47k vs 56k tokens/s); 4096- to 16384-token prefill graphs
+  (now in the defaults) make a fresh 60k prompt 1026 ms (vLLM 1058 ms).
+- **The slowest 1% of first tokens** are now the first turns of sessions (40-60k tokens of new context), the same
+  requests on both engines. One main-agent turn after a 265 s sub-agent run had lost its checkpoint from a 256-entry
+  pool (1.3-1.5 s, vLLM 337 ms); the pool is 1024 now (284 ms). A shortest-first prefill order
+  (`GCPU_PREFILL_SRPT`, off by default) lets a short turn pass a long prefill that has not started (first token 177 ms
+  instead of 960 ms behind a 60k prefill) and improves p90 (262 vs 281 ms), but makes p99 worse (862 vs 827 ms over
+  3 and 2 runs), since the long first turns set it.
 - **The previous answer:** the chat API keeps a finished conversation parked (KV + state after its last token) and
   resumes it when the next request starts with its prompt + answer (`gcpu_serve --api-parked`). A replay of recorded
   traces sends recorded answers, so it rarely resumes (4 of 340); a real agent loop sends the model's own answer back
