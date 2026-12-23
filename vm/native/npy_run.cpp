@@ -118,8 +118,8 @@ int main(int argc, char **argv) {
     CUfunction fn; CK(cuModuleGetFunction(&fn, mod, "gcpu_entry"));
     int regs = 0, lmem = 0; cuFuncGetAttribute(&regs, CU_FUNC_ATTRIBUTE_NUM_REGS, fn); cuFuncGetAttribute(&lmem, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn);
     size_t stk = 0; cuCtxGetLimit(&stk, CU_LIMIT_STACK_SIZE);
-    fprintf(stderr, "npy_run: module %.1f MiB loaded in %.2f s; gcpu_entry %d regs, %d B local, stack limit %zu\n",
-            img.size() / 1048576.0, now() - tl, regs, lmem, stk);
+    fprintf(stderr, "npy_run: module %.1f MiB loaded in %.2f s; gcpu_entry %d regs, %d B local, stack limit %zu, stack top 0x%x\n",
+            img.size() / 1048576.0, now() - tl, regs, lmem, stk, npy_probe_stack_top(mod));
     CUdeviceptr dctl; size_t ctl_sz; CK(cuModuleGetGlobal(&dctl, &ctl_sz, mod, "gcpu_ctl"));
     CUdeviceptr dfault, dover; size_t fsz;
     CK(cuModuleGetGlobal(&dfault, &fsz, mod, "gcpu_fault")); CK(cuModuleGetGlobal(&dover, &fsz, mod, "gcpu_stack_over"));
