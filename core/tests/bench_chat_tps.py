@@ -70,7 +70,9 @@ def run_gcpu(a, tok, eos):
     gm = ready.get("graph_ms", {})
     print(json.dumps(dict(graph_ms={k: v for k, v in gm.items() if k[0] in "xdu" or k in ("v1x4", "v8x4", "v32x4", "v64x4")})),
           flush=True)
-    os.kill(p.pid, signal.SIGSTOP)
+    freeze = not os.environ.get("TPS_NO_FREEZE")      # profilers (nsys) collect through the boot process: keep it running
+    if freeze:
+        os.kill(p.pid, signal.SIGSTOP)
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     c = abi.Client(shm)
     rid = [0]
@@ -107,7 +109,8 @@ def run_gcpu(a, tok, eos):
     try:
         return measure(a, tok, batch)
     finally:
-        os.kill(p.pid, signal.SIGCONT)
+        if freeze:
+            os.kill(p.pid, signal.SIGCONT)
         c.close(); p.kill()
         for f in (shm, shm + ".info.json"):
             try: os.unlink("/dev/shm/" + f)

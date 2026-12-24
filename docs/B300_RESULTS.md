@@ -340,8 +340,13 @@ The changes:
 
 ## Not done yet
 
-- **Qwen3.8-Flash-Next, greedy:** 1-5% fewer tokens/s than vLLM with as many steps per request: time per step, not
-  profiled yet (with sampling GCPU is 3-7% ahead).
+- **Qwen3.8-Flash-Next, greedy:** 1-5% fewer tokens/s than vLLM (with sampling GCPU is 3-7% ahead). At 8 requests the
+  target's verify step takes ~8.8 ms in GCPU and ~8.45 ms in vLLM (nsys, vLLM's graph scaled to its unprofiled speed; GCPU
+  from its own timers), with about as many kernels per launch (1555 vs 1577); GCPU's draft passes (~1.2 vs ~1.4 ms) and
+  per-step overhead (~0.25 vs ~0.5 ms) are cheaper. Not found yet which kernels differ: nsys does not record the kernels
+  of GCPU's resident loop (only its boot-time graph replays; `TPS_NO_FREEZE=1` keeps the boot process running for
+  profilers, which did not help), so the next step is a host-driven replay of the captured verify graph with real
+  inputs. Draft depth: a fixed depth 3 gained ~1% at 8 requests.
 - **RDMA lanes:** not tested (no libibverbs headers on this node); streaming numbers above use shared memory.
 - **Tensor parallel:** NCCL could not initialize in vLLM's own setup on this node (TP=2, GPUs 0,1), so neither TP nor
   the SWITCH loop for TP followers (off by default there) was run.
