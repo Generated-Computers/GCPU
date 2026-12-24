@@ -34,10 +34,10 @@ import time
 import numpy as np
 import torch
 
-from ..engine import GRAPH_DECODE, GRAPH_DRAFT, GRAPH_PREFILL_CONT, GRAPH_PREFILL_FRESH, GRAPH_VERIFY
+from ..engine import GRAPH_CATCHUP, GRAPH_DECODE, GRAPH_DRAFT, GRAPH_PREFILL_CONT, GRAPH_PREFILL_FRESH, GRAPH_VERIFY
 from .common import capture_raw
 
-GRAPH_KINDS = (GRAPH_DECODE, GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT, GRAPH_VERIFY, GRAPH_DRAFT)
+GRAPH_KINDS = (GRAPH_DECODE, GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT, GRAPH_VERIFY, GRAPH_DRAFT, GRAPH_CATCHUP)
 
 
 def _exact_fp8_engram_reduce():
@@ -400,9 +400,61 @@ class VLLM32Adapter:
             if self.mtp:
                 # MTP catch-up: the draft layer's KV for every token of the step, from the target's multi-stream
                 # hidden states and the next token in the row (a row's last token gets its real next token in
-                # the first draft replay of the next VERIFY step, which redoes that position)
+                # the first draft replay of the next VERIFY step, which redoes that position; with greedy rows only,
+                # the target's own greedy tokens make this pass right everywhere, and the replay is skipped)
                 self.d_chid[:size].copy_(mr.model.get_mtp_target_hidden_states()[:size])
-                self.draft(input_ids=torch.roll(ids, -1), positions=inputs["positions"], hidden_states=self.d_chid[:size])
+                if self.cu_after and kind in (GRAPH_DECODE, GRAPH_VERIFY):
+                    return                                    # the step's CATCHUP graph runs the head after sampling
+                nxt = torch.roll(ids, -1)
+                cu = self.skip0 and kind in (GRAPH_DECODE, GRAPH_VERIFY) and nlog == size
+                if cu:
+                    # greedy rows only (cu_greedy): a token's successor is the target's greedy token after it, which
+                    # is the next input where drafts were accepted and the row's next token after its last valid
+                    # position, so the head's output there is the next step's first draft (no replay for it)
+                    nxt = torch.where(self.cu_greedy > 0, lg.argmax(dim=-1).to(nxt.dtype), nxt)
+                out = self.draft(input_ids=nxt, positions=inputs["positions"], hidden_states=self.d_chid[:size])
+                if cu:
+                    hn, hmulti = out if isinstance(out, tuple) else (out, out)
+                    self.cu_hid[:size].copy_(hmulti)
+                    self.cu_tok[:size].copy_(self._draft_argmax(hn))
+
+    def _catchup(self, size, rows):
+        """CATCHUP graph of the DECODE (size == rows) or VERIFY graph (size, rows): runs after sampling, while that step's
+        inputs are still in place (gcpu writes the next step's after it). The draft head over the step's tokens with the
+        target's hidden states (d_chid, kept by the step) and each token's sampled successor (c_ids, written by gcpu): its
+        KV for every position, and its greedy token and hidden state at every token (cu_tok, cu_hid), from which the next
+        step takes its first drafts."""
+        from vllm.config.compilation import CUDAGraphMode
+        from vllm.forward_context import BatchDescriptor, set_forward_context
+        from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+        from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+        mr, ms = self.mr, self.mr.model_state
+        q, L, b = size // rows, self.max_model_len, mr.input_buffers
+        # metadata of the head's cache groups only (prepare_attn would also build every recurrent group's), from the
+        # step's own buffers: rows of q tokens (VERIFY: 1 + drafts, uniform with the padding rows; DECODE: 1)
+        groups = [grp if i in self.mtp_groups else [] for i, grp in enumerate(mr.attn_groups)]
+        md = build_attn_metadata(attn_groups=groups, num_reqs=rows, num_tokens=size,
+                                 query_start_loc_gpu=b.query_start_loc[:rows + 1],
+                                 query_start_loc_cpu=torch.arange(rows + 1, dtype=torch.int32) * q, max_query_len=q,
+                                 seq_lens=b.seq_lens[:rows], max_seq_len=L,
+                                 block_tables=[t[:rows] for t in mr.block_tables.input_block_tables],
+                                 slot_mappings=self.SM[:, :size], kv_cache_config=mr.kv_cache_config,
+                                 seq_lens_cpu_upper_bound=torch.full((rows,), L, dtype=torch.int32),
+                                 positions=b.positions[:size], is_prefilling=torch.zeros(rows, dtype=torch.bool))
+        positions = mr.input_buffers.positions[:size]
+        if ms.rope_state is not None:
+            pos3 = ms.rope_state.get_positions(size)
+            pos3.copy_(positions.unsqueeze(0).expand_as(pos3))
+            positions = pos3
+        ids = self.c_ids[:size].to(mr.input_buffers.input_ids.dtype)
+        with set_forward_context(md, self.cfg, num_tokens=size, cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                                 batch_descriptor=BatchDescriptor(num_tokens=size),
+                                 slot_mapping=build_slot_mappings_by_layer(self.SM[:, :size], mr.kv_cache_config),
+                                 is_padding=mr.input_buffers.is_padding[:size]):
+            out = self.draft(input_ids=ids, positions=positions, hidden_states=self.d_chid[:size])
+            hn, hmulti = out if isinstance(out, tuple) else (out, out)
+            self.cu_hid[:size].copy_(hmulti)
+            self.cu_tok[:size].copy_(self._draft_argmax(hn))
 
     def dummy(self, kind, size, rows):
         """Harmless inputs for warm-up, capture and timing: padding everywhere (null block, PAD slots)."""
@@ -508,8 +560,28 @@ class VLLM32Adapter:
         self.d_pad = torch.ones(R, dtype=torch.bool, device=dev)
         self.d_pos3 = z(3, R)
         self._dmeta = {}
+        # first drafts from the step's own draft-head pass (abi.h cu_tok): the head's greedy token and hidden state at
+        # every step token; GCPU_DRAFT_SKIP0=0: every VERIFY step replays the head for its first draft as well
+        self.skip0 = self.tp == 1 and os.environ.get("GCPU_DRAFT_SKIP0", "1") != "0"
+        if self.skip0:
+            self.cu_tok, self.cu_hid, self.cu_greedy = z(T), z(T, hc * H, d=dt), z(1)
+        # the head's pass over a DECODE / VERIFY step's tokens runs after sampling, in a CATCHUP graph of its own, with
+        # each token's sampled successor (c_ids): first drafts for sampled rows too (GCPU_DRAFT_AFTER=0: inside the
+        # step's graph with the target's greedy tokens, greedy rows only)
+        self.cu_after = self.skip0 and os.environ.get("GCPU_DRAFT_AFTER", "1") != "0"
+        if self.cu_after:
+            self.c_ids = z(T)
+        # the draft's greedy token from an FP8 copy of its LM head (draft_head.py); GCPU_DRAFT_FP8=0: the bf16 head
+        self.draft_fp8 = None
+        w = getattr(getattr(self.draft, "lm_head", None), "weight", None)
+        if (self.tp == 1 and os.environ.get("GCPU_DRAFT_FP8", "1") != "0" and w is not None
+                and w.dtype in (torch.bfloat16, torch.float16) and w.dim() == 2 and w.shape[1] % 128 == 0):
+            from .draft_head import FP8DraftHead
+            self.draft_fp8 = FP8DraftHead(w, self.vocab)
 
     def _draft_argmax(self, hn):
+        if self.draft_fp8 is not None:
+            return self.draft_fp8(hn)
         lm = self.draft.lm_head
         if self.tp == 1:
             return self.draft.compute_logits(hn)[:, :self.vocab].argmax(dim=-1)
@@ -552,12 +624,18 @@ class VLLM32Adapter:
         if mr.model_state.rope_state is not None:
             self.d_pos3[:, :B].copy_(pos.unsqueeze(0).expand(3, B))
             positions = self.d_pos3[:, :B]
-        hin = torch.where(self.d_first.view(1, 1) > 0, self.d_chid[self.d_gidx[:B]], self.d_hid[:B])
+        gi = self.d_gidx[:B]
+        hin = torch.where(self.d_first.view(1, 1) == 1, self.d_chid[gi], self.d_hid[:B])
+        ids = self.d_ids[:B]
+        if self.skip0:                                    # d_first 2: start from the step's own head pass
+            first2 = self.d_first.view(1, 1) == 2
+            hin = torch.where(first2, self.cu_hid[gi], hin)
+            ids = torch.where(first2.view(1), self.cu_tok[gi], ids)
         with set_forward_context(md, self.cfg, num_tokens=B, cudagraph_runtime_mode=CUDAGraphMode.NONE,
                                  batch_descriptor=BatchDescriptor(num_tokens=B),
                                  slot_mapping=build_slot_mappings_by_layer(self.d_sm[:, :B], mr.kv_cache_config),
                                  is_padding=self.d_pad[:B]):
-            out = self.draft(input_ids=self.d_ids[:B], positions=positions, hidden_states=hin)
+            out = self.draft(input_ids=ids, positions=positions, hidden_states=hin)
         hn, hmulti = out if isinstance(out, tuple) else (out, out)
         tok = self._draft_argmax(hn)
         self.d_drafts[:, :B].index_copy_(0, self.d_step % self.spec_k, tok.unsqueeze(0))
@@ -569,6 +647,11 @@ class VLLM32Adapter:
         assert kind in GRAPH_KINDS and rows <= self.vrows and size <= self.max_tokens
         assert (kind == GRAPH_DECODE and rows == size) or (kind != GRAPH_DECODE and size % rows == 0)
         assert kind != GRAPH_VERIFY or (self.spec_k and size // rows <= 1 + self.spec_k and size <= self.max_logits)
+        if kind == GRAPH_CATCHUP:
+            base = GRAPH_DECODE if size == rows else GRAPH_VERIFY
+            assert self.cu_after and (base, size, rows) in self._ib, "CATCHUP: capture its DECODE / VERIFY graph first"
+            self.dummy(base, size, rows)
+            return capture_raw(lambda: self._catchup(size, rows), self.stream, self.pool, self._keep)
         if kind == GRAPH_DRAFT:
             assert self.mtp and rows == size
             self.d_ids.zero_(); self.d_pos.zero_(); self.d_lim.zero_(); self.d_gidx.zero_(); self.d_first.fill_(1)
@@ -693,4 +776,6 @@ class VLLM32Adapter:
             n_groups=G, **self._kv_pool(),
             **(dict(d_ids=self.d_ids.data_ptr(), d_pos=self.d_pos.data_ptr(), d_lim=self.d_lim.data_ptr(),
                     d_gidx=self.d_gidx.data_ptr(), d_first=self.d_first.data_ptr(), d_step=self.d_step.data_ptr(),
-                    d_drafts=self.d_drafts.data_ptr(), d_rows=self.max_rows, d_k=self.spec_k) if self.mtp else {}))
+                    d_drafts=self.d_drafts.data_ptr(), d_rows=self.max_rows, d_k=self.spec_k) if self.mtp else {}),
+            **(dict(cu_tok=self.cu_tok.data_ptr(), cu_greedy=self.cu_greedy.data_ptr()) if self.mtp and self.skip0 else {}),
+            **(dict(c_ids=self.c_ids.data_ptr()) if self.mtp and self.cu_after else {}))

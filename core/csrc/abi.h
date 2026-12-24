@@ -55,7 +55,11 @@ enum { GCPU_GRAPH_DECODE = 1, GCPU_GRAPH_MIXED = 2, GCPU_GRAPH_VERIFY = 3,
        GCPU_GRAPH_DRAFT = 4, /* EAGLE-3: one draft replay for `size` rows (it advances the draft state in place) */
        /* hybrid state-space models: one row of exactly `size` tokens, starting a sequence (no prior recurrent state)
         * or continuing one */
-       GCPU_GRAPH_PREFILL_FRESH = 5, GCPU_GRAPH_PREFILL_CONT = 6 };
+       GCPU_GRAPH_PREFILL_FRESH = 5, GCPU_GRAPH_PREFILL_CONT = 6,
+       /* MTP: the draft head over a DECODE or VERIFY step's tokens (same size and rows as that graph, in its input
+        * layout), after sampling, with each token's sampled successor from c_ids: the head's KV for every position, and
+        * its greedy token and hidden state at every token (cu_tok), so the next step needs no replay for first drafts */
+       GCPU_GRAPH_CATCHUP = 7 };
 enum { GCPU_SPEC_NONE = 0, GCPU_SPEC_NGRAM = 1, GCPU_SPEC_EAGLE = 2 };
 enum {  /* GcpuCtrl.stat[] */
     GCPU_STAT_ITERS, GCPU_STAT_IDLE_ITERS, GCPU_STAT_DECODE_STEPS, GCPU_STAT_DECODE_ROWS, GCPU_STAT_DECODE_PAD_ROWS,
@@ -84,7 +88,11 @@ enum {  /* GcpuCtrl.stat[] */
     GCPU_STAT_VERIFY_CAP_SUM, GCPU_STAT_VERIFY_ROOM_CLAMPS,   /* drafts per row of each VERIFY step, summed; steps whose
                                                     depth a row's output limit (max_new) or the context kept below spec_k */
     GCPU_STAT_VERIFY_NODRAFT_ROWS,                  /* VERIFY rows with fewer real drafts than the step's depth */
-    GCPU_NSTAT = 49
+    /* draft position j = 0..7 of VERIFY rows: tried (all before it accepted), and accepted */
+    GCPU_STAT_POS_TRIED = 49, GCPU_STAT_POS_ACC = 57,
+    GCPU_STAT_PH_DECIDE_NS = 65,                    /* sched: thread 0's choice of the step (part of ph_choose) */
+    GCPU_STAT_PH_SEL_NS = 66,                       /* sched: setting the loop's graph switches (part of ph_choose) */
+    GCPU_NSTAT = 67
 };
 
 typedef struct {               /* client-written, one per lane */
@@ -203,6 +211,13 @@ typedef struct {
        page (all of its group's layers). Checkpoints copy a slot's state pages (column 0 of every fixed group). */
     uint8_t *kv_pool;
     uint64_t kv_page_bytes;
+    /* MTP drafts without a first replay (null: not offered). When cu_greedy[0] is 1 (gcpu: every row of the step
+       samples greedily), a DECODE or VERIFY graph runs the draft head over its tokens with the target's own greedy
+       token as each one's successor and writes the head's greedy token of every step token to cu_tok [max_tokens]
+       (and its hidden state, kept by the library), so the next step's first draft of a row is cu_tok at the row's
+       last valid position and its replays start with the second draft (d_first = 2). */
+    int64_t *cu_tok, *cu_greedy;
+    int64_t *c_ids;                         /* [max_tokens] each step token's sampled successor, for CATCHUP graphs */
 } GcpuBoot;
 
 #ifdef __cplusplus

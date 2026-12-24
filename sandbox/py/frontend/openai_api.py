@@ -458,12 +458,13 @@ class ConvCache:
 
 class ChatService:
     def __init__(self, lane, tok_enc, tok_dec, ct, enc_lock, model_name, max_model_len, slots, default_thinking=False,
-                 default_max_tokens=8192, default_temperature=0.0, parked=0):
+                 default_max_tokens=8192, default_temperature=0.0, parked=0, default_top_k=0, default_top_p=1.0):
         self.lane, self.tok_enc, self.tok_dec, self.ct, self.enc_lock = lane, tok_enc, tok_dec, ct, enc_lock
         self._pre = {}                     # (system messages, tools) -> their rendered prefix ids (prompt cache)
         self.model_name, self.max_model_len = model_name, max_model_len
         self.default_thinking, self.default_max_tokens = default_thinking, default_max_tokens
         self.default_temperature = default_temperature
+        self.default_top_k, self.default_top_p = default_top_k, default_top_p   # for requests that set none
         self.slots = slots                   # asyncio.Semaphore: never more API requests in the engine than API slots
         self.conv = ConvCache(lane, parked) if parked > 0 else None   # the previous answer (see ConvCache)
         self.stats = dict(requests=0, prompt_tokens=0, completion_tokens=0, errors=0)
@@ -532,11 +533,11 @@ class ChatService:
         if not 0.0 <= temp <= 100.0:                  # the engine's range
             raise BadRequest("temperature must be in [0, 100]")
         top_p = body.get("top_p")
-        top_p = 1.0 if top_p is None else _float(top_p, "top_p")
+        top_p = self.default_top_p if top_p is None else _float(top_p, "top_p")
         if not (0.0 < top_p <= 1.0):
             raise BadRequest("top_p must be in (0, 1]")
         top_k = body.get("top_k")
-        top_k = 0 if top_k is None else _int(top_k, "top_k")
+        top_k = self.default_top_k if top_k is None else _int(top_k, "top_k")
         if top_k == -1:                               # vLLM's "no top-k"
             top_k = 0
         if not 0 <= top_k <= abi.TOP_K_MAX:

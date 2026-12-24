@@ -171,6 +171,35 @@ Both generate the traces' output lengths (`ignore_eos`, which the AgentX scenari
 now; the "no reuse" run ignored it and stopped at end-of-turn tokens). vLLM was measured alone and next to another
 replay with the same result.
 
+**The decoding settings of the table above were not the same.** AgentX sends no temperature: GCPU's chat API then
+decodes greedily, `vllm serve` applies the model's `generation_config.json` (temperature 1.0, top-k 20, top-p 0.95), and
+sampled tokens accept fewer drafts. With vLLM greedy as well (`--override-generation-config '{"temperature": 0}'`) and
+GCPU with the speculation changes of the chat section below, 2 runs each:
+
+| 8 sessions, both greedy | vLLM 0.32 | GCPU |
+|---|---:|---:|
+| Time to first token p50 / p90 / p99 (ms) | 217-241 / 309-352 / 849-920 | **88-89 / 224-235** / 941-948 |
+| Request latency p50 / p90 / p99 (ms) | 1040-1093 / 3552-3702 / 14323-16359 | **773-782 / 2838-2904 / 11572-11840** |
+| Inter-token latency p50 / p90 / p99 (ms) | 2.33-2.35 / 3.02-3.08 / 4.03-4.27 | **1.90-1.92 / 2.47-2.63** / 3.92-6.41 |
+| Requests in 600 s / output tokens/s | 333 / 386.2-386.5 | **339 / 394.2-394.5** |
+
+Sampling did not change vLLM's first tokens (prefill); its decoding got faster (request latency p50 1180 -> 1040-1093 ms,
+inter-token 2.8 -> 2.3 ms). GCPU's inter-token p99 is set by the 2-5 requests (of 339) whose few tokens overlapped
+another session's long prefill; the first run had 5 such requests (6.41 ms), the second 2 (3.92 ms).
+
+With the model's sampling on both (`vllm serve` as it starts by default; `gcpu_serve --sampling-defaults model`), and
+GCPU with the sampling changes of the chat section, 2 runs each:
+
+| 8 sessions, temperature 1.0 / top-k 20 / top-p 0.95 | vLLM 0.32 | GCPU |
+|---|---:|---:|
+| Time to first token p50 / p90 / p99 (ms) | 218-220 / 291-299 / 834-837 | **81-82 / 209-216** / 925-933 |
+| Request latency p50 / p90 / p99 (ms) | 1178-1181 / 3909-3975 / 15592-17980 | **872-873 / 3245-3538 / 12652-14400** |
+| Inter-token latency p50 / p90 / p99 (ms) | 2.77-2.83 / 3.53-3.61 / 4.33-4.35 | **2.23 / 2.96-3.02** / 4.07-4.58 |
+| Requests in 600 s / output tokens/s | 329-331 / 381.9 | **336 / 388.6-389.7** |
+
+GCPU greedy with these changes (one run): first token p50 / p90 / p99 81 / 223 / 902 ms, request latency 754 / 2808 /
+11425 ms, inter-token 1.89 / 2.55 / 3.82 ms, 341 requests.
+
 What closed the gap, in order:
 - **A hybrid model's prefix hit needs its recurrent state at the end of the hit.** The chat API checkpointed only the
   shared system + tools prefix, so every turn recomputed its whole history. The engine now also checkpoints the end of
@@ -204,24 +233,89 @@ vLLM, 545 on GCPU), so only the per-token figures compare: time to first token p
 ## Generation speed with chat prompts (`core/tests/bench_chat_tps.py`)
 
 64 chat prompts asking for long answers (512 tokens each), greedy, B requests at once, one B300, MTP 3 where available;
-output tokens/s over the whole batch.
+output tokens/s over each batch. Each batch size runs max(2, 16 // B) rounds of different prompts (B=1: 16 prompts one
+at a time): one prompt's speed depends on how well its text is drafted, and a different draft depth changes the
+numerics and so the text (one prompt alone varied 369-431 tok/s between runs of the same code). GCPU and vLLM ran on
+the same GPU one after the other.
 
 | Model | Engine | B=1 | B=8 | B=32 | B=64 |
 |---|---|---:|---:|---:|---:|
-| Qwen4-35B-A3B FP8 | GCPU | 396 | 2032 | 5437 | 8708 |
-| | vLLM 0.32 | 421 | 2103 | 5691 | 8852 |
-| Qwen3.8-Flash-Next NVFP4 (124 GB, 512 experts) | GCPU | 344 | 1669 | 4059 | 6075 |
-| | vLLM 0.32 | 365 | 1722 | 4228 | 6401 |
-| Qwen3.5-27B bf16 (dense), no speculation | GCPU | 92.5 | 689 | 2390 | 4067 |
+| Qwen4-35B-A3B FP8 | GCPU | **412** | 2114 | **5760** | **9303** |
+| | vLLM 0.32 | 409 | 2144 | 5600 | 9067 |
+| | GCPU before these changes (one round) | 389 | 2007 | 5515 | 8599 |
+| Qwen3.8-Flash-Next NVFP4 (124 GB, 512 experts) | GCPU | 356 | 1704 | 4263 | 6353 |
+| | vLLM 0.32 | 363 | 1786 | 4301 | 6491 |
+| | GCPU before these changes (one round) | 344 | 1669 | 4059 | 6075 |
+| Qwen3.5-27B bf16 (dense), no speculation (one round, before these changes) | GCPU | 92.5 | 689 | 2390 | 4067 |
 | | vLLM 0.32 | 93.6 | 705 | 2447 | 4189 |
 
-- **Without speculation the engines are even per step** (Qwen3.5-27B: 1% at B=1, 3% at B=8). GCPU's loop costs 0.1-0.2 ms
-  per step (scheduler 95-183 us, sampling 11-39 us); the rest is the model, and a step at B=8 takes longer than its
-  boot-time measurement because real tokens spread over most of the 256 experts.
-- **With speculation GCPU makes more steps, because it drafts fewer tokens per step.** Its drafts are accepted as
-  often as vLLM's: accepted per drafted token, GCPU vs vLLM, each prompt alone 0.50 vs 0.48 (mean of 8); 2, 4 or 8
-  prompts together 0.48-0.51 vs 0.42-0.46. GCPU's planner drafts 2.5-2.65 tokens per step at these sizes, vLLM always 3.
-  Drafting the full depth on every step was slower at every batch size, so the planner's shorter drafts stay.
+Greedy: on Qwen4 GCPU is level with vLLM from 1 to 64 requests (-1.4% to +2.9%; runs of the same code vary by about 1%);
+it was 2-6% behind before these changes. On Qwen3.8-Flash-Next it is 1-5% behind: both engines make as many steps per
+request (200-212 vs 200-202), so the rest is time per step, not explained yet.
+
+**With the model's sampling** (temperature 1.0, top-k 20, top-p 0.95: Qwen's `generation_config.json`, which `vllm serve`
+applies to requests that set none; `--sampling model --ignore-eos`, 512 tokens each), GCPU is ahead on both models:
+
+| Model | Engine | B=1 | B=8 | B=32 | B=64 |
+|---|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B FP8 | GCPU | **400** | **2046** | **5524** | **8933** |
+| | vLLM 0.32 | 380 | 1946 | 4696 | 8169 |
+| | GCPU before the sampling changes below | 343 | 1772 | 4865 | 8046 |
+| Qwen3.8-Flash-Next NVFP4 | GCPU | **336** | **1634** | **3960** | **5957** |
+| | vLLM 0.32 | 319 | 1546 | 3830 | 5592 |
+
+The changes:
+
+- **First drafts without a replay.** GCPU ran the draft head once more per step than vLLM: over the step's tokens inside
+  the target graph (to write the head's KV), then once per draft, the first replay redoing the last valid position with
+  its real next token. For greedy rows that token is the target's own greedy token, which the graph already has: the
+  in-graph pass now takes it as each token's successor and keeps the head's greedy token and hidden state at every
+  token, and the next step takes its first drafts from there. Draft time per step: 881 -> 487 us at B=1, 1002 -> 405 us
+  at B=64. Steps with a sampled (temperature > 0) row replay as before, and pay ~120 us per step for the in-graph head;
+  `GCPU_DRAFT_SKIP0=0` turns it off.
+- **FP8 draft head.** A draft replay ends in the LM head (248,320 x 2,048 bf16, 1 GB); the draft head reads an FP8 copy
+  with per-row scales (cuBLAS row-wise FP8): 120-141 us instead of 166-206 us for 1-64 rows. The target's logits are
+  untouched (`GCPU_DRAFT_FP8=0`).
+- **Draft depth.** A draft is accepted, given the ones before it were, less often the deeper it is: 0.70, 0.60, 0.57 at
+  positions 1-3. The planner now takes the measured rate of each position over all requests, scaled by how the request's
+  own drafts fare (`GCPU_SPEC_REQ`), instead of one rate per request at every position.
+- **Rows near their max_new.** A hybrid model drafts the same depth in every row of a step, and the depth was the
+  smallest room of all rows, so one row about to finish capped the whole batch (or made it a step without drafts): 12% of
+  steps clamped and 10% without drafts at B=64. Requests now get spec_k positions of KV slack, and a row near its end
+  verifies the step's depth inside its own blocks and emits only up to max_new. B=64: 8.9k -> 9.2k tok/s.
+- **Top-k / top-p sampling cost 0.6-1.2 ms per step** (sample kernel 180-640 us, the scheduler's merge 380-650 us): the
+  sample kernel's per-slice top-K walked its slice in 60 rounds of two barriers while one thread insertion-sorted
+  candidates, and the scheduler merged the 16 slices' lists of every logits row on one thread per row. Now each thread's
+  best gives a cutoff (the K-th best of the threads' bests), one pass collects the few elements at or above it, and a
+  warp per row merges the slices right after sampling (`pick_kernel`). The tokens are those of the old kernels (20 / 20
+  sampled outputs with fixed seeds and depth); the scheduler's time with sampling went from 488 to 95 us at B=1.
+- **First drafts after sampling.** The draft head's pass over a step's tokens ran inside the step's graph, before
+  sampling, so only greedy rows could take their first drafts from it. It now runs in a CATCHUP graph of its own after
+  sampling (one per DECODE / VERIFY graph, with the step's inputs still in place, each token's sampled successor), so a
+  sampled VERIFY step also needs one draft replay fewer (`GCPU_DRAFT_AFTER=0`: the in-graph pass).
+- **Bursts of short prompts prefill in one step.** The padded PREFILL graph with the most prompt tokens per ns cut rows
+  that one more step would finish (Qwen3.8's 31-37-token prompts went into 32-token rows, then 1-5-token CONT steps
+  between decode steps); the scheduler now takes the graph that finishes them if it costs no more than both steps.
+  And a burst waits up to `coalesce_us` (1 ms) for the rest of its prompts when nothing is decoding, as non-hybrid
+  models did. Qwen3.8, prefill steps at B=8 / 32 / 64: 3.5 / 6 / 5 -> 1 / 1 / 3, slowest first token 70 / 183 / 186 ->
+  26 / 65 / 168 ms.
+- **The drafts are as good as vLLM's, alone and batched.** Accepted drafts per row and step at depth 3, from per-position
+  counters (GCPU: engine stats `pos_tried_j` / `pos_acc_j`; vLLM: `spec_decode_num_accepted_tokens_per_pos`):
+
+  | Prompts | GCPU | vLLM 0.32 |
+  |---|---:|---:|
+  | P0..P7, each alone | 1.36 (0.70 / 0.60 / 0.57) | 1.37 (0.70 / 0.63 / 0.53) |
+  | P0..P7 together | 1.37 (0.72 / 0.61 / 0.54) | 1.43 (0.73 / 0.61 / 0.59) |
+  | P0..P31 together | 1.32 (0.71 / 0.63 / 0.58) | 1.37 (0.70 / 0.61 / 0.58) |
+
+  (An earlier version of this page said GCPU's drafts are accepted more often under load: that compared accepted per
+  drafted token at GCPU's shallower depth with vLLM's depth 3, which favours the shallower one.)
+- **Depth and this benchmark.** All rows start together and a batch ends with its slowest row. Deeper drafts lower the
+  average row's steps (213 vs 233 per row at B=32 for depth 3 vs 2) but hardly the slowest row's, so at B=32 a fixed
+  depth 2 finishes first (5751 tok/s) although depth 3 makes more tokens per step (+2.6%). The planner optimizes tokens
+  per step, which is what a server with arriving requests sees; GCPU_SPEC_DEPTH=k fixes the depth for experiments.
+- **Without speculation the engines are even per step** (Qwen3.5-27B: 1% at B=1, 3% at B=8). GCPU's loop costs 0.1-0.25 ms
+  per step (scheduler 100-205 us, sampling 11-42 us), about 2% of a step; the rest is the model.
 - **A burst of different prompts prefills in one or a few steps.** All three models are hybrids (GDN layers), whose
   prefill steps used to take rows of exactly the graph's length: 64 prompts of 41-48 tokens needed ~30 steps. A PREFILL
   graph now holds up to P prompt rows of 1..T tokens each plus P padding rows on the null block for the rest of its
@@ -246,6 +340,13 @@ output tokens/s over the whole batch.
 
 ## Not done yet
 
+- **Qwen3.8-Flash-Next, greedy:** 1-5% fewer tokens/s than vLLM (with sampling GCPU is 3-7% ahead). At 8 requests the
+  target's verify step takes ~8.8 ms in GCPU and ~8.45 ms in vLLM (nsys, vLLM's graph scaled to its unprofiled speed; GCPU
+  from its own timers), with about as many kernels per launch (1555 vs 1577); GCPU's draft passes (~1.2 vs ~1.4 ms) and
+  per-step overhead (~0.25 vs ~0.5 ms) are cheaper. Not found yet which kernels differ: nsys does not record the kernels
+  of GCPU's resident loop (only its boot-time graph replays; `TPS_NO_FREEZE=1` keeps the boot process running for
+  profilers, which did not help), so the next step is a host-driven replay of the captured verify graph with real
+  inputs. Draft depth: a fixed depth 3 gained ~1% at 8 requests.
 - **RDMA lanes:** not tested (no libibverbs headers on this node); streaming numbers above use shared memory.
 - **Tensor parallel:** NCCL could not initialize in vLLM's own setup on this node (TP=2, GPUs 0,1), so neither TP nor
   the SWITCH loop for TP followers (off by default there) was run.

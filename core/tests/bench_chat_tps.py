@@ -39,6 +39,11 @@ TOPICS = ["how a CPU cache hierarchy works", "the history of the printing press"
           "how a GPU executes shaders", "the invention of the telephone"]
 
 
+# greedy, or the model's recommended sampling (Qwen generation_config.json, what `vllm serve` applies by default)
+SAMPLING = {"greedy": dict(gcpu=dict(temperature=0.0), vllm=dict(temperature=0.0)),
+            "model": dict(gcpu=dict(temperature=1.0, top_k=20, top_p=0.95), vllm=dict(temperature=1.0, top_k=20, top_p=0.95))}
+
+
 def prompts(tok, n, offset=0):
     out = []
     same = bool(os.environ.get("TPS_SAME"))           # every row the same prompt (acceptance must not depend on batch)
@@ -63,9 +68,11 @@ def run_gcpu(a, tok, eos):
     os.makedirs(a.logdir, exist_ok=True)
     p, ready = boot(a.model, a.gpu, shm, extra, os.path.join(a.logdir, "tps_%s_boot.log" % a.tag))
     gm = ready.get("graph_ms", {})
-    print(json.dumps(dict(graph_ms={k: v for k, v in gm.items() if k[0] in "xd" or k in ("v1x4", "v8x4", "v32x4", "v64x4")})),
+    print(json.dumps(dict(graph_ms={k: v for k, v in gm.items() if k[0] in "xdu" or k in ("v1x4", "v8x4", "v32x4", "v64x4")})),
           flush=True)
-    os.kill(p.pid, signal.SIGSTOP)
+    freeze = not os.environ.get("TPS_NO_FREEZE")      # profilers (nsys) collect through the boot process: keep it running
+    if freeze:
+        os.kill(p.pid, signal.SIGSTOP)
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     c = abi.Client(shm)
     rid = [0]
@@ -74,7 +81,9 @@ def run_gcpu(a, tok, eos):
         st0 = c.stats()
         t0 = time.time(); live = {}
         for ids in ids_list:
-            rid[0] += 1; c.submit(rid[0], ids, a.max_new, eos=eos); live[rid[0]] = [0, None, None]
+            rid[0] += 1
+            c.submit(rid[0], ids, a.max_new, eos=() if a.ignore_eos else eos, **SAMPLING[a.sampling]["gcpu"], seed=rid[0])
+            live[rid[0]] = [0, None, None]
         done = 0
         while done < len(live):
             for r, idx, tk, fl in c.poll():
@@ -86,17 +95,22 @@ def run_gcpu(a, tok, eos):
         batch.last = {k: st1[k] - st0[k] for k in ("decode_steps", "mixed_steps", "verify_steps", "draft_tokens",
                                                    "accepted_tokens", "iters", "idle_iters", "verify_cap_sum", "verify_room_clamps",
                                                    "verify_nodraft_rows") if k in st1}
+        if "pos_tried_0" in st1:                       # per draft position: accepted / tried (given the ones before)
+            batch.last["pos_rate"] = [round((st1["pos_acc_%d" % j] - st0["pos_acc_%d" % j]) /
+                                            max(1, st1["pos_tried_%d" % j] - st0["pos_tried_%d" % j]), 3) for j in range(a.mtp)]
+            batch.last["pos_tried"] = [st1["pos_tried_%d" % j] - st0["pos_tried_%d" % j] for j in range(a.mtp)]
         if os.environ.get("TPS_TIMES"):                # the loop's own timers, per step (microseconds)
             n = max(1, sum(batch.last.get(k, 0) for k in ("decode_steps", "mixed_steps", "verify_steps")))
             for k in ("sched_busy_ns", "step_ns", "draft_ns", "sample_ns", "ph_book_ns", "ph_admit_ns", "ph_choose_ns",
-                      "ph_write_ns", "ph_cache_ns"):
+                      "ph_write_ns", "ph_cache_ns", "ph_decide_ns", "ph_sel_ns"):
                 if k in st1:
                     batch.last[k.replace("_ns", "_us")] = round((st1[k] - st0[k]) / n / 1000, 1)
         return t0, live
     try:
         return measure(a, tok, batch)
     finally:
-        os.kill(p.pid, signal.SIGCONT)
+        if freeze:
+            os.kill(p.pid, signal.SIGCONT)
         c.close(); p.kill()
         for f in (shm, shm + ".info.json"):
             try: os.unlink("/dev/shm/" + f)
@@ -111,7 +125,7 @@ def run_vllm(a, tok, eos):
     if a.mtp:
         kw["speculative_config"] = {"method": "mtp", "num_speculative_tokens": a.mtp}
     llm = LLM(**kw)
-    sp = SamplingParams(temperature=0, max_tokens=a.max_new, stop_token_ids=eos)
+    sp = SamplingParams(max_tokens=a.max_new, stop_token_ids=eos, seed=0, ignore_eos=a.ignore_eos, **SAMPLING[a.sampling]["vllm"])
 
     def spec():
         out = {}
@@ -143,14 +157,30 @@ def measure(a, tok, batch):
     batch(prompts(tok, max(a.batches), offset=17))            # warm-up (other topics order)
     res = []
     for B in a.batches:
-        t0, live = batch(prompts(tok, B))
-        t_end = max(v[2] for v in live.values())
-        ntok = sum(v[0] for v in live.values())
-        firsts = [v[1] - t0 for v in live.values() if v[1] is not None]
-        r = dict(batch=B, tok_s=round(ntok / (t_end - t0), 1), tokens=ntok, mean_tokens=round(ntok / B, 1),
-                 wall_s=round(t_end - t0, 3), ttft_ms_max=round(1000 * max(firsts), 1) if firsts else None)
-        if getattr(batch, "last", None):
-            r["engine"] = batch.last
+        # rounds of different prompts (round k: topics k*B..): one prompt's speed depends on how well its text is
+        # drafted, and a different draft depth changes the numerics and so the text; more prompts, less noise
+        R = a.rounds or max(2, 16 // B)
+        ntok = wall = 0; firsts = []; eng = {}
+        for k in range(R):
+            t0, live = batch(prompts(tok, B, offset=k * B))
+            t_end = max(v[2] for v in live.values())
+            ntok += sum(v[0] for v in live.values()); wall += t_end - t0
+            firsts += [v[1] - t0 for v in live.values() if v[1] is not None]
+            for key, v in (getattr(batch, "last", None) or {}).items():   # counters summed; per-step times averaged
+                if isinstance(v, (int, float)):
+                    eng[key] = eng.get(key, 0) + (v / R if key.endswith("_us") else v)
+                elif key == "pos_tried" or key == "pos_rate":
+                    eng.setdefault(key, []).append(v)
+        if "pos_tried" in eng:
+            # per draft position over all rounds: accepted / tried
+            tr = [sum(x[j] for x in eng["pos_tried"]) for j in range(len(eng["pos_tried"][0]))]
+            ac = [sum(t * q for t, q in zip((x[j] for x in eng["pos_tried"]), (y[j] for y in eng["pos_rate"])))
+                  for j in range(len(tr))]
+            eng["pos_rate"] = [round(c / max(1, t), 3) for c, t in zip(ac, tr)]; eng["pos_tried"] = tr
+        r = dict(batch=B, rounds=R, tok_s=round(ntok / wall, 1), tokens=ntok, mean_tokens=round(ntok / (B * R), 1),
+                 wall_s=round(wall, 3), ttft_ms_max=round(1000 * max(firsts), 1) if firsts else None)
+        if eng:
+            r["engine"] = {k: (round(v, 1) if isinstance(v, float) else v) for k, v in eng.items()}
         print(json.dumps(r), flush=True)
         res.append(r)
     return res
@@ -165,6 +195,10 @@ def main():
     ap.add_argument("--batches", default="1,8,32,64")
     ap.add_argument("--max-new", type=int, default=512)
     ap.add_argument("--mtp", type=int, default=3)
+    ap.add_argument("--sampling", choices=sorted(SAMPLING), default="greedy",
+                    help="greedy, or model: temperature 1.0, top-k 20, top-p 0.95 (Qwen's generation_config)")
+    ap.add_argument("--ignore-eos", action="store_true", help="exactly --max-new tokens per request (both engines)")
+    ap.add_argument("--rounds", type=int, default=0, help="rounds of different prompts per batch size (0: max(2, 16 // B))")
     ap.add_argument("--adapter", default="vllm32")
     ap.add_argument("--gpu-mem", type=float, default=0.85)
     ap.add_argument("--boot-extra", default="")

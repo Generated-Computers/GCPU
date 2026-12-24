@@ -647,6 +647,28 @@ def create_app(rt, chat, agents, model_name, auth=None):
     return app
 
 
+def sampling_defaults(model, mode):
+    """ChatService defaults for requests that set no temperature / top_k / top_p: greedy, or (mode "model") the model's
+    generation_config.json, which vllm serve applies by default (Qwen: temperature 1.0, top-k 20, top-p 0.95)."""
+    if mode != "model":
+        return {}
+    try:
+        with open(os.path.join(model, "generation_config.json")) as f:
+            gc = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if gc.get("do_sample") is False:
+        return {}
+    out = {}
+    if gc.get("temperature") is not None:
+        out["default_temperature"] = float(gc["temperature"])
+    if gc.get("top_k") is not None and int(gc["top_k"]) > 0:
+        out["default_top_k"] = int(gc["top_k"])
+    if gc.get("top_p") is not None:
+        out["default_top_p"] = float(gc["top_p"])
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True, help="model directory: a Qwen4 FP8 view or a standard Hugging Face model. "
@@ -684,6 +706,9 @@ def main(argv=None):
     ap.add_argument("--served-model-name", default=None)
     ap.add_argument("--thinking", action="store_true", help="API default: the model reasons (<think>) before answering")
     ap.add_argument("--default-max-tokens", type=int, default=8192)
+    ap.add_argument("--sampling-defaults", choices=["greedy", "model"], default="greedy",
+                    help="for chat requests that set no temperature / top_k / top_p: greedy, or the model's "
+                         "generation_config.json (as vllm serve does by default)")
     ap.add_argument("--profile", default="gpu-only", help="default agent policy profile (gpu-only/offline/default)")
     ap.add_argument("--agent-max-new", type=int, default=4096, help="default per-turn token limit of agent tasks")
     ap.add_argument("--encoder", default="official", choices=["official", "compat"],
@@ -751,7 +776,8 @@ def main(argv=None):
             from auth import AuthRegistry
             auth = AuthRegistry(a.api_keys)
             chat = ChatService(rt.lane, tok_enc, tok_dec, model_tok.ChatTokens(tok_dec, tokdir), enc_lock, name, a.max_model_len, asyncio.Semaphore(a.api_slots),
-                               default_thinking=a.thinking, default_max_tokens=a.default_max_tokens, parked=a.api_parked)
+                               default_thinking=a.thinking, default_max_tokens=a.default_max_tokens, parked=a.api_parked,
+                               **sampling_defaults(a.model, a.sampling_defaults))
             app = create_app(rt, chat, rt.agents, name, auth=auth)
             url = "http://127.0.0.1:%d" % a.port
             try:                                          # the console: GET /console, /console/screen.txt, POST /console/cmd
