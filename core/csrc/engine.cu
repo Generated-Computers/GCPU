@@ -1502,8 +1502,11 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         // chunk in progress), wait up to coalesce_us after the oldest arrival for more arrivals, so a burst of
         // tool results shares one step instead of queueing behind a step that took only the first one. Not for
         // priority > 0, and not once the pending tokens fill the largest step.
+        // Hybrid models (PREFILL graphs, no mixed ones) too: 8 chat prompts submitted together otherwise started a
+        // step with the first 2-3 and finished in 2-3 prefill steps between decode steps.
         bool hold = false;
-        if (!stop && can_mx && ndec == 0 && D->b.coalesce_us) {
+        const bool can_pf = D->hybrid && npf > 0 && D->n_pf > 0;
+        if (!stop && (can_mx || can_pf) && ndec == 0 && D->b.coalesce_us) {
             const uint64_t win = 1000ull * D->b.coalesce_us;
             uint64_t oldest = ~0ull, pend = 0;
             uint32_t urgent = 0;
@@ -1512,7 +1515,13 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 oldest = (oldest < sl.t_ready ? oldest : sl.t_ready);
                 pend += sl.len - sl.kv; urgent |= sl.priority;
             }
-            if (!urgent && now < oldest + win && pend < D->mx_size[D->n_mx - 1] && npf < D->mx_rows_max) {
+            uint64_t cap_tok = 0; uint32_t cap_rows = 0;        // the largest step
+            if (can_pf) {
+                for (uint32_t k = 0; k < D->n_pf; ++k) {
+                    cap_tok = max(cap_tok, (uint64_t)D->pf_size[k] * D->pf_rows[k]); cap_rows = max(cap_rows, D->pf_rows[k]);
+                }
+            } else { cap_tok = D->mx_size[D->n_mx - 1]; cap_rows = D->mx_rows_max; }
+            if (!urgent && now < oldest + win && pend < cap_tok && npf < cap_rows) {
                 hold = true; s_hold_until = oldest + win;
                 S->stat[GCPU_STAT_COALESCE_HOLDS]++;
             }
@@ -1532,7 +1541,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         S->skip0 = 0;
         uint32_t n = 0, used = 0, last = NONE32, nlg = 0;   // nlg: logits rows used
         S->dk_run = 0;
-        if (D->hybrid && !stop && npf > 0 && (ndec == 0 || !S->last_was_mixed)) {
+        if (D->hybrid && !stop && npf > 0 && !hold && (ndec == 0 || !S->last_was_mixed)) {
             // Hybrid model: prefill rows of the head row's kind (fresh at kv 0, else continuing), in a PREFILL graph
             // (padding tokens inside a row would run through its recurrent state: they go to padding rows, or, with
             // exact graphs, every row runs exactly T tokens). Alternates with decode steps when decode rows are
@@ -1576,6 +1585,27 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                     }
                 }
                 T = gT[ksel]; P = min(gP[ksel], nc);
+                // Tokens per ns ignores that a row cut at T needs another step (a CONT step, which fresh rows cannot
+                // share, after a decode step when rows are decoding) before its first token: 32 prompts of 31-37
+                // tokens took 32-token rows and then 1-5-token steps. When one more step would finish the cut rows,
+                // take the smallest graph that finishes all P rows now if it costs no more than this step plus that one.
+                uint32_t mcut = 0, lmax = 0, cmax = 0;
+                for (uint32_t r = 0; r < P; ++r) {
+                    cmax = max(cmax, crem[r]);
+                    if (crem[r] > T) { ++mcut; lmax = max(lmax, crem[r] - T); }
+                }
+                if (mcut) {
+                    int kc = -1, kf = -1;
+                    for (uint32_t k = 0; k < ng; ++k)          // finishes all P rows
+                        if (gT[k] >= cmax && gP[k] >= P && (kc < 0 || gT[k] * gP[k] < gT[kc] * gP[kc])) kc = (int)k;
+                    for (uint32_t k = 0; k < D->n_pc; ++k)     // the CONT step the cut rows would need
+                        if (D->pc_size[k] >= lmax && D->pc_rows[k] >= mcut &&
+                            (kf < 0 || D->pc_size[k] * D->pc_rows[k] < D->pc_size[kf] * D->pc_rows[kf])) kf = (int)k;
+                    if (kc >= 0 && kf >= 0 &&
+                        (uint64_t)max(S->gt[gg[kc]], 1u) <= best_ns + (uint64_t)S->gt[D->pc_graph[kf]]) {
+                        ksel = (uint32_t)kc; T = gT[ksel];
+                    }
+                }
             } else {
                 // exact rows: T, the largest single-row graph size that fits the rest of the head row's prompt; the
                 // other rows of the same kind with at least T tokens left join it, up to the largest graph of (kind, T)
