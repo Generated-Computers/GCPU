@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #include <dlfcn.h>
 #include <cuda_runtime.h>
 #include <cuda.h>
@@ -7,6 +8,9 @@
 // Generic device-side copy kernel: replaces captured MEMCPY graph nodes so that
 // graphs embedded under conditional nodes are kernel-only (WDDS shim on
 // driver 621.01 segfaults instantiating memcpy nodes inside conditional bodies).
+// Since v3.1 a host endpoint is possible: the kernel then dereferences the
+// pinned buffer's UVA device address directly (slower than DMA but exact, and
+// sized for flag/word payloads).
 extern "C" __global__ void gcpu_memcpy_node_kernel(char *dst, char *src,
                                                    size_t dstPitch, size_t srcPitch,
                                                    size_t widthBytes, size_t height) {
@@ -40,8 +44,24 @@ extern "C" __global__ void gcpu_memcpy_node_kernel(char *dst, char *src,
 // Negative codes: -1..-15 unchanged from v2; -16 = driver symbol unavailable;
 // -17 = nested-graph structure present (kernel-only children not guaranteed).
 // -7 = unsupported memcpy request: pitched/multi-row/non-contiguous, a
-// host-side endpoint, or endpoints that do not both live on the current
-// device (cross-GPU D2D needs peer access the converter cannot verify).
+// PAGEABLE or unmappable host-side endpoint, or a DEVICE endpoint that does
+// not live on the current device (cross-GPU D2D needs peer access the
+// converter cannot verify).
+//  (3) v3.1 PINNED HOST ENDPOINTS (Qwen4 follow-up, maintainer-invited):
+//      an H2D/D2H memcpy whose host endpoint is PINNED (registered) host
+//      memory now converts. Registration is proven with cuMemHostGetFlags
+//      (pageable memory fails it and stays rejected with -7); the kernel-
+//      dereferenceable address is CU_POINTER_ATTRIBUTE_DEVICE_POINTER —
+//      under UVA that is the host VA itself, and kernels read AND write
+//      mapped pinned buffers through it (verified on A4000 native Linux
+//      and 3060 WSL2). This is exactly the shape of the 1-byte decode-graph
+//      H2D flag copy that blocked Qwen4-35B-A3B from booting with the
+//      converter. A kernel copy through pinned host memory is far slower
+//      than the DMA engine — acceptable for flag/word payloads, which is
+//      all this arm targets; the single-row/contiguous restriction stands.
+//      A HOST endpoint is exempt from the device-ordinal check (pinned
+//      host memory has no owning GPU); the DEVICE endpoint is still pinned
+//      to the current device exactly as before.
 // ---------------------------------------------------------------------------
 namespace {
 struct Drv {
@@ -55,6 +75,7 @@ struct Drv {
     int (*DestroyNode)(CUgraphNode);
     int (*PointerGetAttr)(void *, CUpointer_attribute, CUdeviceptr);
     int (*CtxGetDevice)(CUdevice *);
+    int (*MemHostGetFlags)(unsigned *, void *);  // driver order: flags OUT first
 };
 Drv drv = {};
 bool drv_ready = false;
@@ -81,6 +102,7 @@ bool load_driver() {
     bind((void **)&drv.DestroyNode, "cuGraphDestroyNode");
     bind((void **)&drv.PointerGetAttr, "cuPointerGetAttribute");
     bind((void **)&drv.CtxGetDevice, "cuCtxGetDevice");
+    bind((void **)&drv.MemHostGetFlags, "cuMemHostGetFlags");
     if (!ok) { fprintf(stderr, "convert: live libcuda missing symbol %s\n", bad); return false; }
     drv_ready = true;  // handle intentionally never dlclosed
     return true;
@@ -123,34 +145,86 @@ extern "C" int convert_memcpy_nodes_v2(void *gh, int dump) {
         if (t != CU_GRAPH_NODE_TYPE_MEMCPY) continue;  // MEMSET/HOST/etc. pass through
         CUDA_MEMCPY3D p = {};
         if (drv.MemcpyGetParams(buf[i], &p) != CUDA_SUCCESS) return -6;
-        // This kernel accepts only contiguous, zero-offset, single-row device copies.
+        // This kernel accepts only contiguous, zero-offset, single-row copies.
         if (!p.WidthInBytes || p.Height != 1 || p.Depth != 1 ||
-            p.srcMemoryType != CU_MEMORYTYPE_DEVICE || p.dstMemoryType != CU_MEMORYTYPE_DEVICE ||
             p.srcXInBytes || p.dstXInBytes || p.srcY || p.dstY || p.srcZ || p.dstZ) {
             fprintf(stderr, "Unsupported memcpy at graph node %zu (w=%zu h=%zu d=%zu)\n",
                     i, p.WidthInBytes, p.Height, p.Depth);
             return -7;
         }
-        // Both endpoints must belong to the CURRENT device. A captured
-        // cross-GPU D2D copy looks exactly like a supported one here, but
-        // replaying the kernel copy only works with peer access enabled —
-        // something the converter cannot observe. Reject instead of silently
-        // breaking replay: compare each endpoint's owning device ordinal
-        // against the current context's device.
-        CUdevice cur = -1, sdev = -1, ddev = -1;
-        if (drv.CtxGetDevice(&cur) != CUDA_SUCCESS) {
-            fprintf(stderr, "convert: cuCtxGetDevice failed at graph node %zu\n", i);
+        // Resolve every endpoint to an address the kernel can dereference.
+        //  - DEVICE endpoint: already a device address; it must belong to the
+        //    CURRENT device. A captured cross-GPU D2D copy looks exactly like
+        //    a supported one here, but replaying the kernel copy only works
+        //    with peer access — something the converter cannot observe.
+        //  - HOST endpoint (v3.1): supported only if PINNED. cuMemHostGetFlags
+        //    proves registration (pageable host memory fails it and stays
+        //    rejected); the device address is CU_POINTER_ATTRIBUTE_DEVICE_POINTER.
+        //    Pinned host memory has no owning GPU, so it is exempt from the
+        //    ordinal check below.
+        CUdeviceptr srcAddr = 0, dstAddr = 0;
+        bool srcHost = false, dstHost = false;
+        auto pinned_host_addr = [&](CUdeviceptr base, CUdeviceptr *out) -> bool {
+            unsigned flags = 0;
+            if (drv.MemHostGetFlags(&flags, (void *)(uintptr_t)base) != CUDA_SUCCESS) return false;
+            if (drv.PointerGetAttr((void *)out, CU_POINTER_ATTRIBUTE_DEVICE_POINTER, base) != CUDA_SUCCESS || !*out)
+                return false;
+            return true;
+        };
+        if (p.srcMemoryType == CU_MEMORYTYPE_HOST) {
+            srcHost = true;
+            if (!pinned_host_addr((CUdeviceptr)(uintptr_t)p.srcHost, &srcAddr)) {
+                fprintf(stderr, "convert: memcpy at graph node %zu has a pageable or unmappable host src endpoint; only pinned (cudaHostAlloc / cudaHostRegister) host memory is supported\n", i);
+                return -7;
+            }
+        } else if (p.srcMemoryType == CU_MEMORYTYPE_DEVICE) {
+            srcAddr = p.srcDevice;
+        } else {
+            fprintf(stderr, "convert: memcpy at graph node %zu has an unsupported src memory type %d\n", i, (int)p.srcMemoryType);
             return -7;
         }
-        if (drv.PointerGetAttr(&ddev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, p.dstDevice) != CUDA_SUCCESS ||
-            drv.PointerGetAttr(&sdev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, p.srcDevice) != CUDA_SUCCESS) {
-            fprintf(stderr, "convert: memcpy at graph node %zu has an endpoint with no owning device\n", i);
+        if (p.dstMemoryType == CU_MEMORYTYPE_HOST) {
+            dstHost = true;
+            if (!pinned_host_addr((CUdeviceptr)(uintptr_t)p.dstHost, &dstAddr)) {
+                fprintf(stderr, "convert: memcpy at graph node %zu has a pageable or unmappable host dst endpoint; only pinned (cudaHostAlloc / cudaHostRegister) host memory is supported\n", i);
+                return -7;
+            }
+        } else if (p.dstMemoryType == CU_MEMORYTYPE_DEVICE) {
+            dstAddr = p.dstDevice;
+        } else {
+            fprintf(stderr, "convert: memcpy at graph node %zu has an unsupported dst memory type %d\n", i, (int)p.dstMemoryType);
             return -7;
         }
-        if (cur < 0 || sdev != cur || ddev != cur) {
-            fprintf(stderr, "convert: memcpy at graph node %zu crosses devices (src dev %d, dst dev %d, current dev %d); D2D copies must be peer-accessible, unsupported\n",
-                    i, (int)sdev, (int)ddev, (int)cur);
-            return -7;
+        if (!srcHost || !dstHost) {
+            CUdevice cur = -1;
+            if (drv.CtxGetDevice(&cur) != CUDA_SUCCESS || cur < 0) {
+                fprintf(stderr, "convert: cuCtxGetDevice failed at graph node %zu\n", i);
+                return -7;
+            }
+            if (!srcHost) {
+                CUdevice sdev = -1;
+                if (drv.PointerGetAttr(&sdev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, srcAddr) != CUDA_SUCCESS) {
+                    fprintf(stderr, "convert: memcpy at graph node %zu has a src endpoint with no owning device\n", i);
+                    return -7;
+                }
+                if (sdev != cur) {
+                    fprintf(stderr, "convert: memcpy at graph node %zu has its src on device %d (current device %d); D2D copies must be peer-accessible, unsupported\n",
+                            i, (int)sdev, (int)cur);
+                    return -7;
+                }
+            }
+            if (!dstHost) {
+                CUdevice ddev = -1;
+                if (drv.PointerGetAttr(&ddev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, dstAddr) != CUDA_SUCCESS) {
+                    fprintf(stderr, "convert: memcpy at graph node %zu has a dst endpoint with no owning device\n", i);
+                    return -7;
+                }
+                if (ddev != cur) {
+                    fprintf(stderr, "convert: memcpy at graph node %zu has its dst on device %d (current device %d); D2D copies must be peer-accessible, unsupported\n",
+                            i, (int)ddev, (int)cur);
+                    return -7;
+                }
+            }
         }
         size_t nd = 0, nn = 0;
         if (drv.GetDeps(buf[i], nullptr, nullptr, &nd) != CUDA_SUCCESS ||
@@ -164,7 +238,10 @@ extern "C" int convert_memcpy_nodes_v2(void *gh, int dump) {
                    out_count != nn)) return -11;
 
         // cuGraphAddKernelNode_v2 copies the argument array and values during the call.
-        void *argv[] = {&p.dstDevice, &p.srcDevice, &p.dstPitch, &p.srcPitch,
+        // srcAddr/dstAddr: kernel-dereferenceable addresses for BOTH endpoints
+        // (for a pinned HOST endpoint this is its UVA device address, not the
+        // raw memcpy param).
+        void *argv[] = {&dstAddr, &srcAddr, &p.dstPitch, &p.srcPitch,
                         &p.WidthInBytes, &p.Height};
         CUDA_KERNEL_NODE_PARAMS kp = {};
         kp.func = (CUfunction)fn;
