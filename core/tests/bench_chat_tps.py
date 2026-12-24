@@ -39,6 +39,11 @@ TOPICS = ["how a CPU cache hierarchy works", "the history of the printing press"
           "how a GPU executes shaders", "the invention of the telephone"]
 
 
+# greedy, or the model's recommended sampling (Qwen generation_config.json, what `vllm serve` applies by default)
+SAMPLING = {"greedy": dict(gcpu=dict(temperature=0.0), vllm=dict(temperature=0.0)),
+            "model": dict(gcpu=dict(temperature=1.0, top_k=20, top_p=0.95), vllm=dict(temperature=1.0, top_k=20, top_p=0.95))}
+
+
 def prompts(tok, n, offset=0):
     out = []
     same = bool(os.environ.get("TPS_SAME"))           # every row the same prompt (acceptance must not depend on batch)
@@ -63,7 +68,7 @@ def run_gcpu(a, tok, eos):
     os.makedirs(a.logdir, exist_ok=True)
     p, ready = boot(a.model, a.gpu, shm, extra, os.path.join(a.logdir, "tps_%s_boot.log" % a.tag))
     gm = ready.get("graph_ms", {})
-    print(json.dumps(dict(graph_ms={k: v for k, v in gm.items() if k[0] in "xd" or k in ("v1x4", "v8x4", "v32x4", "v64x4")})),
+    print(json.dumps(dict(graph_ms={k: v for k, v in gm.items() if k[0] in "xdu" or k in ("v1x4", "v8x4", "v32x4", "v64x4")})),
           flush=True)
     os.kill(p.pid, signal.SIGSTOP)
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
@@ -74,7 +79,9 @@ def run_gcpu(a, tok, eos):
         st0 = c.stats()
         t0 = time.time(); live = {}
         for ids in ids_list:
-            rid[0] += 1; c.submit(rid[0], ids, a.max_new, eos=eos); live[rid[0]] = [0, None, None]
+            rid[0] += 1
+            c.submit(rid[0], ids, a.max_new, eos=() if a.ignore_eos else eos, **SAMPLING[a.sampling]["gcpu"], seed=rid[0])
+            live[rid[0]] = [0, None, None]
         done = 0
         while done < len(live):
             for r, idx, tk, fl in c.poll():
@@ -115,7 +122,7 @@ def run_vllm(a, tok, eos):
     if a.mtp:
         kw["speculative_config"] = {"method": "mtp", "num_speculative_tokens": a.mtp}
     llm = LLM(**kw)
-    sp = SamplingParams(temperature=0, max_tokens=a.max_new, stop_token_ids=eos)
+    sp = SamplingParams(max_tokens=a.max_new, stop_token_ids=eos, seed=0, ignore_eos=a.ignore_eos, **SAMPLING[a.sampling]["vllm"])
 
     def spec():
         out = {}
@@ -185,6 +192,9 @@ def main():
     ap.add_argument("--batches", default="1,8,32,64")
     ap.add_argument("--max-new", type=int, default=512)
     ap.add_argument("--mtp", type=int, default=3)
+    ap.add_argument("--sampling", choices=sorted(SAMPLING), default="greedy",
+                    help="greedy, or model: temperature 1.0, top-k 20, top-p 0.95 (Qwen's generation_config)")
+    ap.add_argument("--ignore-eos", action="store_true", help="exactly --max-new tokens per request (both engines)")
     ap.add_argument("--rounds", type=int, default=0, help="rounds of different prompts per batch size (0: max(2, 16 // B))")
     ap.add_argument("--adapter", default="vllm32")
     ap.add_argument("--gpu-mem", type=float, default=0.85)
