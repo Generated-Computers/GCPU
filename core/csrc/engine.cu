@@ -887,7 +887,12 @@ __device__ __noinline__ void exp_acc_rows(const Dev *D, const State *S, const ui
     for (uint32_t i = 0; i < n; ++i) {
         const Slot &o = D->slots[dec[i]];
         const uint32_t ri = min(o.max_new - o.gen - 1, L - o.len);
-        if (D->hybrid) room = min(room, ri);
+        // hybrid (uniform depth): the context bounds every row's depth; a row near its max_new verifies the depth too
+        // (KV slack at admission) and emits only up to max_new (bookkeeping), counting only ri drafts here
+        if (D->hybrid) {                                   // positions len-1 .. len-1+cap: in the context and the row's blocks
+            const uint32_t kvcap = o.nblocks * D->b.block_size;
+            room = min(room, min(L - o.len, kvcap > o.len ? kvcap - o.len : 0u));
+        }
         const uint32_t dm = D->spec_method != GCPU_SPEC_EAGLE ? min(s_dl[dec[i]], K)
                           : o.hstep != S->step_id || o.len < 2 ? 0u : min(K, ri);   // = dcap(row, K)
         const float a = o.acc, m = D->spec_req ? a * inv_all : 1.f;
@@ -1334,7 +1339,12 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         uint64_t pfx = 0;
         uint32_t hit = fresh && D->prefix_cache ? lookup(D, s, &pfx) : 0u;
         if (D->hybrid && hit) hit = ck_match(D, S, s, hit, &pfx);   // a state exists only at checkpoints
-        const uint32_t have = fresh ? hit : sl.nblocks, total = (sl.len + sl.max_new - 1 + BS - 1) / BS;
+        // hybrid + speculation: spec_k positions of slack, so a VERIFY step at uniform depth never reaches past the
+        // request's own blocks when the request is within spec_k tokens of its max_new (its extra drafts are never
+        // emitted, but their KV and the side caches derived from it are written); at most max_blocks_per_seq
+        const uint32_t slack = D->hybrid && D->n_ver ? min(D->spec_k, (uint32_t)MAX_DRAFT) : 0u;
+        const uint32_t have = fresh ? hit : sl.nblocks,
+                       total = min((sl.len + sl.max_new - 1 + slack + BS - 1) / BS, MB);
         const uint32_t need = total > have ? total - have : 0u;
         for (;;) {   // enough free + evictable blocks? (found blocks that are evictable now do not count)
             if (tid == 0) s_cnt = 0;
