@@ -55,7 +55,11 @@ enum { GCPU_GRAPH_DECODE = 1, GCPU_GRAPH_MIXED = 2, GCPU_GRAPH_VERIFY = 3,
        GCPU_GRAPH_DRAFT = 4, /* EAGLE-3: one draft replay for `size` rows (it advances the draft state in place) */
        /* hybrid state-space models: one row of exactly `size` tokens, starting a sequence (no prior recurrent state)
         * or continuing one */
-       GCPU_GRAPH_PREFILL_FRESH = 5, GCPU_GRAPH_PREFILL_CONT = 6 };
+       GCPU_GRAPH_PREFILL_FRESH = 5, GCPU_GRAPH_PREFILL_CONT = 6,
+       /* MTP: the draft head over a DECODE or VERIFY step's tokens (same size and rows as that graph, in its input
+        * layout), after sampling, with each token's sampled successor from c_ids: the head's KV for every position, and
+        * its greedy token and hidden state at every token (cu_tok), so the next step needs no replay for first drafts */
+       GCPU_GRAPH_CATCHUP = 7 };
 enum { GCPU_SPEC_NONE = 0, GCPU_SPEC_NGRAM = 1, GCPU_SPEC_EAGLE = 2 };
 enum {  /* GcpuCtrl.stat[] */
     GCPU_STAT_ITERS, GCPU_STAT_IDLE_ITERS, GCPU_STAT_DECODE_STEPS, GCPU_STAT_DECODE_ROWS, GCPU_STAT_DECODE_PAD_ROWS,
@@ -213,6 +217,7 @@ typedef struct {
        (and its hidden state, kept by the library), so the next step's first draft of a row is cu_tok at the row's
        last valid position and its replays start with the second draft (d_first = 2). */
     int64_t *cu_tok, *cu_greedy;
+    int64_t *c_ids;                         /* [max_tokens] each step token's sampled successor, for CATCHUP graphs */
 } GcpuBoot;
 
 #ifdef __cplusplus

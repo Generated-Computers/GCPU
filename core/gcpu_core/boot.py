@@ -215,7 +215,7 @@ def main(argv=None):
                     if _rc:
                         print(json.dumps(dict(event="WARN", msg="cuDevicePrimaryCtxSetFlags rc=%d" % _rc)), file=sys.stderr)
     import torch
-    from .engine import GRAPH_DECODE, GRAPH_DRAFT, GRAPH_MIXED, GRAPH_PREFILL_CONT, GRAPH_PREFILL_FRESH, GRAPH_VERIFY, Engine
+    from .engine import GRAPH_CATCHUP, GRAPH_DECODE, GRAPH_DRAFT, GRAPH_MIXED, GRAPH_PREFILL_CONT, GRAPH_PREFILL_FRESH, GRAPH_VERIFY, Engine
     dec = sorted(int(x) for x in a.decode_buckets.split(","))
     mx = sorted(int(x) for x in a.mixed_chunks.split(","))
     ver = sorted(int(x) for x in a.verify_sizes.split(",")) if (a.spec_ngram or a.spec_draft) else []
@@ -260,6 +260,9 @@ def main(argv=None):
     graphs += [(GRAPH_VERIFY, v, min(v, max(dec)), ad.capture(GRAPH_VERIFY, v, min(v, max(dec)))) for v in ver]
     if a.spec_draft or a.spec_mtp:                       # one draft replay per decode bucket
         graphs += [(GRAPH_DRAFT, b, b, ad.capture(GRAPH_DRAFT, b, b)) for b in dec]
+    if a.spec_mtp and getattr(ad, "cu_after", False):    # the draft head after sampling, one per DECODE / VERIFY graph
+        graphs += [(GRAPH_CATCHUP, s, r, ad.capture(GRAPH_CATCHUP, s, r))
+                   for (k, s, r, _) in list(graphs) if k in (GRAPH_DECODE, GRAPH_VERIFY)]
     if session is not None:
         session.__exit__(None, None, None)              # tp: registers the graphs' all-reduce buffers on all ranks
     from .adapters.common import time_graphs
@@ -321,7 +324,7 @@ def main(argv=None):
                 decode_buckets=dec, mixed_chunks=mx, mixed_rows=ad.mixed_rows, prefix_cache=not a.no_prefix_cache, coalesce_us=a.coalesce_us,
                 lanes=a.lanes, shm_mib=round(eng.L.gcpu_engine_shm_bytes(eng.h) / 2**20, 1),
                 graph_ms={(f"v{r}x{sz // r}" if k == GRAPH_VERIFY and a.adapter == "vllm32" else
-                           f"{'dmvxfc'[k - 1]}{sz // r if k >= 5 else sz}{'x%d' % r if k >= 5 and r > 1 else ''}"): round(t / 1e6, 2)
+                           f"{'dmvxfcu'[k - 1]}{sz // r if k >= 5 else sz}{'x%d' % r if k >= 5 and r > 1 else ''}"): round(t / 1e6, 2)
                           for k, sz, r, _, t in graphs},
                 spec_ngram=a.spec_ngram, spec_draft=a.spec_draft, spec_mtp=a.spec_mtp,
                 spec_k=a.spec_k if a.spec_draft else a.spec_mtp, verify_sizes=ver,

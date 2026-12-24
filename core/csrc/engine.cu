@@ -119,6 +119,7 @@ struct State {
     // sampling parameters per logits row (written with the model inputs; the same for every rank)
     float lg_temp[MAXLOG];
     uint32_t lg_seed[MAXLOG], lg_step[MAXLOG], lg_on[MAXLOG], lg_top_kp[MAXLOG];
+    uint32_t lg_tok[MAXLOG];      // one GPU: the token sampled for each logits row of the step that just ran (pick_kernel)
     uint64_t t_sample;            // globaltimer at the start of the last sample kernel (= end of the model step)
     uint64_t t_end;               // globaltimer at the end of the last sched kernel (= start of the model step)
     uint64_t t_fill;              // EAGLE: globaltimer at the start of the fill kernel (= end of the draft replays)
@@ -189,6 +190,9 @@ struct GraphSel {
     uint32_t br[GCPU_MAX_GRAPHS];                  // graph -> branch (n: none)
     cudaGraphConditionalHandle h;                  // the step switch
     cudaGraphConditionalHandle dr[MAX_DRAFT];      // draft round j: branch = draft bucket
+    uint32_t cu_n;                                 // branches of the catch-up switch (CATCHUP graphs)
+    uint32_t cu_br[GCPU_MAX_GRAPHS];               // CATCHUP graph -> branch
+    cudaGraphConditionalHandle cu_h;               // the catch-up switch (after sampling, before the scheduler)
 };
 
 struct Dev {
@@ -207,6 +211,8 @@ struct Dev {
     uint32_t n_ck, ck_base;    // hybrid prompt cache: checkpoints; first reserved page (n_ck * nfg pages)
     uint32_t ck_tail;          // also checkpoint the end of every new prompt (GCPU_PROMPT_CACHE_TAIL=0: only `ckpt`)
     uint32_t ck_stride;        // and every ck_stride prompt tokens of a prefill (GCPU_PROMPT_CACHE_STRIDE, whole blocks; 0: off)
+    uint32_t cu_after;         // MTP: CATCHUP graphs run after sampling (first drafts for every row, not only greedy ones)
+    uint32_t cu_of[GCPU_MAX_GRAPHS];   // DECODE / VERIFY graph -> its CATCHUP graph (NONE32: none)
     uint32_t spec_force;       // GCPU_SPEC_DEPTH=k (experiments): hybrid VERIFY steps always draft k deep where rows have room
     uint32_t spec_req;         // scale the per-position rates by the request's own rate (GCPU_SPEC_REQ, default 1)
     float spec_win;            // tries a request's acceptance rate stands for (GCPU_SPEC_WINDOW, default 16); 0: the old
@@ -349,64 +355,102 @@ __device__ void sample_block(const float *__restrict__ logits, uint32_t stride, 
     if (T > 0.f && top_kp_active(tkp)) {
         const uint32_t tk_raw = tkp & 0xFFFFu;
         const uint32_t K = (tk_raw > 0u && tk_raw < GCPU_TOP_K_MAX) ? tk_raw : GCPU_TOP_K_MAX;
-        // Pass 1: exact slice max logit for numerically stable full-vocab softmax
-        float tmax = -INFINITY;
+        // Pass 1: exact slice max logit for numerically stable full-vocab softmax, and each thread's best (value, id)
+        float tmax = -INFINITY; uint32_t timax = 0xFFFFFFFFu;
         for (uint32_t i = c0 + threadIdx.x; i < c1; i += SAMPLE_THREADS) {
             float v = row[i];
-            if (v > tmax) tmax = v;
+            if (is_better(v, voff + i, tmax, timax)) { tmax = v; timax = voff + i; }
         }
+        __shared__ float s_tv[SAMPLE_THREADS];
+        __shared__ uint32_t s_ti[SAMPLE_THREADS];
+        s_tv[threadIdx.x] = tmax; s_ti[threadIdx.x] = timax;
+        float wmax = tmax;
         for (int o = 16; o; o >>= 1) {
-            float u = __shfl_down_sync(0xffffffffu, tmax, o);
-            if (u > tmax) tmax = u;
+            float u = __shfl_down_sync(0xffffffffu, wmax, o);
+            if (u > wmax) wmax = u;
         }
         __shared__ float s_red[SAMPLE_THREADS / 32];
         __shared__ float s_bmax;
-        if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = tmax;
+        if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = wmax;
+        __shared__ float s_v[GCPU_TOP_K_MAX], s_cv[512], s_cut;
+        __shared__ uint32_t s_i[GCPU_TOP_K_MAX], s_ci[512], s_cut_i, s_nc;
+        if (threadIdx.x < GCPU_TOP_K_MAX) { s_v[threadIdx.x] = -INFINITY; s_i[threadIdx.x] = 0xFFFFFFFFu; }
+        if (threadIdx.x == 0) { s_cut = -INFINITY; s_cut_i = 0xFFFFFFFFu; s_nc = 0u; }
         __syncthreads();
         if (threadIdx.x == 0) {
             float m = s_red[0];
             for (int w = 1; w < SAMPLE_THREADS / 32; ++w) if (s_red[w] > m) m = s_red[w];
             s_bmax = m;
         }
-        // Pass 2: exact slice top-K (threshold-pruned shared merge) + exact slice sum_exp
-        __shared__ float s_v[GCPU_TOP_K_MAX], s_cv[512], s_cut;
-        __shared__ uint32_t s_i[GCPU_TOP_K_MAX], s_ci[512], s_cut_i, s_nc;
-        if (threadIdx.x < GCPU_TOP_K_MAX) { s_v[threadIdx.x] = -INFINITY; s_i[threadIdx.x] = 0xFFFFFFFFu; }
-        if (threadIdx.x == 0) { s_cut = -INFINITY; s_cut_i = 0xFFFFFFFFu; s_nc = 0u; }
+        // The K-th best of the threads' bests: the slice holds at least K elements as good (those K), so its top K are
+        // all at least as good; elements below it are never kept. (One pass with a cutoff that rose as candidates were
+        // insertion-sorted by one thread took 60 rounds of two barriers per slice.)
+        {
+            uint32_t rank = 0;
+            if (timax != 0xFFFFFFFFu)
+                for (uint32_t u = 0; u < SAMPLE_THREADS; ++u) rank += s_ti[u] != 0xFFFFFFFFu && is_better(s_tv[u], s_ti[u], tmax, timax);
+            if (timax != 0xFFFFFFFFu && rank == K - 1) { s_cut = tmax; s_cut_i = timax; }
+        }
         __syncthreads();
-        const float bmax = s_bmax;
+        const float bmax = s_bmax, cut = s_cut;
+        const uint32_t cut_i = s_cut_i;
         const float invT = 1.0f / T;
         float lsum = 0.0f;
+        // Pass 2: exact slice sum_exp, and every element at least as good as the cutoff
         for (uint32_t base = c0; base < c1; base += SAMPLE_THREADS) {
             const uint32_t i = base + threadIdx.x;
             if (i < c1) {
                 const float v = row[i];
                 if (bmax > -INFINITY) lsum += expf((v - bmax) * invT);
-                if (is_better(v, voff + i, s_cut, s_cut_i)) {
+                if (!is_better(cut, cut_i, v, voff + i)) {
                     const uint32_t pos = atomicAdd(&s_nc, 1u);
                     if (pos < 512u) { s_cv[pos] = v; s_ci[pos] = voff + i; }
                 }
             }
+        }
+        __syncthreads();
+        const uint32_t nc = s_nc;
+        if (nc <= 512u) {                                      // top K of the candidates by rank (ids are distinct)
+            for (uint32_t q = threadIdx.x; q < nc; q += SAMPLE_THREADS) {
+                uint32_t rank = 0;
+                for (uint32_t u = 0; u < nc; ++u) rank += is_better(s_cv[u], s_ci[u], s_cv[q], s_ci[q]);
+                if (rank < K) { s_v[rank] = s_cv[q]; s_i[rank] = s_ci[q]; }
+            }
             __syncthreads();
-            const bool flush = s_nc >= 256u || base + SAMPLE_THREADS >= c1;
-            __syncthreads();   // all read s_nc before thread 0 resets it or the next pass adds to it (else a warp
-                               // that reads late takes the other branch and the block's barriers no longer match)
-            if (flush) {
-                if (threadIdx.x == 0) {
-                    const uint32_t nc = min(s_nc, 512u);
-                    for (uint32_t q = 0; q < nc; ++q) {
-                        const float cv = s_cv[q]; const uint32_t ci = s_ci[q];
-                        if (!is_better(cv, ci, s_v[K - 1], s_i[K - 1])) continue;
-                        uint32_t pos = K - 1;
-                        while (pos > 0 && is_better(cv, ci, s_v[pos - 1], s_i[pos - 1])) {
-                            s_v[pos] = s_v[pos - 1]; s_i[pos] = s_i[pos - 1];
-                            --pos;
-                        }
-                        s_v[pos] = cv; s_i[pos] = ci;
+        } else {
+            // more than 512 elements at least as good as the cutoff (adversarial logits): the slice again, insertion
+            // into the top K by one thread, the cutoff rising as it fills
+            if (threadIdx.x == 0) { s_cut = -INFINITY; s_cut_i = 0xFFFFFFFFu; s_nc = 0u; }
+            __syncthreads();
+            for (uint32_t base = c0; base < c1; base += SAMPLE_THREADS) {
+                const uint32_t i = base + threadIdx.x;
+                if (i < c1) {
+                    const float v = row[i];
+                    if (is_better(v, voff + i, s_cut, s_cut_i)) {
+                        const uint32_t pos = atomicAdd(&s_nc, 1u);
+                        if (pos < 512u) { s_cv[pos] = v; s_ci[pos] = voff + i; }
                     }
-                    s_cut = s_v[K - 1]; s_cut_i = s_i[K - 1]; s_nc = 0u;
                 }
                 __syncthreads();
+                const bool flush = s_nc >= 256u || base + SAMPLE_THREADS >= c1;
+                __syncthreads();
+                if (flush) {
+                    if (threadIdx.x == 0) {
+                        const uint32_t n2 = min(s_nc, 512u);
+                        for (uint32_t q = 0; q < n2; ++q) {
+                            const float cv = s_cv[q]; const uint32_t ci = s_ci[q];
+                            if (!is_better(cv, ci, s_v[K - 1], s_i[K - 1])) continue;
+                            uint32_t pos = K - 1;
+                            while (pos > 0 && is_better(cv, ci, s_v[pos - 1], s_i[pos - 1])) {
+                                s_v[pos] = s_v[pos - 1]; s_i[pos] = s_i[pos - 1];
+                                --pos;
+                            }
+                            s_v[pos] = cv; s_i[pos] = ci;
+                        }
+                        s_cut = s_v[K - 1]; s_cut_i = s_i[K - 1]; s_nc = 0u;
+                    }
+                    __syncthreads();
+                }
             }
         }
         // Reduce slice sum_exp
@@ -904,6 +948,141 @@ __device__ __noinline__ void exp_acc_rows(const Dev *D, const State *S, const ui
     }
 }
 
+// The token sampled for logits row j of the step that just ran, from the sample kernel's per-slice results (every
+// rank's with tensor parallel): greedy, or Gumbel-max over the top-k / top-p candidates (or the whole vocabulary). The
+// scheduler's bookkeeping and succ_kernel (successors for CATCHUP graphs) both take it from here.
+__device__ __noinline__ uint32_t sample_row(const Dev *D, const State *S, uint32_t j) {
+    float bv = -INFINITY; uint32_t bt = 0xFFFFFFFFu;
+    const float T = S->lg_temp[j];
+    const uint32_t tkp = S->lg_top_kp[j];
+    if (T > 0.f && top_kp_active(tkp)) {
+        const uint32_t tk_raw = tkp & 0xFFFFu, tp_q16 = tkp >> 16;
+        const uint32_t K = (tk_raw > 0u && tk_raw < GCPU_TOP_K_MAX) ? tk_raw : GCPU_TOP_K_MAX;
+        const float top_p = (tp_q16 > 0u && tp_q16 < 65535u) ? ((float)tp_q16 / 65535.0f) : 1.0f;
+        const uint32_t nsl = D->tp * SAMPLE_SPLIT;
+        uint8_t cur[MAX_TP * SAMPLE_SPLIT];
+        float gv[GCPU_TOP_K_MAX];
+        uint32_t gi[GCPU_TOP_K_MAX];
+        for (uint32_t p = 0; p < nsl; ++p) cur[p] = 0;
+        uint32_t cnt = 0;
+        for (uint32_t m = 0; m < K; ++m) {
+            float mv = -INFINITY; uint32_t mi = 0xFFFFFFFFu, best_p = 0xFFFFFFFFu;
+            for (uint32_t r = 0; r < D->tp; ++r) {
+                for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q) {
+                    const uint32_t p = r * SAMPLE_SPLIT + q;
+                    if (cur[p] >= K) continue;
+                    const size_t off = (size_t)(j * SAMPLE_SPLIT + q) * GCPU_TOP_K_MAX + cur[p];
+                    const float vv = __ldcg(&D->parts->tk_val[r][off]);
+                    const uint32_t vi = __ldcg(&D->parts->tk_idx[r][off]);
+                    if (vi != 0xFFFFFFFFu && is_better(vv, vi, mv, mi)) { mv = vv; mi = vi; best_p = p; }
+                }
+            }
+            if (best_p == 0xFFFFFFFFu) break;
+            gv[cnt] = mv; gi[cnt] = mi; cnt++;
+            cur[best_p]++;
+        }
+        if (cnt > 0) {
+            const float gmax = gv[0], invT = 1.0f / T;
+            float denom = 0.0f;
+            if (tk_raw > 0u) {
+                for (uint32_t m = 0; m < cnt; ++m) denom += expf((gv[m] - gmax) * invT);
+            } else {
+                for (uint32_t r = 0; r < D->tp; ++r)
+                    for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q) {
+                        const float sm = __ldcg(&D->parts->tk_max[r][j * SAMPLE_SPLIT + q]);
+                        const float ss = __ldcg(&D->parts->tk_sum[r][j * SAMPLE_SPLIT + q]);
+                        if (sm > -INFINITY) denom += ss * expf((sm - gmax) * invT);
+                    }
+            }
+            const uint32_t sd = S->lg_seed[j], st = S->lg_step[j];
+            float cum = 0.0f;
+            for (uint32_t m = 0; m < cnt; ++m) {
+                const float x = gv[m] * invT - logf(-logf(uniform01(sd, st, gi[m])));
+                better(bv, bt, x, gi[m]);
+                if (denom > 0.0f) cum += expf((gv[m] - gmax) * invT) / denom;
+                if (top_p < 1.0f && cum >= top_p) break;
+            }
+        }
+    } else {
+        for (uint32_t r = 0; r < D->tp; ++r)
+            for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q)
+                better(bv, bt, __ldcg(&D->parts->val[r][j * SAMPLE_SPLIT + q]), __ldcg(&D->parts->idx[r][j * SAMPLE_SPLIT + q]));
+    }
+    return bt == 0xFFFFFFFFu ? 0u : bt;
+}
+
+// One GPU: sample_row for every logits row of the step that just ran, one warp per row, into S->lg_tok (the scheduler's
+// bookkeeping and succ_kernel read it). The slices' sorted top-K lists are merged by the warp (lane q holds slice q's
+// head), the short sequential tail (softmax denominator, top-p, Gumbel) runs on lane 0 in sample_row's order, so the
+// token is sample_row's. (sample_row on one thread per row cost the scheduler 0.4-0.6 ms per step with top-k / top-p.)
+#define PICK_WARPS 8
+__global__ void __launch_bounds__(32 * PICK_WARPS) pick_kernel(const Dev *__restrict__ D) {
+    State *S = D->st;
+    const uint32_t lane = threadIdx.x & 31, w = threadIdx.x >> 5, j = blockIdx.x * PICK_WARPS + w;
+    if (S->op == OP_NONE || j >= S->nlog || !S->lg_on[j]) return;
+    __shared__ float s_gv[PICK_WARPS][GCPU_TOP_K_MAX];
+    __shared__ uint32_t s_gi[PICK_WARPS][GCPU_TOP_K_MAX];
+    const float T = S->lg_temp[j];
+    const uint32_t tkp = S->lg_top_kp[j];
+    float bv = -INFINITY; uint32_t bt = 0xFFFFFFFFu;
+    if (T > 0.f && top_kp_active(tkp)) {
+        const uint32_t tk_raw = tkp & 0xFFFFu, tp_q16 = tkp >> 16;
+        const uint32_t K = (tk_raw > 0u && tk_raw < GCPU_TOP_K_MAX) ? tk_raw : GCPU_TOP_K_MAX;
+        const float top_p = (tp_q16 > 0u && tp_q16 < 65535u) ? ((float)tp_q16 / 65535.0f) : 1.0f;
+        uint32_t cur = 0, cnt = 0;
+        for (uint32_t m = 0; m < K; ++m) {
+            float v = -INFINITY; uint32_t vi = 0xFFFFFFFFu;
+            if (lane < SAMPLE_SPLIT && cur < K) {
+                const size_t off = (size_t)(j * SAMPLE_SPLIT + lane) * GCPU_TOP_K_MAX + cur;
+                v = __ldcg(&D->parts->tk_val[0][off]); vi = __ldcg(&D->parts->tk_idx[0][off]);
+            }
+            float mv = v; uint32_t mi = vi, ml = lane;
+            for (int o = 16; o; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, mv, o);
+                const uint32_t oi = __shfl_xor_sync(0xffffffffu, mi, o), ol = __shfl_xor_sync(0xffffffffu, ml, o);
+                if (oi != 0xFFFFFFFFu && (mi == 0xFFFFFFFFu || is_better(ov, oi, mv, mi))) { mv = ov; mi = oi; ml = ol; }
+            }
+            if (mi == 0xFFFFFFFFu) break;
+            if (lane == 0) { s_gv[w][cnt] = mv; s_gi[w][cnt] = mi; }
+            ++cnt;
+            if (lane == ml) ++cur;
+        }
+        __syncwarp();
+        if (lane == 0 && cnt > 0) {
+            const float *gv = s_gv[w]; const uint32_t *gi = s_gi[w];
+            const float gmax = gv[0], invT = 1.0f / T;
+            float denom = 0.0f;
+            if (tk_raw > 0u) {
+                for (uint32_t m = 0; m < cnt; ++m) denom += expf((gv[m] - gmax) * invT);
+            } else {
+                for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q) {
+                    const float sm = __ldcg(&D->parts->tk_max[0][j * SAMPLE_SPLIT + q]);
+                    const float ss = __ldcg(&D->parts->tk_sum[0][j * SAMPLE_SPLIT + q]);
+                    if (sm > -INFINITY) denom += ss * expf((sm - gmax) * invT);
+                }
+            }
+            const uint32_t sd = S->lg_seed[j], st = S->lg_step[j];
+            float cum = 0.0f;
+            for (uint32_t m = 0; m < cnt; ++m) {
+                const float x = gv[m] * invT - logf(-logf(uniform01(sd, st, gi[m])));
+                better(bv, bt, x, gi[m]);
+                if (denom > 0.0f) cum += expf((gv[m] - gmax) * invT) / denom;
+                if (top_p < 1.0f && cum >= top_p) break;
+            }
+        }
+    } else {
+        if (lane < SAMPLE_SPLIT) {
+            bv = __ldcg(&D->parts->val[0][j * SAMPLE_SPLIT + lane]); bt = __ldcg(&D->parts->idx[0][j * SAMPLE_SPLIT + lane]);
+        }
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const uint32_t oi = __shfl_xor_sync(0xffffffffu, bt, o);
+            better(bv, bt, ov, oi);
+        }
+    }
+    if (lane == 0) S->lg_tok[j] = bt == 0xFFFFFFFFu ? 0u : bt;
+}
+
 // ------------------------------------------------------------------------------------------------
 // scheduler (one block). Thread 0 makes the decisions from shared-memory copies; per-row and per-block work
 // (bookkeeping, token publishing, cache lookups, KV block moves, input-buffer writes) runs on all threads.
@@ -961,63 +1140,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 const uint32_t L0 = sl.len;
                 for (uint32_t i = 0; i <= nd; ++i) {
                     const uint32_t j = S->row_lg[tid] + i;
-                    float bv = -INFINITY; uint32_t bt = 0xFFFFFFFFu;
-                    const float T = S->lg_temp[j];
-                    const uint32_t tkp = S->lg_top_kp[j];
-                    if (T > 0.f && top_kp_active(tkp)) {
-                        const uint32_t tk_raw = tkp & 0xFFFFu, tp_q16 = tkp >> 16;
-                        const uint32_t K = (tk_raw > 0u && tk_raw < GCPU_TOP_K_MAX) ? tk_raw : GCPU_TOP_K_MAX;
-                        const float top_p = (tp_q16 > 0u && tp_q16 < 65535u) ? ((float)tp_q16 / 65535.0f) : 1.0f;
-                        const uint32_t nsl = D->tp * SAMPLE_SPLIT;
-                        uint8_t cur[MAX_TP * SAMPLE_SPLIT];
-                        float gv[GCPU_TOP_K_MAX];
-                        uint32_t gi[GCPU_TOP_K_MAX];
-                        for (uint32_t p = 0; p < nsl; ++p) cur[p] = 0;
-                        uint32_t cnt = 0;
-                        for (uint32_t m = 0; m < K; ++m) {
-                            float mv = -INFINITY; uint32_t mi = 0xFFFFFFFFu, best_p = 0xFFFFFFFFu;
-                            for (uint32_t r = 0; r < D->tp; ++r) {
-                                for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q) {
-                                    const uint32_t p = r * SAMPLE_SPLIT + q;
-                                    if (cur[p] >= K) continue;
-                                    const size_t off = (size_t)(j * SAMPLE_SPLIT + q) * GCPU_TOP_K_MAX + cur[p];
-                                    const float vv = __ldcg(&D->parts->tk_val[r][off]);
-                                    const uint32_t vi = __ldcg(&D->parts->tk_idx[r][off]);
-                                    if (vi != 0xFFFFFFFFu && is_better(vv, vi, mv, mi)) { mv = vv; mi = vi; best_p = p; }
-                                }
-                            }
-                            if (best_p == 0xFFFFFFFFu) break;
-                            gv[cnt] = mv; gi[cnt] = mi; cnt++;
-                            cur[best_p]++;
-                        }
-                        if (cnt > 0) {
-                            const float gmax = gv[0], invT = 1.0f / T;
-                            float denom = 0.0f;
-                            if (tk_raw > 0u) {
-                                for (uint32_t m = 0; m < cnt; ++m) denom += expf((gv[m] - gmax) * invT);
-                            } else {
-                                for (uint32_t r = 0; r < D->tp; ++r)
-                                    for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q) {
-                                        const float sm = __ldcg(&D->parts->tk_max[r][j * SAMPLE_SPLIT + q]);
-                                        const float ss = __ldcg(&D->parts->tk_sum[r][j * SAMPLE_SPLIT + q]);
-                                        if (sm > -INFINITY) denom += ss * expf((sm - gmax) * invT);
-                                    }
-                            }
-                            const uint32_t sd = S->lg_seed[j], st = S->lg_step[j];
-                            float cum = 0.0f;
-                            for (uint32_t m = 0; m < cnt; ++m) {
-                                const float x = gv[m] * invT - logf(-logf(uniform01(sd, st, gi[m])));
-                                better(bv, bt, x, gi[m]);
-                                if (denom > 0.0f) cum += expf((gv[m] - gmax) * invT) / denom;
-                                if (top_p < 1.0f && cum >= top_p) break;
-                            }
-                        }
-                    } else {
-                        for (uint32_t r = 0; r < D->tp; ++r)
-                            for (uint32_t q = 0; q < SAMPLE_SPLIT; ++q)
-                                better(bv, bt, __ldcg(&D->parts->val[r][j * SAMPLE_SPLIT + q]), __ldcg(&D->parts->idx[r][j * SAMPLE_SPLIT + q]));
-                    }
-                    const uint32_t tok = bt == 0xFFFFFFFFu ? 0u : bt;
+                    const uint32_t tok = D->tp <= 1 ? S->lg_tok[j] : sample_row(D, S, j);
                     const uint32_t draft = i < nd ? D->hist[(size_t)s * L + L0 + i] : 0u;
                     D->hist[(size_t)s * L + sl.len] = tok;         // len < max_model_len: max_new is clamped
                     sl.len++;
@@ -1767,6 +1890,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                                uint32_t g = 0;
                                while (D->dr_size[g] < ndec) ++g;
                                t_ver += (uint64_t)(cap - skip0) * S->gt_dr[g];
+                               if (D->cu_after && D->cu_of[D->ver_graph[k]] != NONE32) t_ver += S->gt[D->cu_of[D->ver_graph[k]]];
                            }
                            const float rate = D->plan && t_ver ? e_ver / (float)t_ver : e_ver;
                            if (rate > best || (best_cap < 0 && S->declined >= 16) || D->spec_force) {
@@ -1787,6 +1911,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                                uint32_t g = 0;
                                while (D->dr_size[g] < ndec) ++g;
                                t_ver += (uint64_t)(cap - skip0) * S->gt_dr[g];
+                               if (D->cu_after && D->cu_of[D->ver_graph[k]] != NONE32) t_ver += S->gt[D->cu_of[D->ver_graph[k]]];
                            }
                            const float rate = D->plan && t_ver ? e_ver / (float)t_ver : e_ver;
                            if (rate > best || (best_cap < 0 && S->declined >= 16)) {
@@ -1872,7 +1997,8 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 cudaGraphSetConditional(D->sel.dr[j], s_op != OP_NONE && j < S->dk_run ? S->dbi : D->n_dr);
     } else {
     for (uint32_t g = tid; g < D->b.n_graphs; g += blockDim.x)      // (draft graphs have no node here: no handle)
-        if (D->b.graph_kind[g] != GCPU_GRAPH_DRAFT) cudaGraphSetConditional(D->if_h[g], (int)g == s_graph ? 1u : 0u);
+        if (D->b.graph_kind[g] != GCPU_GRAPH_DRAFT && D->b.graph_kind[g] != GCPU_GRAPH_CATCHUP)
+            cudaGraphSetConditional(D->if_h[g], (int)g == s_graph ? 1u : 0u);
     if (D->spec_method == GCPU_SPEC_EAGLE)                      // draft replay j of bucket g
         for (uint32_t q = tid; q < D->spec_k * D->n_dr; q += blockDim.x) {
             const uint32_t j = q / D->n_dr, g = q % D->n_dr;
@@ -1896,7 +2022,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             if (r < n) { s_rs[r] = S->rows[r]; s_p0[r] = S->row_p0[r]; s_nb[r] = D->slots[S->rows[r]].nblocks; }
         }
         __syncthreads();
-        if (tid == 0 && b.cu_tok) {                            // this step's draft-head pass can give first drafts
+        if (tid == 0 && b.cu_tok && !D->cu_after) {            // this step's draft-head pass can give first drafts
             uint32_t g = s_op == OP_VERIFY || s_op == OP_DECODE ? 1u : 0u;
             for (uint32_t r = 0; g && r < n; ++r) g = S->row_sample[r] && D->slots[s_rs[r]].temperature == 0.f;
             S->cu_this = g; *b.cu_greedy = g;
@@ -2250,7 +2376,8 @@ __global__ void __launch_bounds__(FOLLOW_THREADS) follow_kernel(const FDev *__re
                 cudaGraphSetConditional(D->sel.dr[j], s_dbs && j < s_dkr ? s_dbi : D->n_dr);
     } else {
     for (uint32_t g = tid; g < b.n_graphs; g += blockDim.x)
-        if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) cudaGraphSetConditional(D->if_h[g], s_op != OP_NONE && g == s_graph ? 1u : 0u);
+        if (b.graph_kind[g] != GCPU_GRAPH_DRAFT && b.graph_kind[g] != GCPU_GRAPH_CATCHUP)
+            cudaGraphSetConditional(D->if_h[g], s_op != OP_NONE && g == s_graph ? 1u : 0u);
     for (uint32_t q = tid; q < b.spec_k * D->n_dr; q += blockDim.x) {
         const uint32_t j = q / D->n_dr, g = q % D->n_dr;
         cudaGraphSetConditional(D->dr_h[j][g], s_dbs && g == s_dbi && j < s_dkr ? 1u : 0u);
@@ -2259,6 +2386,36 @@ __global__ void __launch_bounds__(FOLLOW_THREADS) follow_kernel(const FDev *__re
     if (tid == 0) {
         cudaGraphSetConditional(D->loop_h, s_stop ? 0u : 1u);
         if (s_op != OP_NONE) F->steps++;
+    }
+}
+
+// MTP with CATCHUP graphs, right after the sample kernel: every token of the DECODE / VERIFY step that just ran gets its
+// successor in c_ids (the token sampled at its position, or for a row that was not sampled the next prompt token), and
+// the catch-up switch is set to that step's CATCHUP graph, which runs the draft head over the step's tokens while their
+// inputs are still in place (the scheduler writes the next step's after it). The sampled successor is the accepted
+// draft where drafts were accepted and the row's next token after its last valid position, so the head's outputs there
+// are the next step's first drafts, for greedy and sampled rows alike. Idle iterations leave everything as it is.
+__global__ void succ_kernel(const Dev *__restrict__ D) {
+    State *S = D->st;
+    if (S->op == OP_NONE) {
+        if (threadIdx.x == 0) cudaGraphSetConditional(D->sel.cu_h, D->sel.cu_n);
+        return;
+    }
+    const bool on = (S->op == OP_VERIFY || S->op == OP_DECODE) && S->graph < D->b.n_graphs && D->cu_of[S->graph] != NONE32;
+    if (threadIdx.x == 0) {
+        cudaGraphSetConditional(D->sel.cu_h, on ? D->sel.cu_br[D->cu_of[S->graph]] : D->sel.cu_n);
+        S->cu_this = on ? 1u : 0u;
+    }
+    if (!on) return;
+    const uint32_t L = D->b.max_model_len, n = S->nrows;
+    for (uint32_t t = threadIdx.x; t < S->ntok; t += blockDim.x) {
+        uint32_t lo = 0, hi = n - 1;                           // row of token t: last r with row_qs[r] <= t
+        while (lo < hi) { const uint32_t mid = (lo + hi + 1) >> 1; if (S->row_qs[mid] <= t) lo = mid; else hi = mid - 1; }
+        const uint32_t i = t - S->row_qs[lo], p = S->row_p0[lo] + i;
+        uint32_t tok = 0;
+        if (S->row_sample[lo] && i <= S->row_d[lo]) tok = D->tp <= 1 ? S->lg_tok[S->row_lg[lo] + i] : sample_row(D, S, S->row_lg[lo] + i);
+        else if (p + 1 < L) tok = D->hist[(size_t)S->rows[lo] * L + p + 1];
+        D->b.c_ids[t] = tok;
     }
 }
 
@@ -2351,7 +2508,11 @@ static bool want_switch(uint32_t tp) {
 // with EAGLE-style drafts, one switch per draft round.
 static int prep_switch(cudaGraph_t body, const GcpuBoot &b, uint32_t n_draft_rounds, GraphSel &sel) {
     sel.on = 1; sel.n = 0;
-    for (uint32_t g = 0; g < b.n_graphs; ++g) sel.br[g] = b.graph_kind[g] != GCPU_GRAPH_DRAFT ? sel.n++ : UINT32_MAX;
+    for (uint32_t g = 0; g < b.n_graphs; ++g)
+        sel.br[g] = b.graph_kind[g] != GCPU_GRAPH_DRAFT && b.graph_kind[g] != GCPU_GRAPH_CATCHUP ? sel.n++ : UINT32_MAX;
+    sel.cu_n = 0;
+    for (uint32_t g = 0; g < b.n_graphs; ++g) sel.cu_br[g] = b.graph_kind[g] == GCPU_GRAPH_CATCHUP ? sel.cu_n++ : UINT32_MAX;
+    if (sel.cu_n) TRY(cudaGraphConditionalHandleCreate(&sel.cu_h, body, 0, 0));
     for (uint32_t g = 0; g < b.n_graphs; ++g) if (sel.br[g] == UINT32_MAX) sel.br[g] = sel.n;   // no branch
     TRY(cudaGraphConditionalHandleCreate(&sel.h, body, 0, 0));
     for (uint32_t j = 0; j < n_draft_rounds; ++j) TRY(cudaGraphConditionalHandleCreate(&sel.dr[j], body, 0, 0));
@@ -2365,9 +2526,22 @@ static int add_step_switch(cudaGraph_t body, const GcpuBoot &b, const cudaGraphN
     ip.conditional.handle = sel.h; ip.conditional.type = cudaGraphCondTypeSwitch; ip.conditional.size = sel.n;
     TRY(GCPU_GRAPH_ADD_NODE(out, body, deps, ndeps, &ip));
     for (uint32_t g = 0; g < b.n_graphs; ++g) {
-        if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;
+        if (b.graph_kind[g] == GCPU_GRAPH_DRAFT || b.graph_kind[g] == GCPU_GRAPH_CATCHUP) continue;
         cudaGraphNode_t child;
         TRY(cudaGraphAddChildGraphNode(&child, ip.conditional.phGraph_out[sel.br[g]], nullptr, 0, (cudaGraph_t)b.graphs[g]));
+    }
+    return 0;
+}
+// The catch-up switch after deps: branch sel.cu_br[g] runs CATCHUP graph g.
+static int add_catchup_switch(cudaGraph_t body, const GcpuBoot &b, const cudaGraphNode_t *deps, size_t ndeps,
+                              const GraphSel &sel, cudaGraphNode_t *out) {
+    cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
+    ip.conditional.handle = sel.cu_h; ip.conditional.type = cudaGraphCondTypeSwitch; ip.conditional.size = sel.cu_n;
+    TRY(GCPU_GRAPH_ADD_NODE(out, body, deps, ndeps, &ip));
+    for (uint32_t g = 0; g < b.n_graphs; ++g) {
+        if (b.graph_kind[g] != GCPU_GRAPH_CATCHUP) continue;
+        cudaGraphNode_t child;
+        TRY(cudaGraphAddChildGraphNode(&child, ip.conditional.phGraph_out[sel.cu_br[g]], nullptr, 0, (cudaGraph_t)b.graphs[g]));
     }
     return 0;
 }
@@ -2390,6 +2564,8 @@ static int add_draft_switch_chain(cudaGraph_t body, const GcpuBoot &b, const uin
 static int add_step_switch(cudaGraph_t, const GcpuBoot &, const cudaGraphNode_t *, size_t, const GraphSel &, cudaGraphNode_t *) {
     return -1;
 }
+static int add_catchup_switch(cudaGraph_t, const GcpuBoot &, const cudaGraphNode_t *, size_t, const GraphSel &,
+                              cudaGraphNode_t *) { return -1; }
 static int add_draft_switch_chain(cudaGraph_t, const GcpuBoot &, const uint32_t *, uint32_t, const GraphSel &,
                                   std::vector<cudaGraphNode_t> &) { return -1; }
 #endif
@@ -2660,8 +2836,8 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
             CHECK(b.graph_size[g] >= 1 && b.graph_size[g] <= b.max_tokens && P >= 1 && P <= b.max_rows &&
                   P <= b.max_logits && b.graph_size[g] % P == 0, "bad prefill graph");
             (b.graph_kind[g] == GCPU_GRAPH_PREFILL_FRESH ? pfv : pcv).push_back({b.graph_size[g] / P, g});
-        } else if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) {
-            // classified by classify_drafts
+        } else if (b.graph_kind[g] == GCPU_GRAPH_DRAFT || b.graph_kind[g] == GCPU_GRAPH_CATCHUP) {
+            // classified by classify_drafts / below
         } else if (b.graph_kind[g] == GCPU_GRAPH_VERIFY) {
             CHECK(b.graph_size[g] >= 1 && b.graph_size[g] <= b.max_tokens && b.graph_size[g] <= b.max_logits, "verify graph too large");
             CHECK(b.graph_rows[g] >= 1 && b.graph_rows[g] <= b.max_rows && b.graph_rows[g] <= b.graph_size[g], "verify graph rows out of range");
@@ -2669,6 +2845,16 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
         } else CHECK(false, "unknown graph kind");
     }
     CHECK(!dec.empty(), "need at least one decode graph");
+    for (uint32_t g = 0; g < GCPU_MAX_GRAPHS; ++g) d.cu_of[g] = NONE32;
+    for (uint32_t g = 0; g < b.n_graphs; ++g) {                 // CATCHUP graph -> the DECODE / VERIFY graph it follows
+        if (b.graph_kind[g] != GCPU_GRAPH_CATCHUP) continue;
+        uint32_t g0 = NONE32;
+        for (uint32_t h = 0; h < b.n_graphs; ++h)
+            if ((b.graph_kind[h] == GCPU_GRAPH_DECODE || b.graph_kind[h] == GCPU_GRAPH_VERIFY) &&
+                b.graph_size[h] == b.graph_size[g] && b.graph_rows[h] == b.graph_rows[g]) g0 = h;
+        CHECK(g0 != NONE32 && d.cu_of[g0] == NONE32, "CATCHUP graph without its DECODE / VERIFY graph");
+        d.cu_of[g0] = g;
+    }
     d.hybrid = b.hybrid ? 1u : 0u;
     if (d.hybrid) {
         d.spec_states = hybrid_layout(d.b);
@@ -2889,10 +3075,17 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     if (sw) { const int rc = prep_switch(body, b, eagle ? b.spec_k : 0u, d.sel); if (rc) return rc; }
     else {
     for (uint32_t g = 0; g < b.n_graphs; ++g)   // a handle without a node makes cudaGraphInstantiate fail
-        if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) TRY(cudaGraphConditionalHandleCreate(&d.if_h[g], body, 0, 0));
+        if (b.graph_kind[g] != GCPU_GRAPH_DRAFT && b.graph_kind[g] != GCPU_GRAPH_CATCHUP)
+            TRY(cudaGraphConditionalHandleCreate(&d.if_h[g], body, 0, 0));
     if (eagle)
         for (uint32_t j = 0; j < b.spec_k; ++j)
             for (uint32_t g = 0; g < d.n_dr; ++g) TRY(cudaGraphConditionalHandleCreate(&d.dr_h[j][g], body, 0, 0));
+    }
+    {
+        uint32_t ncu = 0;
+        for (uint32_t g = 0; g < b.n_graphs; ++g) ncu += d.cu_of[g] != NONE32;
+        CHECK(!ncu || (sw && eagle && b.c_ids), "CATCHUP graphs need the SWITCH loop, MTP drafts and c_ids");
+        d.cu_after = ncu ? 1u : 0u;
     }
     TRY(cudaMalloc(&E->d_dev, sizeof(Dev)));
     TRY(cudaMemcpy(E->d_dev, &d, sizeof d, cudaMemcpyHostToDevice));
@@ -2900,8 +3093,20 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     cudaKernelNodeParams kp = {};
     kp.func = (void *)sample_kernel; kp.gridDim = dim3(b.max_logits * SAMPLE_SPLIT); kp.blockDim = dim3(SAMPLE_THREADS); kp.kernelParams = args;
     cudaGraphNode_t sn; TRY(cudaGraphAddKernelNode(&sn, body, nullptr, 0, &kp));
+    cudaGraphNode_t pre = sn;                                   // the scheduler waits for this node
+    if (b.tp_size <= 1) {                                       // sample -> pick (the tokens of every logits row)
+        kp.func = (void *)pick_kernel; kp.gridDim = dim3((b.max_logits + PICK_WARPS - 1) / PICK_WARPS);
+        kp.blockDim = dim3(32 * PICK_WARPS);
+        cudaGraphNode_t pn; TRY(cudaGraphAddKernelNode(&pn, body, &sn, 1, &kp));
+        sn = pn; pre = pn;
+    }
+    if (d.cu_after) {                                           // sample -> successors -> CATCHUP graph -> sched
+        kp.func = (void *)succ_kernel; kp.gridDim = dim3(1); kp.blockDim = dim3(256);
+        cudaGraphNode_t un; TRY(cudaGraphAddKernelNode(&un, body, &sn, 1, &kp));
+        const int rc = add_catchup_switch(body, b, &un, 1, d.sel, &pre); if (rc) return rc;
+    }
     kp.func = (void *)sched_kernel; kp.gridDim = dim3(1); kp.blockDim = dim3(SCHED_THREADS);
-    cudaGraphNode_t cn; TRY(cudaGraphAddKernelNode(&cn, body, &sn, 1, &kp));
+    cudaGraphNode_t cn; TRY(cudaGraphAddKernelNode(&cn, body, &pre, 1, &kp));
     if (d.n_ck) {                                               // prompt cache: sched -> saves -> restores -> step
         static uint32_t ph0 = 0, ph1 = 1;
         void *ca0[] = {&E->d_dev, &ph0}, *ca1[] = {&E->d_dev, &ph1};
@@ -2923,7 +3128,7 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     if (sw) { cudaGraphNode_t sn_; const int rc = add_step_switch(body, b, &before, 1, d.sel, &sn_); if (rc) return rc; }
     else
     for (uint32_t g = 0; g < b.n_graphs; ++g) {
-        if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;      // draft graphs run only in the replay chain
+        if (b.graph_kind[g] == GCPU_GRAPH_DRAFT || b.graph_kind[g] == GCPU_GRAPH_CATCHUP) continue;   // not steps
         cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
         ip.conditional.handle = d.if_h[g]; ip.conditional.type = cudaGraphCondTypeIf; ip.conditional.size = 1;
         cudaGraphNode_t in; TRY(GCPU_GRAPH_ADD_NODE(&in, body, &before, 1, &ip));
@@ -3094,7 +3299,8 @@ extern "C" int gcpu_follower_create(const GcpuBoot *bp, const void *plan_handle,
     if (sw) { const int rc = prep_switch(body, b, eagle ? b.spec_k : 0u, f.sel); if (rc) return rc; }
     else {
     for (uint32_t g = 0; g < b.n_graphs; ++g)
-        if (b.graph_kind[g] != GCPU_GRAPH_DRAFT) TRY(cudaGraphConditionalHandleCreate(&f.if_h[g], body, 0, 0));
+        if (b.graph_kind[g] != GCPU_GRAPH_DRAFT && b.graph_kind[g] != GCPU_GRAPH_CATCHUP)
+            TRY(cudaGraphConditionalHandleCreate(&f.if_h[g], body, 0, 0));
     for (uint32_t j = 0; j < (eagle ? b.spec_k : 0u); ++j)
         for (uint32_t g = 0; g < f.n_dr; ++g) TRY(cudaGraphConditionalHandleCreate(&f.dr_h[j][g], body, 0, 0));
     }
@@ -3114,7 +3320,7 @@ extern "C" int gcpu_follower_create(const GcpuBoot *bp, const void *plan_handle,
     std::vector<cudaGraphNode_t> ifs;
     if (sw) { cudaGraphNode_t sn_; const int rc = add_step_switch(body, b, &fn, 1, f.sel, &sn_); if (rc) return rc; ifs.push_back(sn_); }
     for (uint32_t g = 0; g < (sw ? 0u : b.n_graphs); ++g) {
-        if (b.graph_kind[g] == GCPU_GRAPH_DRAFT) continue;
+        if (b.graph_kind[g] == GCPU_GRAPH_DRAFT || b.graph_kind[g] == GCPU_GRAPH_CATCHUP) continue;
         cudaGraphNodeParams ip = {}; ip.type = cudaGraphNodeTypeConditional;
         ip.conditional.handle = f.if_h[g]; ip.conditional.type = cudaGraphCondTypeIf; ip.conditional.size = 1;
         cudaGraphNode_t in; TRY(GCPU_GRAPH_ADD_NODE(&in, body, &fn, 1, &ip));
