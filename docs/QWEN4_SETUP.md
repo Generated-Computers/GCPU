@@ -16,19 +16,20 @@ export VLLM_USE_FLASHINFER_SAMPLER=0
 
 ## 2. The model
 
-Download the FP8 checkpoint (60 GB) and make the view vLLM 0.32 can load. vLLM 0.32 has the model code under the name
-`qwen4_exp`; the view renames four config fields and symlinks everything else:
+```
+./gcpu pull Qwen/Qwen4-35B-A3B-FP8      # 60 GB into ~/.gcpu/models (--dir DIR: elsewhere)
+```
 
-```
-hf download Qwen/Qwen4-35B-A3B-FP8
-python scripts/make_qwen4_view.py ~/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/<rev> ~/qwen4-fp8-view
-```
+vLLM 0.32 has the model code under the name `qwen4_exp`; `gcpu pull` renames the four config fields on the way
+(the original stays as `config.orig.json`). See [MODELS.md](MODELS.md). The older way still works: `hf download
+Qwen/Qwen4-35B-A3B-FP8`, then `python scripts/make_qwen4_view.py <snapshot dir> ~/qwen4-fp8-view`, a folder of symlinks
+with the renamed config.
 
 ## 3. Build
 
 ```
 make                                  # engine, RDMA server and client, agentd, host test libraries (ARCH=sm_80)
-make tokenizer MODEL=~/qwen4-fp8-view # GPU tokenizer tables (sandbox/data/qwen4.sbxt)
+make tokenizer MODEL=~/.gcpu/models/Qwen--Qwen4-35B-A3B-FP8   # GPU tokenizer tables (the server also builds them once)
 make test                             # CPU tests
 ```
 
@@ -37,7 +38,8 @@ Other GPUs: `make ARCH=sm_90` (H100) or `sm_89`, `sm_86`, `sm_100`. Only A100 wa
 ## 4. Run
 
 ```
-python sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --port 8811 --agents 8
+./gcpu run Qwen/Qwen4-35B-A3B-FP8 --gpu 0 --port 8811 --agents 8
+# or: python sandbox/py/frontend/gcpu_serve.py --model ~/qwen4-fp8-view --gpu 0 --port 8811 --agents 8
 python sandbox/py/gcpu_console.py         # or open http://127.0.0.1:8811/console
 ```
 
