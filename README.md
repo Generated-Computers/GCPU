@@ -188,6 +188,8 @@ with GcpuSandbox("http://127.0.0.1:8820", api_key="sk-acme", encrypted=True) as 
 ./gcpu pull meta-llama/Llama-3.1-8B-Instruct --dir /big/disk/llama   # download into a folder you choose
 ./gcpu config set models_dir /big/disk/models   # or move the default folder for all models
 ./gcpu run Qwen3-8B --gpu 1 --gpu-mem 0.9 --save   # any server option; --save remembers it for this model
+./gcpu run Qwen3-8B --gpu auto -d               # on an idle GPU, in the background
+./gcpu chat Qwen3-8B "Hello"                    # ask it (tokens/s shown); gcpu ps / logs / stop
 ./gcpu models                                   # what you have; gcpu rm / gcpu info / gcpu doctor
 ```
 

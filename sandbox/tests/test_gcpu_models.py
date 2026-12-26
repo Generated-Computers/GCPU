@@ -63,6 +63,42 @@ class SelectFiles(unittest.TestCase):
         self.assertEqual(len(gm.select_files(files)), 5)
 
 
+class Choose(unittest.TestCase):
+    def test_include_exclude_all(self):
+        files = [("config.json", 1), ("model.safetensors", 5), ("README.md", 1), ("original/w.pth", 5), ("x.onnx", 5)]
+        self.assertEqual(gm.choose_files(files, include=["original/*"]), ["README.md", "config.json", "model.safetensors",
+                                                                          "original/w.pth"])
+        self.assertEqual(gm.choose_files(files, exclude=["*.md"]), ["config.json", "model.safetensors"])
+        self.assertEqual(gm.choose_files(files, all_files=True, exclude=["*.onnx"]),
+                         ["README.md", "config.json", "model.safetensors", "original/w.pth"])
+
+    def test_generative(self):
+        for a in ("Qwen3ForCausalLM", "Qwen2_5_VLForConditionalGeneration", "GPT2LMHeadModel", "GptOssForCausalLM"):
+            self.assertTrue(gm.generative(a), a)
+        for a in ("BertModel", "Qwen3ForSequenceClassification", "VoyageQwen3BidirectionalEmbedModel", "LlamaForRewardModel"):
+            self.assertFalse(gm.generative(a), a)
+
+
+class Context(unittest.TestCase):
+    def test_default_max_model_len(self):
+        sys.path.insert(0, os.path.join(ROOT, "sandbox", "py"))
+        import model_tok
+        with tempfile.TemporaryDirectory() as d:
+            for cfg, want in (({"max_position_embeddings": 8192}, 8192), ({"max_position_embeddings": 131072}, 32768),
+                              ({"text_config": {"max_position_embeddings": 4096}}, 4096), ({}, 32768)):
+                wjson(cfg, os.path.join(d, "config.json"))
+                self.assertEqual(model_tok.default_max_model_len(d), want, cfg)
+
+    def test_default_buckets(self):
+        sys.path.insert(0, os.path.join(ROOT, "sandbox", "py", "frontend"))
+        src = open(os.path.join(ROOT, "sandbox", "py", "frontend", "gcpu_serve.py")).read()
+        ns = {}
+        exec(src[src.index("def default_buckets"):src.index("def boot_args")], ns)
+        self.assertEqual(ns["default_buckets"](12), "1,2,4,8,16")
+        self.assertEqual(ns["default_buckets"](32), "1,2,4,8,16,32")
+        self.assertEqual(ns["default_buckets"](500), "1,2,4,8,16,32,64")
+
+
 class Configs(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -88,6 +124,7 @@ class Configs(unittest.TestCase):
     def test_serve_args(self):
         self.assertEqual(gm.serve_args({"gpu": "1", "gpu_mem": 0.9, "thinking": True, "keep_work": False}),
                          ["--gpu", "1", "--gpu-mem", "0.9", "--thinking"])
+        self.assertEqual(gm.serve_args({"boot_extra": "--batch-invariant"}), ["--boot-extra=--batch-invariant"])
         with self.assertRaises(SystemExit):
             gm.serve_args({"no_such_option": 1})
 
@@ -143,6 +180,14 @@ class Renames(unittest.TestCase):
             self.assertIn("qwen4_exp", gm.apply_fixups(d))                         # again after a re-download: same
             self.assertIsNone(gm.fixed_config({"model_type": "qwen3"})[1] or None)
 
+    def test_mixed_attention(self):
+        both = {"model_type": "gpt_oss", "layer_types": ["sliding_attention", "full_attention"]}
+        self.assertTrue(gm.mixed_attention(both))
+        self.assertFalse(gm.describe(dict(both, architectures=["GptOssForCausalLM"]), {"GptOssForCausalLM"})["supported"])
+        self.assertFalse(gm.mixed_attention({"text_config": {"layer_types": ["linear_attention", "full_attention"]}}))
+        self.assertTrue(gm.mixed_attention({"model_type": "gemma3", "text_config": {"model_type": "gemma3_text"}}))
+        self.assertFalse(gm.mixed_attention({"model_type": "mistral", "sliding_window": None}))
+
     def test_describe(self):
         d = gm.describe({"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "torch_dtype": "bfloat16"},
                         {"Qwen3ForCausalLM"})
@@ -162,6 +207,11 @@ class Cli(unittest.TestCase):
         spec.loader.exec_module(cli)
         self.assertEqual(cli.parse_serve_opts(["--gpu", "2", "--gpu-mem=0.9", "--thinking", "--unknown", "x"]),
                          {"gpu": "2", "gpu_mem": 0.9, "thinking": True})
+        self.assertEqual(cli.drop_opts(["--gpu", "2", "--no-freeze", "--gpu-mem=0.9", "--thinking", "--x", "y"],
+                                       {"gpu", "gpu_mem", "thinking"}), ["--no-freeze", "--x", "y"])
+        self.assertEqual(cli.parse_env(["A=1", "B_2=x=y"]), {"A": "1", "B_2": "x=y"})
+        with self.assertRaises(SystemExit):
+            cli.parse_env(["1BAD=2"])
 
     def test_config_and_dry_run_end_to_end(self):
         with tempfile.TemporaryDirectory() as h:
@@ -172,13 +222,19 @@ class Cli(unittest.TestCase):
             m = os.path.join(h, "model")
             os.makedirs(m)
             wjson({"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"}, os.path.join(m, "config.json"))
-            r = run("run", m, "--port", "8890", "--save", "--dry-run")
+            r = run("run", m, "--port", "8890", "--save", "--dry-run", "--force")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("--gpu 3", r.stdout)
             self.assertIn("--port 8890", r.stdout)
-            r = run("run", m, "--dry-run", "--port", "8891")                       # the command line wins over --save
+            r = run("run", m, "--dry-run", "--port", "8891", "--force")            # the command line wins over --save
             self.assertIn("--port 8891", r.stdout)
             self.assertNotIn("8890", r.stdout)
+            self.assertEqual(r.stdout.count("--port"), 1)
+            self.assertEqual(run("config", "set", "defaults.env.MY_VAR", "7").returncode, 0)
+            r = run("run", m, "--dry-run", "--force", "--env", "OTHER=1")
+            self.assertIn("[MY_VAR=7]", r.stdout)
+            self.assertIn("[OTHER=1]", r.stdout)
+            self.assertNotEqual(run("config", "set", "defaults.env.1x", "7").returncode, 0)
 
 
 if __name__ == "__main__":

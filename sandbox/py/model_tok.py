@@ -72,6 +72,23 @@ def adapter_for_type(mtype):
     return "vllm32" if str(mtype).startswith(("qwen3_5", "qwen4")) else "vllm"
 
 
+def model_context(model):
+    """The context length the model was made for (config.json), or None if it does not say."""
+    c = _json(os.path.join(model_dir(model), "config.json"))
+    c = c.get("text_config") or c
+    for k in ("max_position_embeddings", "n_positions", "max_seq_len", "seq_length", "max_sequence_length", "n_ctx"):
+        v = c.get(k)
+        if isinstance(v, (int, float)) and v > 0:
+            return int(v)
+    return None
+
+
+def default_max_model_len(model, cap=32768):
+    """32768, or the model's own context length if smaller (vLLM refuses a longer one)."""
+    ctx = model_context(model)
+    return min(cap, ctx) if ctx else cap
+
+
 def adapter_for(model):
     """gcpu_core adapter for a model directory (see adapter_for_type)."""
     return adapter_for_type(model_type(model))

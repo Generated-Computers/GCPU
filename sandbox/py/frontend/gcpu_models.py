@@ -23,8 +23,10 @@ SERVE_KEYS = {
     "decode_buckets": str, "gpu_mem": float, "adapter": str, "api_keys": str, "spec_mtp": int, "boot_extra": str,
     "served_model_name": str, "thinking": bool, "default_max_tokens": int, "sampling_defaults": str, "profile": str,
     "agent_max_new": int, "encoder": str, "log_dir": str, "work_dir": str, "keep_work": bool, "allow_host_jail": bool,
-    "python": str, "py_cubin": str,
+    "python": str, "py_cubin": str, "host": str, "allow_no_auth": bool, "trust_remote_code": bool,
 }
+# not a server flag: environment variables for the server ({"VLLM_...": "1"}), in defaults or a model's settings
+ENV_KEY = "env"
 TOP_KEYS = {"models_dir": str, "hf_token": str, "hf_endpoint": str}
 
 
@@ -122,12 +124,19 @@ def serve_args(settings):
     """gcpu_serve arguments for a dict of SERVE_KEYS (unknown keys are refused, false switches are left out)."""
     out = []
     for k, v in settings.items():
+        if k == ENV_KEY:
+            continue
         if k not in SERVE_KEYS:
             raise SystemExit("gcpu: unknown run setting %r (known: %s)" % (k, ", ".join(sorted(SERVE_KEYS))))
         if v is None or v is False:
             continue
         flag = "--" + k.replace("_", "-")
-        out += [flag] if v is True else [flag, str(v)]
+        if v is True:
+            out.append(flag)
+        elif str(v).startswith("-"):                    # "--boot-extra=--x": a separate "--x" would read as an option
+            out.append("%s=%s" % (flag, v))
+        else:
+            out += [flag, str(v)]
     return out
 
 
@@ -204,6 +213,13 @@ def select_files(files):
     return sorted(keep)
 
 
+def choose_files(files, include=(), exclude=(), all_files=False):
+    """select_files(), or every file with all_files; plus files matching an include glob, minus exclude globs."""
+    pick = {n for n, _ in files} if all_files else set(select_files(files))
+    pick |= {n for n, _ in files if any(fnmatch.fnmatch(n, g) for g in include)}
+    return sorted(n for n in pick if not any(fnmatch.fnmatch(n, g) for g in exclude))
+
+
 # ---- checking a model before it is downloaded ------------------------------------------------------------------------
 def _hf(cfg):
     if cfg.d.get("hf_endpoint"):
@@ -247,6 +263,29 @@ def _adapter(mtype):
     return model_tok.adapter_for_type(mtype)
 
 
+# architectures vLLM registers that are not text generators (GCPU serves chat and completion only)
+NON_GENERATIVE = ("ForSequenceClassification", "ForTokenClassification", "ForRewardModel", "ForEmbedding",
+                  "EmbedModel", "EmbeddingModel", "ForProcessRewardModel", "ForQuestionAnswering", "ForMaskedLM")
+
+
+def generative(arch):
+    return not (arch.endswith(NON_GENERATIVE) or (arch.endswith("Model") and not arch.endswith(("LMHeadModel", "ForCausalLM"))))
+
+
+# attention layer kinds that each need a KV cache of their own; GCPU's engine runs models with one (plus the recurrent
+# state of linear-attention layers). Model types that mix them even where config.json lists no layer_types:
+PAGED_KINDS = {"full_attention", "sliding_attention", "chunked_attention", "local_attention"}
+MIXED_TYPES = {"gemma2", "gemma3", "gemma3_text", "gemma3n", "gemma3n_text", "cohere2", "gpt_oss", "llama4", "llama4_text"}
+
+
+def mixed_attention(cfg_json):
+    t = cfg_json.get("text_config") or cfg_json
+    kinds = set(t.get("layer_types") or [])
+    if kinds:
+        return len(kinds & PAGED_KINDS) > 1
+    return str(t.get("model_type") or cfg_json.get("model_type") or "").lower() in MIXED_TYPES
+
+
 def describe(cfg_json, archs):
     """What GCPU will do with a model of this config.json: supported?, engine adapter, MTP, quantization, notes."""
     c, fixed = fixed_config(cfg_json)
@@ -261,9 +300,15 @@ def describe(cfg_json, archs):
         out["supported"] = None
         out["notes"].append("could not load vLLM to check the architecture")
     else:
-        out["supported"] = arch in archs
-        if not out["supported"]:
+        out["supported"] = arch in archs and generative(arch)
+        if arch not in archs:
             out["notes"].append("%s is not in this vLLM's model list" % arch)
+        elif not generative(arch):
+            out["notes"].append("%s is an embedding or classification model; GCPU serves text generation" % arch)
+    if mixed_attention(c):
+        out["supported"] = False
+        out["notes"].append("it mixes full and sliding-window attention layers (two KV caches); GCPU's engine runs models "
+                            "with one")
     if mtp and not mtype.startswith("qwen4"):
         out["notes"].append("it has MTP layers, but GCPU speculates with them only on Qwen4-style models (set spec_mtp "
                             "to try); it decodes without speculation")
@@ -289,12 +334,42 @@ def gpu_memory():
     return out
 
 
-def inspect(cfg, repo, revision=None):
-    """Everything known about a Hugging Face model before downloading it: files to fetch, their size, support, fit."""
+def gpu_usage():
+    """{index: (MiB used, [pids of compute processes])} from nvidia-smi ({} without one)."""
+    import subprocess
+    try:
+        g = subprocess.run(["nvidia-smi", "--query-gpu=index,pci.bus_id,memory.used", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=20).stdout
+        a = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,gpu_bus_id", "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    procs = {}
+    for line in a.strip().splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 2 and parts[0].isdigit():
+            procs.setdefault(parts[1].lower(), []).append(int(parts[0]))
+    out = {}
+    for line in g.strip().splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 3:
+            try:
+                out[int(parts[0])] = (int(float(parts[2])), procs.get(parts[1].lower(), []))
+            except ValueError:
+                pass
+    return out
+
+
+def inspect(cfg, repo, revision=None, include=(), exclude=(), all_files=False):
+    """Everything known about a Hugging Face model before downloading it: files to fetch, their size, support, fit.
+    include/exclude: glob patterns that add or drop files from GCPU's choice (all_files: start from every file)."""
     hf = _hf(cfg)
     api = hf.HfApi(token=cfg.token())
     try:
         info = api.model_info(repo, revision=revision, files_metadata=True)
+    except (OSError, ConnectionError) as ex:
+        raise SystemExit("gcpu: cannot reach Hugging Face (%s). Offline? A mirror: `gcpu config set hf_endpoint URL`" %
+                         (str(ex).splitlines() or [type(ex).__name__])[0][:200])
     except hf.errors.GatedRepoError:
         raise SystemExit("gcpu: %s is gated: accept its license on https://huggingface.co/%s, then log in "
                          "(`hf auth login`) or `gcpu config set hf_token <token>`" % (repo, repo))
@@ -303,15 +378,20 @@ def inspect(cfg, repo, revision=None):
     except hf.errors.RevisionNotFoundError:
         raise SystemExit("gcpu: %s has no revision %r" % (repo, revision))
     files = [(s.rfilename, s.size) for s in (info.siblings or [])]
-    pick = select_files(files)
+    pick = choose_files(files, include, exclude, all_files)
     size = sum((s or 0) for n, s in files if n in set(pick))
-    try:
-        cfg_path = hf.hf_hub_download(repo, "config.json", revision=revision, token=cfg.token())
-        with open(cfg_path, encoding="utf-8") as f:
-            cj = json.load(f)
-    except Exception:  # noqa: BLE001 - no config.json: not a transformers model
-        cj = {}
-    d = describe(cj, supported_archs()) if cj else dict(supported=False, notes=["no config.json: not a Transformers model"])
+    cj, why = {}, "no config.json: not a Transformers model"
+    if "config.json" in {n for n, _ in files}:
+        try:
+            cfg_path = hf.hf_hub_download(repo, "config.json", revision=info.sha, token=cfg.token())
+            with open(cfg_path, encoding="utf-8") as f:
+                cj = json.load(f)
+        except hf.errors.GatedRepoError:
+            raise SystemExit("gcpu: %s is gated: accept its license on https://huggingface.co/%s with the account you "
+                             "log in with (`hf auth login`, or `gcpu config set hf_token <token>`)" % (repo, repo))
+        except Exception as ex:  # noqa: BLE001
+            why = "could not read its config.json (%s)" % (str(ex).splitlines() or [type(ex).__name__])[0][:160]
+    d = describe(cj, supported_archs()) if cj else dict(supported=False, notes=[why])
     if not any(n.endswith((".safetensors", ".bin")) for n in pick):
         d["supported"] = False
         d["notes"].append("no safetensors or PyTorch weights (GGUF, ONNX and other formats are not supported)")
@@ -348,10 +428,11 @@ def disk_free(path):
 
 
 # ---- download ---------------------------------------------------------------------------------------------------------
-def pull(cfg, repo, revision=None, folder=None, force=False, yes=False, workers=8, log=print):
+def pull(cfg, repo, revision=None, folder=None, force=False, yes=False, workers=8, log=print, include=(), exclude=(),
+         all_files=False):
     """Download repo (only the files GCPU needs) into folder (default models_dir/<org>--<name>), resume a partial
     download, apply the known config renames, record it in the config. Returns (name, path)."""
-    rep = inspect(cfg, repo, revision)
+    rep = inspect(cfg, repo, revision, include=include, exclude=exclude, all_files=all_files)
     m = rep["model"]
     path = os.path.abspath(os.path.expanduser(folder)) if folder else os.path.join(cfg.models_dir, folder_name(repo, revision))
     log("%s (%s): %d files, %s -> %s" % (repo, rep["revision"][:12], len(rep["files"]), human(rep["bytes"]), path))
