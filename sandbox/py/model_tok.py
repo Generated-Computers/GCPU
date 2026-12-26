@@ -52,9 +52,29 @@ def model_type(model):
     return str(_json(os.path.join(model_dir(model), "config.json")).get("model_type", "")).lower()
 
 
+def _vllm_version():
+    """(major, minor) of the installed vLLM, or None."""
+    try:
+        from importlib.metadata import version
+        return tuple(int(x) for x in version("vllm").split("+")[0].split(".")[:2])
+    except Exception:  # noqa: BLE001 - not installed or an odd version string
+        return None
+
+
+def adapter_for_type(mtype):
+    """gcpu_core adapter for a config.json model_type. With vLLM >= 0.32: vllm32 (vLLM's V2 model runner) for every
+    model; the older vllm adapter decodes garbage through the server there (seen on a B300: Qwen3-8B, Qwen3-0.6B
+    answered "!!!!"), while vllm32 runs Qwen3, Llama and the hybrid Qwen3.5/Qwen4 models. Older vLLM: vllm32 only for
+    the hybrid models."""
+    v = _vllm_version()
+    if v is not None and v >= (0, 32):
+        return "vllm32"
+    return "vllm32" if str(mtype).startswith(("qwen3_5", "qwen4")) else "vllm"
+
+
 def adapter_for(model):
-    """gcpu_core adapter: vllm32 for the hybrid models (Qwen3.5, Qwen4), vllm for standard models."""
-    return "vllm32" if model_type(model).startswith(("qwen3_5", "qwen4")) else "vllm"
+    """gcpu_core adapter for a model directory (see adapter_for_type)."""
+    return adapter_for_type(model_type(model))
 
 
 class ChatTokens:
