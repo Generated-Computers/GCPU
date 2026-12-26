@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""gcpu: download models from Hugging Face, run them, and keep your settings.
+
+  gcpu pull Qwen/Qwen3-8B                       download (checks support, size, disk space and GPU memory first)
+  gcpu pull Qwen/Qwen3-8B --dir /big/models/q3  ... into a folder you choose (--include/--exclude PATTERN: other files)
+  gcpu run Qwen/Qwen3-8B --gpu 1 --port 8812    start the server (downloads first if needed); any gcpu_serve option
+  gcpu run Qwen3-8B --gpu auto -d               ... on an idle GPU, in the background (gcpu ps / logs / stop)
+  gcpu run Qwen3-8B --gpu-mem 0.9 --env VLLM_X=1 --save   ... and remember these options for this model
+  gcpu chat Qwen3-8B "Hello"                    ask a running server (no prompt: a chat session); shows the speed
+  gcpu ps | gcpu logs Qwen3-8B | gcpu stop Qwen3-8B (or a port, or --all)
+  gcpu info Qwen/Qwen3-8B                       what GCPU would do with a model, without downloading it
+  gcpu models | gcpu rm Qwen/Qwen3-8B           downloaded models; delete one
+  gcpu config                                   settings: `gcpu config set models_dir /data/models`,
+                                                `gcpu config set gpu auto`, `gcpu config set hf_token hf_...`,
+                                                `gcpu config set defaults.env.VLLM_USE_DEEP_GEMM 0`
+  gcpu doctor | gcpu build                      check the machine; build GCPU for its GPU
+
+Settings live in $GCPU_HOME/config.json (default ~/.gcpu). Options given on the command line win over the model's saved
+settings, which win over `defaults`.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+FRONT = os.path.join(ROOT, "sandbox", "py", "frontend")
+sys.path.insert(0, FRONT)
+import gcpu_models as gm  # noqa: E402
+
+
+def yes_no(question, yes):
+    if yes or not sys.stdin.isatty():
+        return True
+    return input(question + " [Y/n] ").strip().lower() in ("", "y", "yes")
+
+
+# ---- pull / info ------------------------------------------------------------------------------------------------------
+def cmd_pull(a):
+    cfg = gm.Config()
+    gm.pull(cfg, a.repo, revision=a.revision, folder=a.dir, force=a.force, yes=a.yes, workers=a.workers,
+            include=a.include, exclude=a.exclude, all_files=a.all_files)
+
+
+def cmd_info(a):
+    cfg = gm.Config()
+    name, path = gm.resolve(cfg, a.model)
+    if path:                                          # a local model: what is recorded about it, or its config.json
+        m = cfg.models.get(name, {})
+        print("%s\n  folder: %s (%s on disk)" % (name, path, gm.human(gm.folder_size(path))))
+        try:
+            with open(os.path.join(path, "config.json"), encoding="utf-8") as f:
+                gm.report(gm.describe(json.load(f), gm.supported_archs()))
+        except (OSError, ValueError):
+            print("  no readable config.json")
+        if m.get("settings"):
+            print("  saved settings: " + " ".join(gm.serve_args(m["settings"])) +
+                  "".join(" %s=%s" % kv for kv in m["settings"].get(gm.ENV_KEY, {}).items()))
+        return
+    rep = gm.inspect(cfg, name, a.revision)
+    print("%s (%s): %d files, %s" % (name, rep["revision"][:12], len(rep["files"]), gm.human(rep["bytes"])))
+    gm.report(rep["model"])
+    for n in gm.fit_notes(rep["bytes"], float(cfg.d["defaults"].get("gpu_mem", 0.80))):
+        print("  note: " + n)
+    print("  would download to: %s" % os.path.join(cfg.models_dir, gm.folder_name(name, a.revision)))
+    if a.files:
+        for f in rep["files"]:
+            print("    " + f)
+
+
+# ---- running servers: state files in GCPU_HOME/run --------------------------------------------------------------------
+def run_dir():
+    d = os.path.join(gm.home(), "run")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def alive(st):
+    """Is the server of this state file still running (and not another process that reused its pid)?"""
+    try:
+        with open("/proc/%d/cmdline" % st["pid"], "rb") as f:
+            cmd = f.read()
+    except (OSError, KeyError, TypeError):
+        return False
+    return b"gcpu_serve.py" in cmd and ("%d" % st["port"]).encode() in cmd
+
+
+def servers():
+    """[state] of the running servers; forgets the ones that are gone."""
+    out = []
+    for fn in sorted(os.listdir(run_dir())):
+        if not fn.endswith(".json"):
+            continue
+        p = os.path.join(run_dir(), fn)
+        try:
+            with open(p) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if alive(st):
+            out.append(st)
+        else:
+            os.unlink(p)
+    return out
+
+
+def base_url(st):
+    """Where to reach a server from this machine: its own address, or 127.0.0.1 if it listens on every interface."""
+    h = st.get("host") or "127.0.0.1"
+    h = "127.0.0.1" if h in ("0.0.0.0", "::") else h
+    return "http://%s:%d" % ("[%s]" % h if ":" in h else h, st["port"])
+
+
+def health(st, timeout=2):
+    try:
+        with urllib.request.urlopen(base_url(st) + "/health", timeout=timeout) as r:
+            return "serving" if r.status == 200 else "booting"
+    except (urllib.error.URLError, OSError, ValueError):
+        return "booting"
+
+
+def find_server(target):
+    """The running server for a port, a model name (or part of it), or the only one running."""
+    live = servers()
+    if not live:
+        raise SystemExit("gcpu: no server is running (start one: gcpu run MODEL -d)")
+    if target is None:
+        if len(live) == 1:
+            return live[0]
+        raise SystemExit("gcpu: %d servers are running; say which (port or model): %s" %
+                         (len(live), ", ".join("%s:%d" % (s["name"], s["port"]) for s in live)))
+    if str(target).isdigit():
+        hits = [s for s in live if s["port"] == int(target)]
+    else:
+        low = target.lower()
+        hits = [s for s in live if s["name"].lower() == low or s["name"].lower().endswith("/" + low) or
+                low in s["name"].lower()]
+    if len(hits) != 1:
+        raise SystemExit("gcpu: %s running server matches %r: %s" % ("no" if not hits else "more than one", target,
+                         ", ".join("%s:%d" % (s["name"], s["port"]) for s in (hits or live))))
+    return hits[0]
+
+
+def port_free(host, port):
+    s = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def idle_gpus():
+    """GPU indices with no compute process and under 2 GB used, most free memory first."""
+    use = gm.gpu_usage()
+    return sorted((i for i, (mib, procs) in use.items() if not procs and mib < 2048), key=lambda i: use[i][0])
+
+
+# ---- run --------------------------------------------------------------------------------------------------------------
+def parse_serve_opts(tokens):
+    """The SERVE_KEYS options among gcpu_serve arguments: {key: value} (for --save)."""
+    out, i = {}, 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t.startswith("--"):
+            k, _, v = t[2:].partition("=")
+            k = k.replace("-", "_")
+            if k in gm.SERVE_KEYS:
+                if gm.SERVE_KEYS[k] is bool:
+                    out[k] = True if not v else gm.parse_value(k, v)
+                elif v:
+                    out[k] = gm.parse_value(k, v)
+                elif i + 1 < len(tokens):
+                    out[k] = gm.parse_value(k, tokens[i + 1])
+                    i += 1
+        i += 1
+    return out
+
+
+def drop_opts(tokens, keys):
+    """tokens without the options in keys (and their values)."""
+    out, i = [], 0
+    while i < len(tokens):
+        t = tokens[i]
+        k = t[2:].partition("=")[0].replace("-", "_") if t.startswith("--") else None
+        if k in keys:
+            i += 1 if ("=" in t or gm.SERVE_KEYS.get(k) is bool) else 2
+            continue
+        out.append(t)
+        i += 1
+    return out
+
+
+def parse_env(pairs):
+    env = {}
+    for p in pairs or []:
+        k, sep, v = p.partition("=")
+        if not sep or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            raise SystemExit("gcpu: --env takes NAME=VALUE, not %r" % p)
+        env[k] = v
+    return env
+
+
+def cmd_run(a, rest):
+    cfg = gm.Config()
+    name, path = gm.resolve(cfg, a.model)
+    if path is None:
+        print("%s is not downloaded yet" % name)
+        name, path = gm.pull(cfg, name, revision=a.revision, folder=a.dir, yes=a.yes)
+    entry = cfg.models.get(name)
+    given, env_given = parse_serve_opts(rest), parse_env(a.env)
+    if a.save:
+        if not given and not env_given:
+            raise SystemExit("gcpu: --save: no run options to save (e.g. --gpu 1 --gpu-mem 0.9 --env NAME=VALUE)")
+        if entry is None:                             # a plain folder: remember it under its path
+            entry = cfg.models.setdefault(name, dict(path=path))
+        st = entry.setdefault("settings", {})
+        st.update(given)
+        if env_given:
+            st.setdefault(gm.ENV_KEY, {}).update(env_given)
+        cfg.save()
+        print("saved for %s: %s" % (name, " ".join(gm.serve_args(given) + ["%s=%s" % kv for kv in env_given.items()])))
+    settings = dict(cfg.d["defaults"])
+    env_set = dict(settings.pop(gm.ENV_KEY, {}) or {})
+    if entry:
+        ms = dict(entry.get("settings", {}))
+        env_set.update(ms.pop(gm.ENV_KEY, {}) or {})
+        settings.update(ms)
+    env_set.update(env_given)
+    settings.update(given)                            # the command line wins; its options are passed once, from here
+    rest = drop_opts(rest, set(given))
+    if "served_model_name" not in settings and gm.is_repo_id(name.split("@")[0]):
+        settings["served_model_name"] = name            # clients ask for "Qwen/Qwen3-8B", not a folder name
+    gpu = str(settings.get("gpu", "0"))
+    if gpu == "auto":
+        free = idle_gpus()
+        if not free:
+            raise SystemExit("gcpu: --gpu auto: no idle GPU (every GPU has a process or uses over 2 GB)")
+        gpu = settings["gpu"] = str(free[0])
+        print("idle GPU: %s" % gpu)
+    host, port = str(settings.get("host", "127.0.0.1")), int(settings.get("port", 8811))
+    if not a.force:
+        use = gm.gpu_usage()
+        for g in gpu.split(","):
+            if g.isdigit() and int(g) in use and use[int(g)][1]:
+                raise SystemExit("gcpu: GPU %s is in use (processes %s, %s used); pick another with --gpu (or --gpu "
+                                 "auto), or --force" % (g, ",".join(map(str, use[int(g)][1])), gm.human(use[int(g)][0] << 20)))
+        if any(s["port"] == port for s in servers()):
+            raise SystemExit("gcpu: a gcpu server already runs on port %d (gcpu ps); use --port" % port)
+        if not port_free(host, port):
+            raise SystemExit("gcpu: port %d is taken on %s; use --port" % (port, host))
+    argv = [sys.executable, os.path.join(FRONT, "gcpu_serve.py"), "--model", path] + gm.serve_args(settings) + rest
+    env = dict(os.environ)
+    env.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    if cfg.token():
+        env.setdefault("HF_TOKEN", cfg.token())
+    env.update({k: str(v) for k, v in env_set.items()})
+    print("starting: " + " ".join(argv[1:]) + "".join(" [%s=%s]" % kv for kv in env_set.items()), flush=True)
+    if a.dry_run:
+        return
+    if entry is not None:
+        entry["last_run"] = datetime.datetime.now().isoformat(timespec="seconds")
+        cfg.save()
+    served = settings.get("served_model_name") or os.path.basename(path.rstrip("/"))   # gcpu_serve's own default
+    state = dict(port=port, host=host, gpu=gpu, model=path, name=served,
+                 started=time.time(), detached=bool(a.detach))
+    sfile = os.path.join(run_dir(), "%d.json" % port)
+    if not a.detach:                                  # the same pid after exec: `gcpu ps` and `gcpu stop` find it
+        state.update(pid=os.getpid(), log=None)
+        with open(sfile, "w") as f:
+            json.dump(state, f)
+        os.execve(argv[0], argv, env)
+    log = os.path.join(run_dir(), "%d.log" % port)
+    with open(log, "w") as lf:
+        p = subprocess.Popen(argv, env=env, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             start_new_session=True, cwd=ROOT)
+    state.update(pid=p.pid, log=log)
+    with open(sfile, "w") as f:
+        json.dump(state, f)
+    print("started in the background: pid %d, log %s" % (p.pid, log), flush=True)
+    if a.no_wait:
+        return
+    t0 = time.time()
+    try:
+        while time.time() - t0 < a.timeout:
+            if p.poll() is not None:
+                print(open(log).read()[-3000:])
+                raise SystemExit("gcpu: the server exited (code %s) before it was ready; log: %s" % (p.returncode, log))
+            with open(log) as f:
+                for line in f:
+                    if line.startswith("{") and '"serving"' in line:
+                        ev = json.loads(line)
+                        print("ready after %.0f s: %s  (model %r; gcpu chat %d \"Hello\"; gcpu stop %d)" %
+                              (time.time() - t0, ev.get("url"), state["name"], port, port))
+                        return
+            time.sleep(2)
+    except KeyboardInterrupt:
+        print("\nstill starting in the background (gcpu ps, gcpu logs %d, gcpu stop %d)" % (port, port))
+        return
+    print("gcpu: not ready after %d s; it keeps starting in the background (gcpu logs %d)" % (a.timeout, port))
+
+
+def cmd_ps(a):
+    live = servers()
+    if not live:
+        print("no gcpu server running")
+        return
+    rows = [("PORT", "STATE", "GPU", "PID", "UP", "MODEL")]
+    for s in live:
+        up = int(time.time() - s.get("started", time.time()))
+        rows.append((str(s["port"]), health(s), str(s.get("gpu")), str(s["pid"]), "%dh%02dm" % (up // 3600, up // 60 % 60),
+                     s["name"] + ("" if s.get("host", "127.0.0.1") == "127.0.0.1" else "  (on %s)" % s["host"])))
+    w = [max(len(r[i]) for r in rows) for i in range(5)]
+    for r in rows:
+        print("  ".join(r[i].ljust(w[i]) for i in range(5)) + "  " + r[5])
+
+
+def stop_one(s, timeout=90):
+    print("stopping %s on port %d (pid %d)" % (s["name"], s["port"], s["pid"]), flush=True)
+    try:
+        os.kill(s["pid"], signal.SIGTERM)             # the server shuts its engine down and exits
+    except ProcessLookupError:
+        return
+    t0 = time.time()
+    while alive(s) and time.time() - t0 < timeout:
+        time.sleep(1)
+    if alive(s):
+        os.kill(s["pid"], signal.SIGKILL)             # its engine process dies with it (parent-death signal)
+    try:
+        os.unlink(os.path.join(run_dir(), "%d.json" % s["port"]))
+    except FileNotFoundError:
+        pass
+
+
+def cmd_stop(a):
+    if a.all:
+        live = servers()
+        if not live:
+            print("no gcpu server running")
+        for s in live:
+            stop_one(s)
+        return
+    stop_one(find_server(a.target))
+
+
+def cmd_logs(a):
+    s = find_server(a.target)
+    if not s.get("log"):
+        raise SystemExit("gcpu: this server runs in the foreground of another terminal (no log file)")
+    with open(s["log"]) as f:
+        lines = f.readlines()
+    sys.stdout.write("".join(lines[-a.lines:]))
+    if a.follow:
+        with open(s["log"]) as f:
+            f.seek(0, 2)
+            try:
+                while alive(s):
+                    line = f.readline()
+                    if line:
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+                    else:
+                        time.sleep(0.5)
+            except KeyboardInterrupt:
+                pass
+
+
+# ---- chat -------------------------------------------------------------------------------------------------------------
+def api_key(cfg, s):
+    k = os.environ.get("GCPU_API_KEY")
+    if k:
+        return k
+    keys = cfg.d["defaults"].get("api_keys") or ""
+    for m in cfg.models.values():
+        if m.get("path") == s.get("model"):
+            keys = m.get("settings", {}).get("api_keys") or keys
+    first = keys.split(",")[0].strip() if keys else ""
+    return first.split(":", 1)[1] if ":" in first else (first or None)
+
+
+def ask(s, key, messages, max_tokens, temperature):
+    """Stream one answer to stdout; returns (text, tokens, seconds to first token, seconds)."""
+    body = dict(model=s["name"], messages=messages, max_tokens=max_tokens, stream=True,
+                stream_options={"include_usage": True})
+    if temperature is not None:
+        body["temperature"] = temperature
+    hdr = {"Content-Type": "application/json"}
+    if key:
+        hdr["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(base_url(s) + "/v1/chat/completions", json.dumps(body).encode(), hdr)
+    t0, first, last, text, chunks, usage, thinking = time.time(), None, None, [], 0, None, False
+    dim = sys.stdout.isatty()
+    try:
+        resp = urllib.request.urlopen(req, timeout=600)
+    except urllib.error.HTTPError as ex:
+        raise SystemExit("gcpu: the server answered %d: %s" % (ex.code, ex.read().decode()[:300]))
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:") or line == "data: [DONE]":
+            continue
+        ev = json.loads(line[5:])
+        usage = ev.get("usage") or usage
+        for c in ev.get("choices", []):
+            delta = c.get("delta") or {}
+            r, d = delta.get("reasoning_content") or "", delta.get("content") or ""
+            if r or d:
+                last = time.time()
+                first = first or last
+                chunks += 1
+            if r:                                     # the model's reasoning, dimmed, not part of the answer
+                if not thinking:
+                    sys.stdout.write("\x1b[2m" if dim else "[thinking] ")
+                    thinking = True
+                sys.stdout.write(r)
+            if d:
+                if thinking:
+                    sys.stdout.write("\x1b[0m\n" if dim else "\n[answer] ")
+                    thinking = False
+                text.append(d)
+                sys.stdout.write(d)
+            sys.stdout.flush()
+    if thinking and dim:
+        sys.stdout.write("\x1b[0m")
+    n = (usage or {}).get("completion_tokens") or chunks
+    first, last = first or time.time(), last or time.time()
+    return "".join(text), n, first - t0, last - first
+
+
+def cmd_chat(a):
+    cfg = gm.Config()
+    target, prompt = a.target, " ".join(a.prompt)
+    if target is not None and not target.isdigit():   # `gcpu chat "Hello"` with one server running: no target
+        try:
+            s = find_server(target)
+        except SystemExit:
+            if len(servers()) == 1 and not a.prompt:
+                s, prompt = find_server(None), target
+            else:
+                raise
+    else:
+        s = find_server(target)
+    key = api_key(cfg, s)
+    history = []
+
+    def turn(text):
+        history.append({"role": "user", "content": text})
+        answer, n, ttft, gen = ask(s, key, history, a.max_tokens, a.temperature)
+        history.append({"role": "assistant", "content": answer})
+        rate = (n - 1) / gen if n > 1 and gen > 0.01 else None
+        print("\n[%d tokens, first token %.2f s%s]" % (n, ttft, ", %.0f tokens/s" % rate if rate else ""), file=sys.stderr)
+
+    if prompt:
+        turn(prompt)
+        return
+    print("chatting with %s on port %d (empty line or Ctrl-D ends)" % (s["name"], s["port"]))
+    while True:
+        try:
+            text = input("> ").strip()
+        except EOFError:
+            break
+        if not text:
+            break
+        turn(text)
+
+
+def cmd_models(a):
+    cfg = gm.Config()
+    if not cfg.models:
+        print("no models yet (models folder: %s). Download one: gcpu pull Qwen/Qwen3-8B" % cfg.models_dir)
+        return
+    rows = [("NAME", "SIZE", "RUNS", "ENGINE", "FOLDER")]
+    for name, m in sorted(cfg.models.items()):
+        d = m.get("model", {})
+        ok = {True: "yes", False: "no", None: "?"}.get(d.get("supported"), "?")
+        eng = (gm._adapter(d.get("model_type", "")) + ("+mtp" if d.get("mtp") else "")) if d else "?"
+        size = gm.human(m["bytes"]) if m.get("bytes") else "?"
+        where = m.get("path", "?") + ("" if os.path.isdir(m.get("path", "")) else "  (missing)")
+        rows.append((name, size, ok, eng, where))
+    w = [max(len(r[i]) for r in rows) for i in range(4)]
+    for r in rows:
+        print("  ".join(r[i].ljust(w[i]) for i in range(4)) + "  " + r[4])
+    print("\nmodels folder: %s (%s free)" % (cfg.models_dir, gm.human(gm.disk_free(cfg.models_dir))))
+
+
+def cmd_rm(a):
+    cfg = gm.Config()
+    name, path = gm.resolve(cfg, a.model)
+    if name not in cfg.models:
+        raise SystemExit("gcpu: %s is not a downloaded model" % a.model)
+    if not yes_no("delete %s (%s)?" % (path, gm.human(gm.folder_size(path)) if os.path.isdir(path) else "missing"), a.yes):
+        raise SystemExit("gcpu: cancelled")
+    print("freed %s" % gm.human(gm.remove(cfg, name)))
+
+
+def cmd_forget(a):
+    cfg = gm.Config()
+    name, _ = gm.resolve(cfg, a.model)
+    if cfg.models.pop(name, None) is None:
+        raise SystemExit("gcpu: %s is not in the list" % a.model)
+    cfg.save()
+    print("forgot %s (its folder is untouched)" % name)
+
+
+# ---- config -----------------------------------------------------------------------------------------------------------
+def cmd_config(a):
+    cfg = gm.Config()
+    if a.action in (None, "show"):
+        d = json.loads(json.dumps(cfg.d))
+        if d.get("hf_token"):
+            d["hf_token"] = d["hf_token"][:6] + "..."
+        d.pop("models", None)
+        print("file: %s\nmodels folder: %s" % (cfg.path, cfg.models_dir))
+        print(json.dumps(d, indent=2, sort_keys=True))
+        print("(%d models: gcpu models)" % len(cfg.models))
+    elif a.action == "path":
+        print(cfg.path)
+    elif a.action == "set":
+        if a.value is None:
+            raise SystemExit("gcpu: config set KEY VALUE")
+        key = a.key
+        if key in gm.SERVE_KEYS:                      # `gcpu config set gpu 1` means defaults.gpu
+            key = "defaults." + key
+        top = key.split(".")[0]
+        if top not in ("defaults", "models") and top not in gm.TOP_KEYS:
+            raise SystemExit("gcpu: unknown setting %r (models_dir, hf_token, hf_endpoint, defaults.<option>, "
+                             "models.<name>.settings.<option>; options: %s)" % (a.key, ", ".join(sorted(gm.SERVE_KEYS))))
+        parts = key.split(".")
+        is_env = gm.ENV_KEY in parts[:-1] and len(parts) >= 3
+        if is_env and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", parts[-1]):
+            raise SystemExit("gcpu: %r is not an environment variable name" % parts[-1])
+        if top == "defaults" and not is_env and (len(parts) != 2 or parts[1] not in gm.SERVE_KEYS):
+            raise SystemExit("gcpu: unknown run option %r (known: %s; environment: defaults.env.NAME)" %
+                             (".".join(parts[1:]), ", ".join(sorted(gm.SERVE_KEYS))))
+        if key == "models_dir":
+            p = os.path.abspath(os.path.expanduser(a.value))
+            os.makedirs(p, exist_ok=True)
+            a.value = p
+        if is_env:                                    # environment values stay strings
+            node = cfg.d
+            if top == "models":
+                name, rest = gm._split_model_key(key, cfg.models)
+                node, parts = cfg.models.setdefault(name, {}), rest
+            for p in parts[:-1]:
+                node = node.setdefault(p, {})
+            node[parts[-1]] = str(a.value)
+        else:
+            cfg.set(key, a.value)
+        cfg.save()
+        print("%s = %s" % (key, "(hidden)" if key == "hf_token" else a.value))
+    elif a.action == "unset":
+        key = "defaults." + a.key if a.key in gm.SERVE_KEYS else a.key
+        cfg.unset(key)
+        cfg.save()
+        print("removed %s" % key)
+
+
+# ---- doctor / build ---------------------------------------------------------------------------------------------------
+def gpu_arch():
+    g = gm.gpu_memory()
+    if not g:
+        return None
+    major, _, minor = g[0][3].partition(".")
+    return "sm_%s%s" % (major, minor or "0")
+
+
+def lib_archs(path):
+    """SASS architectures in a library (cuobjdump), or None."""
+    tool = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    try:
+        r = subprocess.run([tool, "--list-elf", path], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return sorted(set(re.findall(r"sm_\d+[af]?", r.stdout))) or None
+
+
+def cmd_doctor(a):
+    cfg = gm.Config()
+    bad = 0
+
+    def line(ok, msg):
+        nonlocal bad
+        tag = {True: "ok  ", False: "FAIL", None: "warn"}[ok]
+        bad += ok is False
+        print("[%s] %s" % (tag, msg))
+
+    gpus = gm.gpu_memory()
+    line(bool(gpus), "GPUs: " + ("; ".join("%d %s %.0f GB cc %s" % (i, n, m / 1024, c) for i, n, m, c in gpus) if gpus else "none found (nvidia-smi)"))
+    arch = gpu_arch()
+    nvcc = shutil.which("nvcc") or ("/usr/local/cuda/bin/nvcc" if os.path.exists("/usr/local/cuda/bin/nvcc") else None)
+    line(bool(nvcc) or None, "CUDA compiler: %s" % (nvcc or "nvcc not found (needed to build GCPU)"))
+    lib = os.path.join(ROOT, "core", "gcpu_core", "libgcpu_core.so")
+    if os.path.exists(lib):
+        archs = lib_archs(lib)
+        match = archs is None or arch is None or arch in archs
+        line(True if match else False, "engine library built%s%s" % (" for " + ",".join(archs) if archs else "",
+             "" if match else " but this GPU is %s: run `gcpu build`" % arch))
+    else:
+        line(False, "engine library not built: run `gcpu build`")
+    sbx = os.path.join(ROOT, "sandbox", "csrc", "libsbx_host.so")
+    line(os.path.exists(sbx) or None, "sandbox libraries " + ("built" if os.path.exists(sbx) else "not built (agents need them: `gcpu build`)"))
+    pins = {}
+    try:
+        for ln in open(os.path.join(ROOT, "requirements.txt")):
+            m = re.match(r"^([A-Za-z0-9_.-]+)==([^\s#]+)", ln)
+            if m:
+                pins[m.group(1).lower()] = m.group(2)
+    except OSError:
+        pass
+    from importlib import metadata
+    for pkg in ("vllm", "torch", "transformers", "huggingface_hub", "fastapi", "uvicorn"):
+        try:
+            v = metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            line(False, "python package %s missing (pip install -r requirements.txt)" % pkg)
+            continue
+        want = pins.get(pkg)
+        line(True if not want or v.split("+")[0] == want else None, "%s %s%s" % (pkg, v, "" if not want or v.split("+")[0] == want else " (tested: %s)" % want))
+    try:
+        import huggingface_hub as hf
+        who = hf.whoami(token=cfg.token()).get("name")
+        line(True, "Hugging Face: logged in as %s" % who)
+    except Exception:  # noqa: BLE001
+        line(None, "Hugging Face: not logged in (public models only; gated ones need `hf auth login` or `gcpu config set hf_token ...`)")
+    md = cfg.models_dir
+    line(True, "models folder: %s (%s free)" % (md, gm.human(gm.disk_free(md))))
+    py = os.path.join(ROOT, "sandbox", "data", "python_sql.cubin")
+    line(os.path.exists(py) or None, "GPU python3 for agents " + ("installed" if os.path.exists(py) else "not installed (optional: `make python`)"))
+    print("\n%s" % ("all good" if not bad else "%d problem(s) above" % bad))
+    sys.exit(1 if bad else 0)
+
+
+def cmd_build(a):
+    arch = a.arch or gpu_arch()
+    if not arch:
+        raise SystemExit("gcpu: no GPU found; give --arch (e.g. sm_80 for A100, sm_90 H100, sm_100 B200, sm_103 B300)")
+    nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
+    cmd = ["make", "-j%d" % a.jobs, "ARCH=" + arch, "NVCC=" + nvcc] + a.targets
+    print("building for %s: %s" % (arch, " ".join(cmd)), flush=True)
+    sys.exit(subprocess.call(cmd, cwd=ROOT))
+
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="gcpu", allow_abbrev=False, description=__doc__.split("\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n", 2)[2])
+    sub = ap.add_subparsers(dest="cmd")
+    _add = sub.add_parser
+    sub.add_parser = lambda *x, **k: _add(*x, allow_abbrev=False, **k)   # server options pass through unabbreviated
+    p = sub.add_parser("pull", help="download a model from Hugging Face")
+    p.add_argument("repo", help="Hugging Face name, e.g. Qwen/Qwen3-8B")
+    p.add_argument("--revision", default=None, help="branch, tag or commit (default: main)")
+    p.add_argument("--dir", default=None, help="download into this folder (default: models_dir/<org>--<name>)")
+    p.add_argument("--include", action="append", default=[], metavar="GLOB", help="also download files matching this")
+    p.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="do not download files matching this")
+    p.add_argument("--all-files", action="store_true", help="every file of the repository (then --exclude)")
+    p.add_argument("--force", action="store_true", help="download even if the checks say GCPU cannot run it")
+    p.add_argument("--yes", "-y", action="store_true", help="do not ask")
+    p.add_argument("--workers", type=int, default=8, help="parallel downloads")
+    p = sub.add_parser("info", help="what GCPU would do with a model (nothing is downloaded)")
+    p.add_argument("model")
+    p.add_argument("--revision", default=None)
+    p.add_argument("--files", action="store_true", help="list the files it would download")
+    p = sub.add_parser("run", help="start the server for a model (any gcpu_serve option may follow)")
+    p.add_argument("model", help="downloaded model, folder, or Hugging Face name (downloaded first)")
+    p.add_argument("--detach", "-d", action="store_true", help="run in the background (gcpu ps / logs / stop)")
+    p.add_argument("--no-wait", action="store_true", help="with --detach: return at once, do not wait until it is ready")
+    p.add_argument("--timeout", type=int, default=1800, help="with --detach: seconds to wait until it is ready")
+    p.add_argument("--env", action="append", default=[], metavar="NAME=VALUE", help="environment variable for the server")
+    p.add_argument("--save", action="store_true", help="remember the options given here for this model")
+    p.add_argument("--force", action="store_true", help="start even if the GPU is in use or the port taken")
+    p.add_argument("--yes", "-y", action="store_true", help="download without asking")
+    p.add_argument("--dir", default=None, help="if it must be downloaded: into this folder")
+    p.add_argument("--revision", default=None)
+    p.add_argument("--dry-run", action="store_true", help="print the server command and stop")
+    p = sub.add_parser("chat", help="ask a running server (no prompt: a chat session)")
+    p.add_argument("target", nargs="?", help="port or model of the server (default: the only one running)")
+    p.add_argument("prompt", nargs="*")
+    p.add_argument("--max-tokens", type=int, default=1024)
+    p.add_argument("--temperature", type=float, default=None)
+    sub.add_parser("ps", help="running servers")
+    p = sub.add_parser("stop", help="stop a running server")
+    p.add_argument("target", nargs="?", help="port or model (default: the only one running)")
+    p.add_argument("--all", action="store_true")
+    p = sub.add_parser("logs", help="a background server's log")
+    p.add_argument("target", nargs="?")
+    p.add_argument("--lines", "-n", type=int, default=40)
+    p.add_argument("--follow", "-f", action="store_true")
+    sub.add_parser("models", help="downloaded models")
+    sub.add_parser("list", help="the same as models")
+    p = sub.add_parser("rm", help="delete a downloaded model")
+    p.add_argument("model")
+    p.add_argument("--yes", "-y", action="store_true")
+    p = sub.add_parser("forget", help="drop a model from the list, keep its folder")
+    p.add_argument("model")
+    p = sub.add_parser("config", help="show or change settings")
+    p.add_argument("action", nargs="?", choices=["show", "set", "unset", "path"])
+    p.add_argument("key", nargs="?")
+    p.add_argument("value", nargs="?")
+    sub.add_parser("doctor", help="check the machine")
+    p = sub.add_parser("build", help="build GCPU for this machine's GPU")
+    p.add_argument("--arch", default=None, help="e.g. sm_80, sm_90, sm_100, sm_103 (default: the GPU's)")
+    p.add_argument("--jobs", "-j", type=int, default=8)
+    p.add_argument("targets", nargs="*", help="make targets (default: all)")
+    a, rest = ap.parse_known_args()
+    if a.cmd != "run" and rest:
+        ap.error("unrecognized arguments: " + " ".join(rest))
+    if a.cmd == "config" and a.action in ("set", "unset") and not a.key:
+        ap.error("config %s needs a KEY" % a.action)
+    if a.cmd == "run":
+        return cmd_run(a, rest)
+    fn = {"pull": cmd_pull, "info": cmd_info, "models": cmd_models, "list": cmd_models, "rm": cmd_rm,
+          "forget": cmd_forget, "config": cmd_config, "doctor": cmd_doctor, "build": cmd_build, "chat": cmd_chat,
+          "ps": cmd_ps, "stop": cmd_stop, "logs": cmd_logs}.get(a.cmd)
+    if fn is None:
+        ap.print_help()
+        return
+    fn(a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

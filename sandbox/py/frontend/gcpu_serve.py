@@ -1,4 +1,4 @@
-"""gcpu_serve: one command that boots GCPU on a GPU and serves it over HTTP (127.0.0.1 only).
+"""gcpu_serve: one command that boots GCPU on a GPU and serves it over HTTP (127.0.0.1 unless --host).
 
   1. boot the engine with agentd (python -m gcpu_core.boot ... --agentd N), or --attach to a running one;
   2. SIGSTOP the boot process (from here on the engine and agentd run on the GPU alone) and start the host jail
@@ -71,6 +71,16 @@ def _pdeathsig(sig):
         import ctypes
         ctypes.CDLL("libc.so.6").prctl(1, sig)       # PR_SET_PDEATHSIG: do not outlive the server
     return f
+
+
+def default_buckets(concurrency, cap=64):
+    """1, 2, 4, ... up to the first power of two that holds `concurrency` decode rows (at most cap)."""
+    out, b = [], 1
+    while True:
+        out.append(b)
+        if b >= min(concurrency, cap):
+            return ",".join(map(str, out))
+        b *= 2
 
 
 def boot_args(a):
@@ -675,16 +685,27 @@ def main(argv=None):
                     "Agents need the Qwen3.5/Qwen4 tokens and tool-call format; other models serve the chat API only")
     ap.add_argument("--gpu", default="0")
     ap.add_argument("--port", type=int, default=8811)
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="address to listen on (0.0.0.0: every interface; needs --api-keys, and the console stays off)")
+    ap.add_argument("--trust-remote-code", action="store_true",
+                    help="run Python code shipped with the model (its tokenizer); on by itself only for Qwen4's encoder")
+    ap.add_argument("--allow-no-auth", action="store_true",
+                    help="with a --host other than this machine: serve without --api-keys anyway")
     ap.add_argument("--agents", type=int, default=8, help="agentd agent slots (0: chat API only)")
-    ap.add_argument("--api-slots", type=int, default=4, help="engine slots for the OpenAI API (on top of --agents)")
+    ap.add_argument("--api-slots", type=int, default=None,
+                    help="concurrent OpenAI API requests, engine slots on top of --agents (default: 4 next to GPU agents, "
+                         "32 for a chat-only server)")
     ap.add_argument("--api-parked", type=int, default=None,
                     help="engine slots that keep finished chat conversations (prompt + answer) for their next turn, "
                          "which then sends only its new tokens (default: --api-slots; 0: off)")
-    ap.add_argument("--max-model-len", type=int, default=32768)
-    ap.add_argument("--decode-buckets", default="1,2,4,8")
+    ap.add_argument("--max-model-len", type=int, default=None,
+                    help="context length (default: 32768, or less if the model is made for less)")
+    ap.add_argument("--decode-buckets", default=None,
+                    help="decode batch sizes with a graph each (default: 1, 2, 4, ... up to agents + API slots, at most 64)")
     ap.add_argument("--gpu-mem", type=float, default=0.80)
     ap.add_argument("--adapter", default="auto", choices=["auto", "vllm", "vllm32"],
-                    help="engine adapter: auto (vllm32 for Qwen3.5 and Qwen4, vllm for standard HF models like Qwen3/Llama)")
+                    help="engine adapter: auto (vllm32 for every model with vLLM >= 0.32; on older vLLM vllm32 for "
+                         "Qwen3.5/Qwen4 and vllm for the others)")
     ap.add_argument("--api-keys", default=os.environ.get("GCPU_API_KEYS"),
                     help="enable Bearer API key auth & per-tenant isolation ('tenant:key,...' or JSON file)")
     ap.add_argument("--spec-mtp", type=int, default=None, help="MTP speculation depth (default: 3 for Qwen4, else 0)")
@@ -719,8 +740,11 @@ def main(argv=None):
     ap.add_argument("--keep-work", action="store_true")
     a = ap.parse_args(argv)
     a.mps = None
-    if a.api_parked is None:
-        a.api_parked = a.api_slots
+    a.local_only = a.host in ("127.0.0.1", "localhost", "::1")
+    if a.max_model_len is None:
+        a.max_model_len = model_tok.default_max_model_len(a.model)
+    if not a.local_only and not a.api_keys and not a.allow_no_auth:
+        ap.error("--host %s makes the API reachable from other machines: set --api-keys (or --allow-no-auth)" % a.host)
     if a.allow_host_jail:
         a.gpu_only = False
         if a.profile == "gpu-only":
@@ -732,6 +756,15 @@ def main(argv=None):
     a.work_dir = a.work_dir or os.path.join(a.log_dir, "work")
 
     agents_off = plan_agents(a)
+    if a.adapter == "vllm" and model_tok.adapter_for_type("") == "vllm32":
+        log(event="warn", msg="--adapter vllm with vLLM >= 0.32: it decodes garbage with vLLM's default attention kernels "
+                              "on a B300 (VLLM_BATCH_INVARIANT=1 avoids it); the default vllm32 adapter has no such issue")
+    if a.api_slots is None:                            # a chat-only server serves more API requests at once
+        a.api_slots = 4 if a.agents else 32
+    if a.api_parked is None:
+        a.api_parked = a.api_slots
+    if a.decode_buckets is None:
+        a.decode_buckets = default_buckets(a.agents + a.api_slots)
     if a.boot_only:
         os.makedirs(a.log_dir, exist_ok=True)
         p, ready = boot_engine(a, tag, a.log_dir, keep=True)
@@ -757,8 +790,10 @@ def main(argv=None):
         if a.encoder == "official":
             # the model's own chat encoder. For Qwen4, message text is encoded with allow_special=False, so text can never
             # become a control token (the Jinja template in tokenizer-compat has no such protection); same ids otherwise
+            # Python shipped with a model runs only for Qwen4 (its encoder is code) or with --trust-remote-code
+            trust = a.trust_remote_code or "qwen4" in model_tok.model_type(a.model)
             try:
-                tok_enc = AutoTokenizer.from_pretrained(a.model, trust_remote_code=True)
+                tok_enc = AutoTokenizer.from_pretrained(a.model, trust_remote_code=trust)
             except Exception as ex:  # noqa: BLE001
                 log(event="warn", msg="the model's own encoder is unavailable (%r); using %s" % (ex, tokdir))
         if tok_enc is None:
@@ -779,9 +814,10 @@ def main(argv=None):
                                default_thinking=a.thinking, default_max_tokens=a.default_max_tokens, parked=a.api_parked,
                                **sampling_defaults(a.model, a.sampling_defaults))
             app = create_app(rt, chat, rt.agents, name, auth=auth)
-            url = "http://127.0.0.1:%d" % a.port
+            here = "127.0.0.1" if a.local_only or a.host in ("0.0.0.0", "::") else a.host
+            url = "http://%s:%d" % ("[%s]" % here if ":" in here else here, a.port)
             try:                                          # the console: GET /console, /console/screen.txt, POST /console/cmd
-                if not auth.enabled:                      # it shows every tenant's tasks and can approve tool calls
+                if not auth.enabled and a.local_only:     # it shows every tenant's tasks and can approve tool calls
                     sys.path.insert(0, os.path.dirname(HERE))
                     from console.commands import Console
                     from console.observe import Observer
@@ -789,14 +825,15 @@ def main(argv=None):
                     install(app, Console(Observer(rt.shm, gpu=str(a.gpu).split(",")[0]), api=url))
                 fj = "/dev/shm/%s.frontend.json" % rt.shm
                 with open(os.open(fj, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-                    json.dump(dict(url=url, console=None if auth.enabled else url + "/console", pid=os.getpid()), f)
+                    json.dump(dict(url=url, console=None if auth.enabled or not a.local_only else url + "/console",
+                                   pid=os.getpid()), f)
             except Exception as ex:  # noqa: BLE001 - the API works without the console
                 log(event="warn", msg="console unavailable: %r" % ex)
             nonlocal server
-            server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=a.port, log_level="warning",
+            server = uvicorn.Server(uvicorn.Config(app, host=a.host, port=a.port, log_level="warning",
                                                    timeout_keep_alive=30, timeout_graceful_shutdown=5))
             rt.mark_serving()
-            log(event="serving", url="http://127.0.0.1:%d" % a.port, model=name, shm=rt.shm, agentd=rt.agd,
+            log(event="serving", url=url, host=a.host, model=name, shm=rt.shm, agentd=rt.agd,
                 lane=rt.lane.c.lane, agentd_lane=rt.agents.cl.r.g32("lane") if rt.agents else None,
                 agents_off=rt.agents_off)
             loop = asyncio.get_running_loop()

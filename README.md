@@ -181,6 +181,21 @@ with GcpuSandbox("http://127.0.0.1:8820", api_key="sk-acme", encrypted=True) as 
         print(branch.diff())                      # diff without host git
 ```
 
+## Run any Hugging Face model
+
+```bash
+./gcpu run Qwen/Qwen3-8B                        # downloads it, then serves an OpenAI-compatible API on :8811
+./gcpu pull meta-llama/Llama-3.1-8B-Instruct --dir /big/disk/llama   # download into a folder you choose
+./gcpu config set models_dir /big/disk/models   # or move the default folder for all models
+./gcpu run Qwen3-8B --gpu 1 --gpu-mem 0.9 --save   # any server option; --save remembers it for this model
+./gcpu run Qwen3-8B --gpu auto -d               # on an idle GPU, in the background
+./gcpu chat Qwen3-8B "Hello"                    # ask it (tokens/s shown); gcpu ps / logs / stop
+./gcpu models                                   # what you have; gcpu rm / gcpu info / gcpu doctor
+```
+
+Before downloading, `gcpu` checks that GCPU can run the model (architecture, weight format), the size, the free disk
+space and whether it fits on one GPU, and it fetches only the files it needs. Details: [docs/MODELS.md](docs/MODELS.md).
+
 ## Run the whole computer
 
 To run the model and the agent OS together on the GPU, see [docs/QWEN4_SETUP.md](docs/QWEN4_SETUP.md) and
