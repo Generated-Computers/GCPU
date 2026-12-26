@@ -240,6 +240,8 @@ class OutputParser:
         self.reasoning, self.content, self.tool_calls = "", "", []
         self.buf = []
         self.n = 0
+        self.h = getattr(ct, "harmony", None)            # harmony channels instead of <think> / <tool_call>
+        self.hstate, self.hbuf, self.htool = "between", [], None
 
     def _flush(self):
         s = self.det.flush()
@@ -258,9 +260,56 @@ class OutputParser:
             self.content += s
             out.append(("content", s))
 
+    def _hclose(self, out):
+        """End of a harmony message: flush its text, or turn a function call's body into a tool call."""
+        if self.hstate == "tool":
+            body = self.tok.decode(self.buf, skip_special_tokens=True).strip()
+            try:
+                args = json.loads(body) if body else {}
+            except ValueError:
+                args = None
+            if isinstance(args, dict) and self.tools:
+                c = dict(name=self.htool, arguments=args, id="call_" + uuid.uuid4().hex[:24])
+                self.tool_calls.append(c)
+                out.append(("tool_call", c))
+            else:                                       # no tools asked for, or not JSON: keep it visible as text
+                self.mode = "content"
+                self._text(body, out)
+            self.buf = []
+        elif self.hstate == "msg":
+            self._text(self._flush(), out)
+        self.hstate = "between"
+
+    def _harmony(self, t):
+        out, h = [], self.h
+        if t == h["channel"] or t == h["start"]:
+            self._hclose(out)
+            self.hstate, self.hbuf = ("channel" if t == h["channel"] else "role"), []
+        elif t == h["message"]:
+            head = self.tok.decode(self.hbuf, skip_special_tokens=False).strip()
+            m = re.search(r"to=functions\.([\w.\-]+)", head)
+            if m:                                       # commentary to=functions.NAME <|constrain|>json
+                self.hstate, self.htool, self.buf = "tool", m.group(1), []
+            else:
+                self.hstate = "msg"
+                self.mode = "think" if head.split()[:1] == ["analysis"] else "content"
+        elif t in (h["end"], h["call"], h["ret"]) or t in self.ct.eos:
+            self._hclose(out)
+        elif self.hstate in ("channel", "role"):
+            self.hbuf.append(t)
+        elif self.hstate == "tool":
+            self.buf.append(t)
+        else:
+            if self.hstate == "between":                # text outside any message: show it as content
+                self.hstate, self.mode = "msg", "content"
+            self._text(self.det.push(t), out)
+        return out
+
     def push(self, t):
         out = []
         self.n += 1
+        if self.h:
+            return self._harmony(t)
         if t in self.ct.eos:
             return out
         if self.mode == "tool":
@@ -296,6 +345,9 @@ class OutputParser:
 
     def finish(self):
         out = []
+        if self.h:
+            self._hclose(out)
+            return out
         if self.mode == "tool":                         # cut off inside a call (max_tokens): keep as text
             body = self.tok.decode(self.buf, skip_special_tokens=False)
             self.mode = "content"

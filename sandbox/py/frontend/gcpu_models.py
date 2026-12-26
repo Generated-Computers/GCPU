@@ -275,15 +275,19 @@ def generative(arch):
 # attention layer kinds that each need a KV cache of their own; GCPU's engine runs models with one (plus the recurrent
 # state of linear-attention layers). Model types that mix them even where config.json lists no layer_types:
 PAGED_KINDS = {"full_attention", "sliding_attention", "chunked_attention", "local_attention"}
-MIXED_TYPES = {"gemma2", "gemma3", "gemma3_text", "gemma3n", "gemma3n_text", "cohere2", "gpt_oss", "llama4", "llama4_text"}
+MIXED_TYPES = {"gemma2", "gemma3", "gemma3_text", "gemma3n", "gemma3n_text", "cohere2", "gpt_oss"}
 
 
 def mixed_attention(cfg_json):
+    """"one": full + sliding-window attention only (GCPU runs it with one KV cache), "recurrent": mixed and with
+    recurrent layers too (not supported), None: one kind of attention."""
     t = cfg_json.get("text_config") or cfg_json
     kinds = set(t.get("layer_types") or [])
     if kinds:
-        return len(kinds & PAGED_KINDS) > 1
-    return str(t.get("model_type") or cfg_json.get("model_type") or "").lower() in MIXED_TYPES
+        if len(kinds & PAGED_KINDS) <= 1:
+            return None
+        return "one" if not (kinds - PAGED_KINDS) else "recurrent"
+    return "one" if str(t.get("model_type") or cfg_json.get("model_type") or "").lower() in MIXED_TYPES else None
 
 
 def describe(cfg_json, archs):
@@ -305,10 +309,14 @@ def describe(cfg_json, archs):
             out["notes"].append("%s is not in this vLLM's model list" % arch)
         elif not generative(arch):
             out["notes"].append("%s is an embedding or classification model; GCPU serves text generation" % arch)
-    if mixed_attention(c):
+    mixed = mixed_attention(c)
+    if mixed == "recurrent":
         out["supported"] = False
-        out["notes"].append("it mixes full and sliding-window attention layers (two KV caches); GCPU's engine runs models "
-                            "with one")
+        out["notes"].append("it mixes full, sliding-window and recurrent layers; GCPU's engine runs one attention KV cache "
+                            "next to recurrent state")
+    elif mixed == "one":
+        out["notes"].append("full + sliding-window attention: the window layers keep every block like full attention "
+                            "(more KV memory than vLLM's)")
     if mtp and not mtype.startswith("qwen4"):
         out["notes"].append("it has MTP layers, but GCPU speculates with them only on Qwen4-style models (set spec_mtp "
                             "to try); it decodes without speculation")

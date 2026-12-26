@@ -37,6 +37,28 @@ import torch
 from ..engine import GRAPH_CATCHUP, GRAPH_DECODE, GRAPH_DRAFT, GRAPH_PREFILL_CONT, GRAPH_PREFILL_FRESH, GRAPH_VERIFY
 from .common import capture_raw
 
+PAGED_KINDS = {"full_attention", "sliding_attention", "chunked_attention", "local_attention"}
+MIXED_TYPES = {"gemma2", "gemma3", "gemma3_text", "gemma3n", "gemma3n_text", "cohere2", "gpt_oss"}
+
+
+def one_kv_group(model_path):
+    """Should vLLM put every attention layer in one KV cache group? Yes for models that mix full and sliding-window
+    attention and have no recurrent layers: gcpu's loop runs one paged group (GCPU_ONE_KV_GROUP=0: never)."""
+    if os.environ.get("GCPU_ONE_KV_GROUP") == "0":
+        return False
+    import json
+    try:
+        with open(os.path.join(model_path, "config.json"), encoding="utf-8") as f:
+            c = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return False
+    t = c.get("text_config") or c
+    kinds = set(t.get("layer_types") or [])
+    if kinds:
+        return len(kinds & PAGED_KINDS) > 1 and not (kinds - PAGED_KINDS)
+    return str(t.get("model_type") or c.get("model_type") or "").lower() in MIXED_TYPES
+
+
 GRAPH_KINDS = (GRAPH_DECODE, GRAPH_PREFILL_FRESH, GRAPH_PREFILL_CONT, GRAPH_VERIFY, GRAPH_DRAFT, GRAPH_CATCHUP)
 
 
@@ -198,7 +220,10 @@ class VLLM32Adapter:
                           # recurrent-state page size; a larger block packs more tokens into each page)
                           **({"block_size": int(os.environ["GCPU_KV_BLOCK"])} if os.environ.get("GCPU_KV_BLOCK") else {}),
                           **({"speculative_config": {"method": "mtp", "num_speculative_tokens": self.spec_k}}
-                             if self.spec_k else {}))
+                             if self.spec_k else {}),
+                          # full + sliding-window attention (gpt-oss, Gemma 2/3): one KV cache group, so the window
+                          # layers keep every block like full attention (their kernels still look at the window only)
+                          **({"disable_hybrid_kv_cache_manager": True} if one_kv_group(self.model_path) else {}))
         self.cfg = cfg = args.create_engine_config()
         cfg.parallel_config.rank = self.rank        # vLLM keys its compile cache by rank
         self._cfg_ctx = set_current_vllm_config(cfg)

@@ -109,6 +109,10 @@ class ChatTokens:
         self.tool, self.tool_end = one("<tool_call>"), one("</tool_call>")
         self.think, self.think_end = one("<think>"), one("</think>")
         self.tools = self.tool is not None and self.tool_end is not None
+        # OpenAI's harmony format (gpt-oss): <|channel|>analysis<|message|>...<|end|><|start|>assistant<|channel|>final...
+        h = {k: one(s) for k, s in (("start", "<|start|>"), ("channel", "<|channel|>"), ("message", "<|message|>"),
+                                     ("end", "<|end|>"), ("call", "<|call|>"), ("ret", "<|return|>"))}
+        self.harmony = h if all(h[k] is not None for k in ("start", "channel", "message", "end")) else None
         if not self.eos:
             raise ValueError("the tokenizer defines no end-of-turn token")
 

@@ -148,12 +148,19 @@ On one B300 with vLLM 0.32, each model downloaded with `gcpu pull` (or already o
 | Qwen/Qwen3-8B | bf16 | right | 45 s | 263 tokens/s |
 | Qwen/Qwen3-8B-FP8 | fp8 | right | 65 s | 256 tokens/s |
 | Qwen3-30B-A3B (MoE) | bf16 | right | 90 s | 319 tokens/s |
+| Gemma 3 1B (unsloth/gemma-3-1b-it) | bf16, full + sliding attention | right | 50 s | 703 tokens/s |
+| Gemma 2 2B (unsloth/gemma-2-2b-it) | bf16, full + sliding attention | right | 40 s | 460 tokens/s |
+| openai/gpt-oss-20b | mxfp4, full + sliding attention, harmony | right | 80 s | 499 tokens/s |
 
 Qwen4-35B-A3B FP8 and Qwen3.8-Flash-Next NVFP4 run on the same engine path ([B300_RESULTS.md](B300_RESULTS.md)).
 
-Not supported, and said so before downloading: models that mix full and sliding-window attention layers (gpt-oss,
-Gemma 2/3, Cohere 2, Llama 4), since they need two KV caches and GCPU's engine runs one; embedding and classification
-models; GGUF, ONNX and MLX files. Gated models need their license accepted on Hugging Face first.
+Models that mix full and sliding-window attention (gpt-oss, Gemma 2/3, Cohere 2) run with one KV cache: the window
+layers keep every block like full attention, so they use more KV memory than in vLLM, and their kernels still look at
+the window only. gpt-oss answers in OpenAI's harmony format; the chat API returns its analysis channel as
+`reasoning_content`, the final channel as `content` and `commentary to=functions.NAME` as tool calls.
+
+Not supported, and said so before downloading: models that mix full, sliding-window and recurrent layers; embedding and
+classification models; GGUF, ONNX and MLX files. Gated models need their license accepted on Hugging Face first.
 
 Speed through the chat API, Qwen3-8B, same GPU, 256-token answers, clients sending back to back (output tokens/s):
 

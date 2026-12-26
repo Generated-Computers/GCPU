@@ -87,7 +87,21 @@ def stub_tests():
     cl = model_tok.ChatTokens(ll)
     assert cl.eos == (1, 2) and not cl.tools and cl.think is None and not cl.opens_thinking(ll.encode("hi<|eot_id|>"))
     assert parse(ll, cl, ll.encode("plain <think> text<|eot_id|>"), False, None) == ("", "plain <think> text", [])
-    print("PASS stub tokenizer: tool calls (XML and JSON), thinking, stop tokens, models without these tokens")
+    # OpenAI harmony format (gpt-oss): channels, not <think> / <tool_call>
+    hs = {"<|start|>": 20, "<|channel|>": 21, "<|message|>": 22, "<|end|>": 23, "<|return|>": 24, "<|call|>": 25,
+          "<|constrain|>": 26}
+    th = Stub(hs, "<|return|>")
+    ch = model_tok.ChatTokens(th)
+    assert ch.harmony and not ch.tools
+    a = th.encode("<|channel|>analysis<|message|>think hard<|end|><|start|>assistant<|channel|>final<|message|>Paris<|return|>")
+    assert parse(th, ch, a, False) == ("think hard", "Paris", []), parse(th, ch, a, False)
+    c = th.encode('<|channel|>analysis<|message|>need it<|end|><|start|>assistant<|channel|>commentary '
+                  'to=functions.get_weather <|constrain|>json<|message|>{"city": "Paris", "days": 2}<|call|>')
+    assert parse(th, ch, c, False) == ("need it", "", [("get_weather", ARGS)]), parse(th, ch, c, False)
+    assert parse(th, ch, c, False, tools=None)[1] == '{"city": "Paris", "days": 2}'     # no tools asked: text
+    assert parse(th, ch, th.encode("plain words"), False) == ("", "plain words", [])
+    assert parse(th, ch, th.encode("<|channel|>final<|message|>cut off"), False) == ("", "cut off", [])
+    print("PASS stub tokenizer: tool calls (XML and JSON), thinking, stop tokens, models without these tokens, harmony")
 
 
 def model_tests(d):

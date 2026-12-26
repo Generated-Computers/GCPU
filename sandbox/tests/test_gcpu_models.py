@@ -182,11 +182,14 @@ class Renames(unittest.TestCase):
 
     def test_mixed_attention(self):
         both = {"model_type": "gpt_oss", "layer_types": ["sliding_attention", "full_attention"]}
-        self.assertTrue(gm.mixed_attention(both))
-        self.assertFalse(gm.describe(dict(both, architectures=["GptOssForCausalLM"]), {"GptOssForCausalLM"})["supported"])
-        self.assertFalse(gm.mixed_attention({"text_config": {"layer_types": ["linear_attention", "full_attention"]}}))
-        self.assertTrue(gm.mixed_attention({"model_type": "gemma3", "text_config": {"model_type": "gemma3_text"}}))
-        self.assertFalse(gm.mixed_attention({"model_type": "mistral", "sliding_window": None}))
+        self.assertEqual(gm.mixed_attention(both), "one")
+        self.assertTrue(gm.describe(dict(both, architectures=["GptOssForCausalLM"]), {"GptOssForCausalLM"})["supported"])
+        self.assertIsNone(gm.mixed_attention({"text_config": {"layer_types": ["linear_attention", "full_attention"]}}))
+        three = {"layer_types": ["linear_attention", "full_attention", "sliding_attention"], "architectures": ["X"]}
+        self.assertEqual(gm.mixed_attention(three), "recurrent")
+        self.assertFalse(gm.describe(three, {"X"})["supported"])
+        self.assertEqual(gm.mixed_attention({"model_type": "gemma3", "text_config": {"model_type": "gemma3_text"}}), "one")
+        self.assertIsNone(gm.mixed_attention({"model_type": "mistral", "sliding_window": None}))
 
     def test_describe(self):
         d = gm.describe({"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "torch_dtype": "bfloat16"},
