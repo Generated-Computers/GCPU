@@ -131,6 +131,27 @@ if os.environ.get("GCPU_MEMCPY_KERNEL_ONLY") == "1":
         raise RuntimeError(f"Rebuild memcpy_fix.so with `make memcpy-fix ARCH=<your arch>` (see docs/blackwell-sm120.md; {e})") from e
 
 
+# Merge the chains of tiny device-to-device copy nodes that vLLM's metadata builders leave in every captured step into
+# one kernel node each (libgcpu_core's gcpu_graph_merge_copies). MERGED counts [graphs touched, copy nodes merged].
+_MERGE_COPIES = os.environ.get("GCPU_MERGE_COPIES", "0") == "1"
+MERGED = [0, 0]
+
+
+def _merge_copies(raw):
+    from ..engine import lib
+    L = lib()
+    L.gcpu_graph_merge_copies.argtypes = [ctypes.c_void_p]
+    L.gcpu_graph_merge_copies.restype = ctypes.c_int
+    rc = L.gcpu_graph_merge_copies(ctypes.c_void_p(raw))
+    if rc < 0:
+        err = L.gcpu_engine_error().decode()
+        cleanup = _cu().cuGraphDestroy(ctypes.c_void_p(raw))
+        raise RuntimeError(f"merging the copy nodes of a captured graph failed (rc={rc}: {err}; graph destroy rc={cleanup})")
+    if rc:
+        MERGED[0] += 1
+        MERGED[1] += rc
+
+
 def capture_raw(step, stream, pool, keep):
     """Run step() once (warm-up), then capture it and return the raw cudaGraph_t as an int.
 
@@ -151,6 +172,8 @@ def capture_raw(step, stream, pool, keep):
     torch.cuda.synchronize()
     if rc1 or rc2 or not raw.value:
         raise RuntimeError(f"capture handoff failed: {rc1}, {rc2}")
+    if _MERGE_COPIES:
+        _merge_copies(raw.value)
     if _MEMCPY_FIX is not None:
         rc = _MEMCPY_FIX.convert_memcpy_nodes_v2(raw, 0)
         if rc < 0:

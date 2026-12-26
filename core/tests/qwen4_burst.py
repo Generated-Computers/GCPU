@@ -74,6 +74,7 @@ def main():
                  "--decode-buckets", "1,2,4,8,16,32,64", "--gpu-mem", "0.85"] + \
                 (["--spec-mtp", str(a.mtp)] if a.mtp else []) + a.boot_extra.split()
         p, ready = boot(a.model, a.gpu, shm, extra, a.out + ".boot.log")
+        out["boot"] = {k: ready.get(k) for k in ("merged_copies", "graph_ms")}
         freeze = "--debug-steps" not in a.boot_extra      # debug steps: the boot process drives the loop
         if freeze:
             os.kill(p.pid, signal.SIGSTOP)

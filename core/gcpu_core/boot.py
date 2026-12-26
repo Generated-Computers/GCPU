@@ -40,6 +40,12 @@ def claim_shm(name, probe_s=0.3):
     os.unlink(path)
 
 
+def _merged_copies():
+    """[graphs, copy nodes] that GCPU_MERGE_COPIES=1 merged (None when off)."""
+    from .adapters import common
+    return list(common.MERGED) if common._MERGE_COPIES else None
+
+
 def resident_blocks(a):
     """Thread blocks of GCPU's own kernels that stay resident while the model runs: agentd's dispatcher and workers,
     python3's serve kernels (plus the bridge kernel of its MPS sidecar) and the C toolchain's slots. Each can take a
@@ -326,7 +332,7 @@ def main(argv=None):
                 graph_ms={(f"v{r}x{sz // r}" if k == GRAPH_VERIFY and a.adapter == "vllm32" else
                            f"{'dmvxfcu'[k - 1]}{sz // r if k >= 5 else sz}{'x%d' % r if k >= 5 and r > 1 else ''}"): round(t / 1e6, 2)
                           for k, sz, r, _, t in graphs},
-                spec_ngram=a.spec_ngram, spec_draft=a.spec_draft, spec_mtp=a.spec_mtp,
+                spec_ngram=a.spec_ngram, spec_draft=a.spec_draft, spec_mtp=a.spec_mtp, merged_copies=_merged_copies(),
                 spec_k=a.spec_k if a.spec_draft else a.spec_mtp, verify_sizes=ver,
                 attn_backend=getattr(ad, "backend", getattr(ad, "attn", None)), load_s=round(t_load - t0, 1), capture_s=round(t_cap - t_load, 1),
                 instantiate_s=round(t_inst - t_cap, 1), gpu_mem_gib=round(torch.cuda.memory_reserved() / 2**30, 1),

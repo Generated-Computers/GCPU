@@ -49,6 +49,9 @@
 #include <cstring>
 #include <ctime>
 #include <random>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #define MAXB 64                 // max rows (sequences) per step
@@ -2768,6 +2771,148 @@ struct Engine {
     size_t cc_buf_bytes = 0;
     cudaStream_t cc_stream = nullptr;
 };
+
+// ------------------------------------------------------------------------------------------------
+// Captured copies, merged. A model step captured with vLLM's metadata builders inside it (gcpu has no host step to
+// run them) carries dozens of tiny device-to-device copies, one per cache group (hybrid models: the recurrent state
+// indices of every GDN layer group), each a memcpy node of ~1.4 us that runs alone. gcpu_graph_merge_copies() turns
+// every chain of such copy nodes (each the only successor of the one before, on this device, no copy touching another's
+// bytes) into one kernel node that does them all; its table travels in the kernel's parameters, so nothing is written
+// to device memory while the graph is being built.
+#define GCPU_MERGE_MAX 64
+struct GcpuCopyEnt { unsigned long long dst, src, dpitch, spitch; uint32_t width, height; };
+struct GcpuCopyTab { uint32_t n, pad; GcpuCopyEnt e[GCPU_MERGE_MAX]; };
+
+__global__ void __launch_bounds__(256) multi_copy_kernel(const GcpuCopyTab t) {
+    if (blockIdx.x >= t.n) return;
+    const GcpuCopyEnt c = t.e[blockIdx.x];
+    const size_t total = (size_t)c.width * c.height;
+    if (((c.dst | c.src | c.dpitch | c.spitch | c.width) & 3) == 0) {
+        const size_t w4 = c.width >> 2;
+        for (size_t i = threadIdx.x; i < (total >> 2); i += blockDim.x) {
+            const size_t r = i / w4, col = i % w4;
+            ((uint32_t *)(c.dst + r * c.dpitch))[col] = ((const uint32_t *)(c.src + r * c.spitch))[col];
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < total; i += blockDim.x) {
+            const size_t r = i / c.width, col = i % c.width;
+            ((unsigned char *)(c.dst + r * c.dpitch))[col] = ((const unsigned char *)(c.src + r * c.spitch))[col];
+        }
+    }
+}
+
+#if CUDART_VERSION >= 13000
+#define GCPU_NODE_DEPS(n, d, c)       cudaGraphNodeGetDependencies((n), (d), nullptr, (c))
+#define GCPU_NODE_DEPENDENTS(n, d, c) cudaGraphNodeGetDependentNodes((n), (d), nullptr, (c))
+#define GCPU_ADD_DEPS(g, f, t, c)     cudaGraphAddDependencies((g), (f), (t), nullptr, (c))
+#else
+#define GCPU_NODE_DEPS(n, d, c)       cudaGraphNodeGetDependencies((n), (d), (c))
+#define GCPU_NODE_DEPENDENTS(n, d, c) cudaGraphNodeGetDependentNodes((n), (d), (c))
+#define GCPU_ADD_DEPS(g, f, t, c)     cudaGraphAddDependencies((g), (f), (t), (c))
+#endif
+
+// One copy node as a table entry, if it can be merged: a plain device-to-device copy on the current device, at most
+// 2-D, no arrays, at most 1 MiB (larger copies run as well as memcpy nodes).
+static bool copy_entry(cudaGraphNode_t nd, int dev, GcpuCopyEnt *e) {
+    cudaGraphNodeType t;
+    if (cudaGraphNodeGetType(nd, &t) != cudaSuccess || t != cudaGraphNodeTypeMemcpy) return false;
+    cudaMemcpy3DParms p = {};
+    if (cudaGraphMemcpyNodeGetParams(nd, &p) != cudaSuccess) return false;
+    if (p.srcArray || p.dstArray || !p.srcPtr.ptr || !p.dstPtr.ptr) return false;
+    if (p.kind != cudaMemcpyDeviceToDevice && p.kind != cudaMemcpyDefault) return false;
+    if (p.extent.depth != 1 || !p.extent.width || !p.extent.height || p.srcPos.z || p.dstPos.z) return false;
+    if ((size_t)p.extent.width * p.extent.height > (1u << 20) || p.extent.width > 0xffffffffu) return false;
+    const size_t sp = p.extent.height > 1 ? p.srcPtr.pitch : p.extent.width, dp = p.extent.height > 1 ? p.dstPtr.pitch : p.extent.width;
+    const unsigned long long src = (unsigned long long)p.srcPtr.ptr + p.srcPos.y * p.srcPtr.pitch + p.srcPos.x;
+    const unsigned long long dst = (unsigned long long)p.dstPtr.ptr + p.dstPos.y * p.dstPtr.pitch + p.dstPos.x;
+    for (unsigned long long a : {src, dst}) {
+        cudaPointerAttributes pa = {};
+        if (cudaPointerGetAttributes(&pa, (const void *)a) != cudaSuccess) { cudaGetLastError(); return false; }
+        if (pa.type != cudaMemoryTypeDevice || pa.device != dev) return false;
+    }
+    *e = {dst, src, dp, sp, (uint32_t)p.extent.width, (uint32_t)p.extent.height};
+    return true;
+}
+
+static bool copy_overlaps(const GcpuCopyEnt &a, const GcpuCopyEnt &b) {
+    auto span = [](unsigned long long base, unsigned long long pitch, const GcpuCopyEnt &c) {
+        return std::make_pair(base, base + (c.height - 1) * pitch + c.width);
+    };
+    auto hit = [](std::pair<unsigned long long, unsigned long long> x, std::pair<unsigned long long, unsigned long long> y) {
+        return x.first < y.second && y.first < x.second;
+    };
+    const auto ad = span(a.dst, a.dpitch, a), as = span(a.src, a.spitch, a), bd = span(b.dst, b.dpitch, b), bs = span(b.src, b.spitch, b);
+    return hit(ad, bd) || hit(ad, bs) || hit(as, bd);
+}
+
+// Returns how many copy nodes were merged away (0: nothing to do), or < 0 on an error (gcpu_engine_error() says
+// which); after an error the graph may be half rewritten and must not be used.
+extern "C" int gcpu_graph_merge_copies(void *graph_h) {
+    cudaGraph_t g = (cudaGraph_t)graph_h;
+    int dev = -1;
+    TRY(cudaGetDevice(&dev));
+    size_t n = 0;
+    TRY(cudaGraphGetNodes(g, nullptr, &n));
+    if (n < 2) return 0;
+    std::vector<cudaGraphNode_t> nodes(n);
+    TRY(cudaGraphGetNodes(g, nodes.data(), &n));
+    std::unordered_map<cudaGraphNode_t, GcpuCopyEnt> ok;
+    for (cudaGraphNode_t nd : nodes) { GcpuCopyEnt e; if (copy_entry(nd, dev, &e)) ok[nd] = e; }
+    if (ok.size() < 2) return 0;
+    auto deps = [](cudaGraphNode_t nd, std::vector<cudaGraphNode_t> &out) -> int {
+        size_t k = 0; TRY(GCPU_NODE_DEPS(nd, nullptr, &k)); out.resize(k); if (k) TRY(GCPU_NODE_DEPS(nd, out.data(), &k)); return 0;
+    };
+    auto dependents = [](cudaGraphNode_t nd, std::vector<cudaGraphNode_t> &out) -> int {
+        size_t k = 0; TRY(GCPU_NODE_DEPENDENTS(nd, nullptr, &k)); out.resize(k); if (k) TRY(GCPU_NODE_DEPENDENTS(nd, out.data(), &k)); return 0;
+    };
+    // a chain link a -> b: b is a's only dependent and a is b's only dependency, both mergeable copies
+    std::unordered_map<cudaGraphNode_t, cudaGraphNode_t> next;
+    std::unordered_set<cudaGraphNode_t> has_prev;
+    std::vector<cudaGraphNode_t> tmp, tmp2;
+    for (auto &kv : ok) {
+        if (dependents(kv.first, tmp) < 0) return -1;
+        if (tmp.size() != 1 || !ok.count(tmp[0])) continue;
+        if (deps(tmp[0], tmp2) < 0) return -1;
+        if (tmp2.size() != 1 || tmp2[0] != kv.first) continue;
+        next[kv.first] = tmp[0];
+        has_prev.insert(tmp[0]);
+    }
+    int merged = 0;
+    for (cudaGraphNode_t nd : nodes) {                      // chains in graph order, from their first node
+        if (!ok.count(nd) || has_prev.count(nd) || !next.count(nd)) continue;
+        std::vector<cudaGraphNode_t> chain{nd};
+        for (auto it = next.find(nd); it != next.end(); it = next.find(it->second)) chain.push_back(it->second);
+        // cut the chain where a copy touches the bytes of an earlier one in its run (order would then matter)
+        size_t i = 0;
+        while (i < chain.size()) {
+            size_t j = i + 1;
+            while (j < chain.size() && j - i < GCPU_MERGE_MAX) {
+                bool clash = false;
+                for (size_t q = i; q < j && !clash; ++q) clash = copy_overlaps(ok[chain[q]], ok[chain[j]]);
+                if (clash) break;
+                ++j;
+            }
+            if (j - i >= 2) {                               // replace chain[i, j) by one kernel node
+                std::vector<cudaGraphNode_t> in, out;
+                if (deps(chain[i], in) < 0 || dependents(chain[j - 1], out) < 0) return -1;
+                GcpuCopyTab tab = {};
+                tab.n = (uint32_t)(j - i);
+                for (size_t q = i; q < j; ++q) tab.e[q - i] = ok[chain[q]];
+                void *args[] = {&tab};
+                cudaKernelNodeParams kp = {};
+                kp.func = (void *)multi_copy_kernel;
+                kp.gridDim = dim3(tab.n); kp.blockDim = dim3(256); kp.kernelParams = args;
+                cudaGraphNode_t k;
+                TRY(cudaGraphAddKernelNode(&k, g, in.data(), in.size(), &kp));
+                for (cudaGraphNode_t o : out) TRY(GCPU_ADD_DEPS(g, &k, &o, 1));
+                for (size_t q = i; q < j; ++q) TRY(cudaGraphDestroyNode(chain[q]));
+                merged += (int)(j - i);
+            }
+            i = j;
+        }
+    }
+    return merged;
+}
 
 extern "C" const char *gcpu_engine_error() { return g_err; }
 extern "C" size_t gcpu_abi_sizes(uint32_t which) {
