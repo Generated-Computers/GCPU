@@ -131,6 +131,8 @@ struct State {
     float acc_all;                // running acceptance rate of all drafts (new requests start from it)
     float pos_t[MAX_DRAFT], pos_a[MAX_DRAFT];   // per draft position, all requests: tries and acceptances (decayed)
     uint32_t declined;            // steps in a row that declined to speculate although drafts were available
+    uint32_t sel_last;            // the step switch's branch as last set (it keeps its value between iterations);
+                                  // 0xFFFFFFFF: unknown (reset before every launch)
     uint64_t stat[GCPU_NSTAT];
     // hybrid prompt cache: pages the copy kernel copies this iteration (after sched, before the model step)
     uint32_t ncopy, nsave, cp_src[MAXCP], cp_dst[MAXCP];   // [0, nsave): saves (phase 1), then restores
@@ -284,8 +286,14 @@ __host__ __device__ __forceinline__ uint64_t mulm(uint64_t a, uint64_t b) {   //
 __device__ __forceinline__ uint64_t ld_acquire_sys(const uint64_t *p) {
     return cuda::atomic_ref<uint64_t, cuda::thread_scope_system>(*const_cast<uint64_t *>(p)).load(cuda::memory_order_acquire);
 }
+__device__ __forceinline__ uint64_t ld_relaxed_sys(const uint64_t *p) {
+    return cuda::atomic_ref<uint64_t, cuda::thread_scope_system>(*const_cast<uint64_t *>(p)).load(cuda::memory_order_relaxed);
+}
 __device__ __forceinline__ void st_release_sys(uint64_t *p, uint64_t v) {
     cuda::atomic_ref<uint64_t, cuda::thread_scope_system>(*p).store(v, cuda::memory_order_release);
+}
+__device__ __forceinline__ void st_relaxed_sys(uint64_t *p, uint64_t v) {
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_system>(*p).store(v, cuda::memory_order_relaxed);
 }
 __device__ __forceinline__ uint64_t globaltimer() {
     uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t;
@@ -639,7 +647,7 @@ __device__ void evict(const Dev *D, State *S, uint32_t want) {
             const uint32_t n = min(total, need);
             if (total < need) S->lru_head = head + w;
             s_got = got + n; S->n_evictable -= n;
-            S->stat[GCPU_STAT_CACHE_EVICTIONS] += n;
+            stat_add(S, GCPU_STAT_CACHE_EVICTIONS, n);
         }
         __syncthreads();
     }
@@ -856,7 +864,7 @@ __device__ void insert_block(const Dev *D, State *S, uint32_t s, uint32_t i, uin
             if (D->bk_ref[c]++ == 0) { D->bk_lru[c] = NONE32; S->n_evictable--; }   // share the cached copy
             blk[i] = c;
             D->bk_ref[b] = 0; D->free_blocks[S->kv_top++] = b;
-            S->stat[GCPU_STAT_CACHE_DEDUPS]++;
+            stat_add(S, GCPU_STAT_CACHE_DEDUPS, 1);
             return;
         }
         D->bk_ht[c] = NONE32;      // stale entry (orphaned by an eviction, or a key collision): take it over
@@ -867,7 +875,7 @@ __device__ void insert_block(const Dev *D, State *S, uint32_t s, uint32_t i, uin
     D->ht_val[h] = b; D->bk_ht[b] = h; D->bk_key[b] = key; D->bk_parent[b] = parent; D->bk_pgen[b] = pgen;
     uint32_t *dst = D->bk_tok + (size_t)b * BS;
     for (uint32_t j = 0; j < BS; ++j) dst[j] = row[(size_t)i * BS + j];
-    S->stat[GCPU_STAT_CACHE_INSERTS]++;
+    stat_add(S, GCPU_STAT_CACHE_INSERTS, 1);
 }
 
 // Rare upkeep: rebuild the hash table when tombstones pile up; compact the LRU ring when stale entries pile up.
@@ -1086,6 +1094,16 @@ __global__ void __launch_bounds__(32 * PICK_WARPS) pick_kernel(const Dev *__rest
     if (lane == 0) S->lg_tok[j] = bt == 0xFFFFFFFFu ? 0u : bt;
 }
 
+// dst[0, n) = src[0, n) by the calling warp: four loads in flight per lane.
+__device__ __forceinline__ void copy_blocks(int32_t *dst, const uint32_t *src, uint32_t n) {
+    for (uint32_t k0 = threadIdx.x % 32; k0 < n; k0 += 128) {
+        uint32_t v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) if (k0 + 32 * u < n) v[u] = src[k0 + 32 * u];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) if (k0 + 32 * u < n) dst[k0 + 32 * u] = (int32_t)v[u];
+    }
+}
 // ------------------------------------------------------------------------------------------------
 // scheduler (one block). Thread 0 makes the decisions from shared-memory copies; per-row and per-block work
 // (bookkeeping, token publishing, cache lookups, KV block moves, input-buffer writes) runs on all threads.
@@ -1096,7 +1114,11 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     const uint32_t L = D->b.max_model_len, NL = D->b.nlanes;
     const uint64_t t_start = globaltimer();
     __shared__ unsigned long long s_rtail[GCPU_MAX_CLIENTS];   // lanes' req_tail, read once per iteration
+    __shared__ unsigned long long s_rhead[GCPU_MAX_CLIENTS];   // lanes' req_head (S->req_head, kept in step)
     __shared__ uint8_t s_lfull[GCPU_MAX_CLIENTS], s_lskip[GCPU_MAX_CLIENTS];   // token ring nearly full; skip lane
+    __shared__ uint32_t s_ladd[GCPU_MAX_CLIENTS];              // tokens this iteration's bookkeeping gives each lane
+    __shared__ uint32_t s_stop0;                               // ctrl->stop, read once per iteration
+    if (tid < NL) s_ladd[tid] = 0;
 
     if (tid == 0) { S->ncopy = 0; S->nsave = 0; }              // the last iteration's copies have run
     __syncthreads();
@@ -1107,8 +1129,9 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     // positions up to and including the first one that differs from the draft (or ends the turn). With the
     // sampling noise keyed by position, this is exactly the output of decoding one token at a time.
     __shared__ uint32_t s_prod[MAXB], s_fin[MAXB], s_po[MAXB + 1], s_nd, s_nacc, s_pt[8], s_pa[8], s_rlane[MAXB];
+    __shared__ uint32_t s_rslot[MAXB], s_ckat[MAXB], s_npub, s_nck, s_nfin;   // row's slot; checkpoint to save (0: none)
     const uint32_t nprev = S->op != OP_NONE ? S->nrows : 0;
-    if (tid == 0) { s_nd = 0; s_nacc = 0; }
+    if (tid == 0) { s_nd = 0; s_nacc = 0; s_npub = 0; s_nck = 0; s_nfin = 0; }
     if (tid < 8) { s_pt[tid] = 0; s_pa[tid] = 0; }
     if (tid == 0 && nprev) {
         stat_add(S, GCPU_STAT_SAMPLE_NS, t_start - S->t_sample);
@@ -1127,10 +1150,21 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             const uint64_t t0 = globaltimer();
             for (uint32_t r = 1; r < D->tp; ++r)
                 while (ld_acquire_sys(&D->parts->done[r]) < S->plan_seq) __nanosleep(100);
-            S->stat[GCPU_STAT_TP_WAIT_NS] += globaltimer() - t0;
+            stat_add(S, GCPU_STAT_TP_WAIT_NS, globaltimer() - t0);
         }
     }
     __syncthreads();
+    // The lanes' client-written counters and the stop flag come over PCIe (~1-2 us each): read them while the row
+    // threads (warps 0-1) do the bookkeeping, on threads that are idle until phase 2 (a barrier waits for loads in
+    // flight, so this is where they cost nothing). A record that lands meanwhile is taken at the next iteration. Phase
+    // 2 adds the acquire fence where a lane has a new record (its bytes are read after the tail); a stale tok_head only
+    // holds a lane back longer.
+    static_assert(SCHED_THREADS >= 128 + 2 * GCPU_MAX_CLIENTS && MAXB <= 127, "lane reads use threads 127..");
+    uint64_t lane_rd = 0;
+    if (tid >= 128 && tid < 128 + NL) lane_rd = ld_relaxed_sys(&ctrl->lane_in[tid - 128].req_tail);
+    else if (tid >= 128 + GCPU_MAX_CLIENTS && tid < 128 + GCPU_MAX_CLIENTS + NL)
+        lane_rd = ld_relaxed_sys(&ctrl->lane_in[tid - 128 - GCPU_MAX_CLIENTS].tok_head);
+    else if (tid == 127) lane_rd = *(volatile uint32_t *)&ctrl->stop;   // (into shared memory in phase 2)
     {
         uint32_t s = 0, ne = 0, flags = 0;
         uint32_t etok[MAX_DRAFT + 1], eidx[MAX_DRAFT + 1], eflg[MAX_DRAFT + 1];
@@ -1188,8 +1222,23 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 sl.hidx = S->row_qs[tid] + (sl.kv - 1 - S->row_p0[tid]);
                 sl.hstep = S->step_id;
             }
-            s_prod[tid] = ne; s_rlane[tid] = sl.lane;
+            s_prod[tid] = ne; s_rlane[tid] = sl.lane; s_rslot[tid] = s;
+            if (ne) atomicAdd(&s_ladd[sl.lane], ne);
             s_fin[tid] = !(flags & GCPU_TOK_FINAL) ? 0u : (flags & GCPU_TOK_PARKED) ? 2u : 1u;
+            if (s_fin[tid]) atomicAdd(&s_nfin, 1u);
+            // KV blocks this step completed (published to the prefix cache below), and the prompt-cache checkpoint
+            // this row reached, if any (saved below, once its prefix is published)
+            const uint32_t full = sl.kv / BS, add = D->prefix_cache && full > sl.cached ? full - sl.cached : 0u;
+            s_po[tid + 1] = add;
+            if (add) atomicAdd(&s_npub, add);
+            uint32_t at = 0;
+            if (D->n_ck) {
+                at = sl.ckpt && sl.kv == sl.ckpt ? sl.ckpt : sl.ckpt2 && sl.kv == sl.ckpt2 ? sl.ckpt2 : 0u;
+                if (!at && D->ck_stride && sl.gen == 0 && sl.kv && sl.kv < sl.len && sl.kv % D->ck_stride == 0) at = sl.kv;
+                if (at && (sl.cached + add) * BS < at) at = 0;
+                if (at) atomicAdd(&s_nck, 1u);
+            }
+            s_ckat[tid] = at;
         }
         __syncthreads();
         if (ne) {                                              // ring order = row order, per lane
@@ -1200,19 +1249,12 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             for (uint32_t e = 0; e < ne; ++e) write_tok(D, lane, S->tok_tail[lane] + pos + e, rid, eidx[e], etok[e], eflg[e]);
         }
         __syncthreads();
+        if (tid < NL && s_ladd[tid]) S->tok_tail[tid] += s_ladd[tid];   // each lane's tail once
         if (tid == 0) {
-            // each lane's tail once (rows of one lane are usually many: one client, one counter)
-            for (uint32_t j = 0; j < nprev; ++j) {
-                if (s_rlane[j] == NONE32) continue;
-                const uint32_t ln = s_rlane[j];
-                uint32_t add = 0;
-                for (uint32_t q = j; q < nprev; ++q) if (s_rlane[q] == ln) { add += s_prod[q]; if (q > j) s_rlane[q] = NONE32; }
-                S->tok_tail[ln] += add;
-            }
             S->op = OP_NONE;
             if (s_nd) S->acc_all = (64.0f * S->acc_all + (float)s_nacc) / (64.0f + (float)s_nd);   // same, over ~64 tries
         }
-        if (tid < 8 && s_pt[tid]) { S->stat[GCPU_STAT_POS_TRIED + tid] += s_pt[tid]; S->stat[GCPU_STAT_POS_ACC + tid] += s_pa[tid]; }
+        if (tid < 8 && s_pt[tid]) { stat_add(S, GCPU_STAT_POS_TRIED + tid, s_pt[tid]); stat_add(S, GCPU_STAT_POS_ACC + tid, s_pa[tid]); }
         if (tid < MAX_DRAFT && s_pt[tid]) {                    // the planner's per-position rates (~1-2k tries each)
             S->pos_t[tid] += (float)s_pt[tid]; S->pos_a[tid] += (float)s_pa[tid];
             if (S->pos_t[tid] > 2048.f) { S->pos_t[tid] *= 0.5f; S->pos_a[tid] *= 0.5f; }
@@ -1221,27 +1263,24 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     __syncthreads();
     const uint64_t t_c0 = globaltimer();
     // publish the KV blocks this step completed: hashes in parallel, table inserts in order on thread 0
-    if (D->prefix_cache && nprev) {
+    if (s_npub) {                                              // (block-uniform: read after a barrier)
         if (tid == 0) {
             s_po[0] = 0;
-            for (uint32_t r = 0; r < nprev; ++r) {
-                const Slot &sl = D->slots[S->rows[r]];
-                const uint32_t full = sl.kv / BS;
-                s_po[r + 1] = s_po[r] + (full > sl.cached ? full - sl.cached : 0u);
-            }
+            for (uint32_t r = 0; r < nprev; ++r) s_po[r + 1] += s_po[r];
         }
         __syncthreads();
         const uint32_t total = s_po[nprev];
         for (uint32_t q = tid; q < total; q += blockDim.x) {
             uint32_t lo = 0, hi = nprev - 1;                   // row of pair q: last r with s_po[r] <= q
             while (lo < hi) { const uint32_t mid = (lo + hi + 1) >> 1; if (s_po[mid] <= q) lo = mid; else hi = mid - 1; }
-            const uint32_t s = S->rows[lo];
+            const uint32_t s = s_rslot[lo];
             D->scr64[q] = block_hash(D, D->hist + (size_t)s * L, D->slots[s].cached + (q - s_po[lo]));
         }
         __syncthreads();
         if (tid == 0) {
             for (uint32_t r = 0; r < nprev; ++r) {
-                const uint32_t s = S->rows[r];
+                if (s_po[r + 1] == s_po[r]) continue;
+                const uint32_t s = s_rslot[r];
                 Slot &sl = D->slots[s];
                 uint64_t P = sl.pfx;
                 for (uint32_t q = s_po[r]; q < s_po[r + 1]; ++q) {
@@ -1254,26 +1293,22 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         }
         __syncthreads();
     }
-    if (D->n_ck && nprev) {                                    // prompt cache: a row that just completed its checkpoint
+    if (s_nck) {                                               // prompt cache: a row that just completed its checkpoint
         if (tid == 0)                                          // prefix saves its state (before the turn may end)
-            for (uint32_t r = 0; r < nprev; ++r) {
-                const Slot &sl = D->slots[S->rows[r]];
-                uint32_t at = sl.ckpt && sl.kv == sl.ckpt ? sl.ckpt : sl.ckpt2 && sl.kv == sl.ckpt2 ? sl.ckpt2 : 0u;
-                if (!at && D->ck_stride && sl.gen == 0 && sl.kv && sl.kv < sl.len && sl.kv % D->ck_stride == 0) at = sl.kv;
-                if (at && sl.cached * BS >= at) ck_save(D, S, S->rows[r], at);
-            }
+            for (uint32_t r = 0; r < nprev; ++r)
+                if (s_ckat[r]) ck_save(D, S, s_rslot[r], s_ckat[r]);
         __syncthreads();
     }
     if (tid == 0) S->nsave = S->ncopy;                         // restores (admission, below) come after the saves
-    for (uint32_t r = 0; r < nprev; ++r) {                    // end the finished turns
+    for (uint32_t r = 0; s_nfin && r < nprev; ++r) {          // end the finished turns
         if (s_fin[r] == 1) {
             const uint32_t s = S->rows[r];
             release_blocks(D, S, s);
-            if (tid == 0) { D->slots[s].state = SLOT_FREE; S->stat[GCPU_STAT_FINISHED]++; }
+            if (tid == 0) { D->slots[s].state = SLOT_FREE; stat_add(S, GCPU_STAT_FINISHED, 1); }
         } else if (s_fin[r] == 2 && tid == 0) {
             Slot &sl = D->slots[S->rows[r]];
             sl.state = SLOT_PARKED; sl.park_order = S->park_counter++;
-            S->stat[GCPU_STAT_FINISHED]++;
+            stat_add(S, GCPU_STAT_FINISHED, 1);
         }
     }
     __syncthreads();
@@ -1285,27 +1320,34 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     // waits), when its next record is not complete yet (its bytes may still be landing: RDMA and PCIe do not
     // order them for the GPU; waited for up to record_wait_us, then rejected as BAD_RECORD), or when its SUBMIT
     // finds no free slot (it waits, in order).
-    if (tid < NL) {
-        s_rtail[tid] = ld_acquire_sys(&ctrl->lane_in[tid].req_tail);
-        const uint64_t h = ld_acquire_sys(&ctrl->lane_in[tid].tok_head), t = S->tok_tail[tid];
+    if (tid >= 128 && tid < 128 + NL) {
+        s_rtail[tid - 128] = lane_rd;
+        if (lane_rd != S->req_head[tid - 128]) cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+    } else if (tid >= 128 + GCPU_MAX_CLIENTS && tid < 128 + GCPU_MAX_CLIENTS + NL) {
+        const uint32_t c = tid - 128 - GCPU_MAX_CLIENTS;
+        const uint64_t h = lane_rd, t = S->tok_tail[c];
         const uint64_t used = (h == GCPU_CLIENT_OFF || h > t) ? 0ull : t - h;   // a free lane never fills
-        s_lfull[tid] = used + D->lane_reserve > D->b.tok_cap;
-        s_lskip[tid] = s_lfull[tid];
+        s_lfull[c] = used + D->lane_reserve > D->b.tok_cap;
+        s_lskip[c] = s_lfull[c];
     }
+    if (tid < NL) s_rhead[tid] = S->req_head[tid];
+    if (tid == 127) s_stop0 = (uint32_t)lane_rd;
     __syncthreads();
     __shared__ int s_have, s_dst, s_wait;
     __shared__ uint32_t s_n, s_sum, s_off, s_free, s_match, s_lane, s_taken, s_badtok;
     __shared__ unsigned long long s_rid;
     __shared__ const volatile uint32_t *s_rec;
-    if (tid == 0) s_taken = 0;
-    for (int k = 0; k < ADMIT_PER_ITER + GCPU_MAX_CLIENTS; ++k) {   // bounded: everything that has arrived packs
+    __shared__ uint32_t s_ncan;                                // a CANCEL record marked a slot this iteration
+    if (tid == 0) { s_taken = 0; s_ncan = 0; }
+    const bool any_rec = __syncthreads_or(tid < NL && !s_lskip[tid] && s_rhead[tid] < s_rtail[tid]);
+    for (int k = 0; any_rec && k < ADMIT_PER_ITER + GCPU_MAX_CLIENTS; ++k) {   // bounded: everything that has arrived packs
         if (tid == 0) {                                              // into one step
             s_have = 0; s_sum = 0; s_n = 0; s_free = NONE32; s_match = NONE32; s_badtok = 0;
             for (uint32_t q = 0; q < NL && s_taken < ADMIT_PER_ITER; ++q) {
                 const uint32_t c = (S->lane_rr + q) % NL;
-                if (s_lskip[c] || S->req_head[c] >= s_rtail[c]) continue;
+                if (s_lskip[c] || s_rhead[c] >= s_rtail[c]) continue;
                 s_lane = c; S->lane_rr = (c + 1) % NL;
-                s_rec = (const volatile uint32_t *)(D->req_ring + ((size_t)c * D->b.req_cap + S->req_head[c] % D->b.req_cap) *
+                s_rec = (const volatile uint32_t *)(D->req_ring + ((size_t)c * D->b.req_cap + s_rhead[c] % D->b.req_cap) *
                                                                       D->req_rec_bytes);
                 const uint32_t n = s_rec[6];
                 s_n = (s_rec[0] == GCPU_REQ_MAGIC && n <= D->b.max_prompt) ? n : 0;
@@ -1336,14 +1378,14 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             const volatile GcpuReq *h = (const volatile GcpuReq *)s_rec;
             const uint64_t req_id = s_rid, now = globaltimer();
             const uint32_t type = h->type, n = s_n;
-            const bool complete = h->magic == GCPU_REQ_MAGIC && h->seq == S->req_head[lane] && fmix32(s_sum) == h->check &&
+            const bool complete = h->magic == GCPU_REQ_MAGIC && h->seq == s_rhead[lane] && fmix32(s_sum) == h->check &&
                                   h->n_tokens == n && h->req_id == req_id;   // n and the id were read before the
                                                                              // checksum: a record still landing waits
             uint32_t reject = 0;
             if (!complete && (!S->rec_since[lane] || now - S->rec_since[lane] < 1000ull * D->b.record_wait_us)) {
                 if (!S->rec_since[lane]) S->rec_since[lane] = now;
                 s_wait = 1;
-                S->stat[GCPU_STAT_RECORD_WAITS]++;
+                stat_add(S, GCPU_STAT_RECORD_WAITS, 1);
             } else {
                 S->rec_since[lane] = 0;
                 const float temp = h->temperature;
@@ -1352,7 +1394,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                                     (type == GCPU_REQ_CANCEL && n == 0));
                 if (!valid) reject = GCPU_REJECT_BAD_RECORD;
                 else if (type == GCPU_REQ_CANCEL) {
-                    if (s_match != NONE32) D->slots[s_match].cancel = 1;
+                    if (s_match != NONE32) { D->slots[s_match].cancel = 1; s_ncan = 1; }
                 } else {
                     Slot *sl = nullptr;
                     uint32_t len0 = 0;
@@ -1379,8 +1421,8 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                                 const uint32_t ce = D->ck_tail ? n / BS * BS : 0u;   // the end of the prompt
                                 sl->ckpt2 = ce >= BS && ce > sl->ckpt ? ce : 0u;
                                 sl->cancel = 0; sl->acc = S->acc_all; sl->acc_n = 4.0f;
-                                S->stat[GCPU_STAT_ADMITTED]++;
-                            } else S->stat[GCPU_STAT_RESUMED]++;
+                                stat_add(S, GCPU_STAT_ADMITTED, 1);
+                            } else stat_add(S, GCPU_STAT_RESUMED, 1);
                             s_dst = (int)(sl - D->slots); s_off = len0;
                             sl->lane = lane;                       // this turn's tokens go to the lane that asked
                             sl->len = len; sl->state = SLOT_WAIT; sl->gen = 0; sl->max_new = max_new; sl->begun = 0;
@@ -1398,7 +1440,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             }
             if (reject) {
                 publish(D, S, lane, req_id, 0, reject, GCPU_TOK_REJECTED | GCPU_TOK_FINAL);
-                S->stat[GCPU_STAT_REJECTED]++;
+                stat_add(S, GCPU_STAT_REJECTED, 1);
             }
             if (s_wait) s_lskip[lane] = 1;
         }
@@ -1409,28 +1451,30 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             for (uint32_t i = tid; i < s_n; i += blockDim.x) dst[i] = s_rec[32 + i];
         }
         __syncthreads();
-        if (tid == 0) { S->req_head[s_lane]++; s_taken++; }
+        if (tid == 0) { S->req_head[s_lane] = ++s_rhead[s_lane]; s_taken++; }
     }
     __syncthreads();
 
     // cancellations: answer, free the KV, free the slot
     __shared__ uint32_t s_cl[MAX_SLOTS], s_ncl;
-    if (tid == 0) s_ncl = 0;
-    __syncthreads();
-    for (uint32_t s = tid; s < NS; s += blockDim.x)
-        if (D->slots[s].state != SLOT_FREE && D->slots[s].cancel) s_cl[atomicAdd(&s_ncl, 1u)] = s;
-    __syncthreads();
-    for (uint32_t c = 0; c < s_ncl; ++c) {
-        const uint32_t s = s_cl[c];
-        if (tid == 0) {
-            const Slot &sl = D->slots[s];
-            publish(D, S, sl.lane, sl.req_id, sl.gen, 0xFFFFFFFFu, GCPU_TOK_CANCELLED | GCPU_TOK_FINAL);
-            S->stat[GCPU_STAT_CANCELLED]++;
+    if (s_ncan) {                                              // (block-uniform: set before the last barrier)
+        if (tid == 0) s_ncl = 0;
+        __syncthreads();
+        for (uint32_t s = tid; s < NS; s += blockDim.x)
+            if (D->slots[s].state != SLOT_FREE && D->slots[s].cancel) s_cl[atomicAdd(&s_ncl, 1u)] = s;
+        __syncthreads();
+        for (uint32_t c = 0; c < s_ncl; ++c) {
+            const uint32_t s = s_cl[c];
+            if (tid == 0) {
+                const Slot &sl = D->slots[s];
+                publish(D, S, sl.lane, sl.req_id, sl.gen, 0xFFFFFFFFu, GCPU_TOK_CANCELLED | GCPU_TOK_FINAL);
+                stat_add(S, GCPU_STAT_CANCELLED, 1);
+            }
+            release_blocks(D, S, s);
+            if (tid == 0) { D->slots[s].state = SLOT_FREE; D->slots[s].cancel = 0; }
         }
-        release_blocks(D, S, s);
-        if (tid == 0) { D->slots[s].state = SLOT_FREE; D->slots[s].cancel = 0; }
+        __syncthreads();
     }
-    __syncthreads();
     const uint64_t t_ph2 = globaltimer();
 
     // KV for waiting requests, in scheduling order. A fresh request (or one whose KV was preempted) first
@@ -1438,98 +1482,101 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     // ones wait too (no starvation of large requests).
     __shared__ uint32_t s_wl[MAX_SLOTS], s_wait_s[MAX_SLOTS], s_nwait0, s_nw, s_cnt;
     __shared__ int s_ok, s_victim, s_ckv;
+    // a slot waits only after a record (SUBMIT, RESUME) or while it waited at the end of the last iteration (its
+    // WAITING gauge): otherwise nothing to do here
     if (tid == 0) s_nwait0 = 0;
-    __syncthreads();
-    for (uint32_t s = tid; s < NS; s += blockDim.x)            // waiting requests (parallel scan)
-        if (D->slots[s].state == SLOT_WAIT) s_wait_s[atomicAdd(&s_nwait0, 1u)] = s;
-    __syncthreads();
-    if (tid == 0) {
-        const uint64_t now = globaltimer();
-        uint64_t keys[ALLOC_PER_ITER];
-        uint32_t n = 0;
-        for (uint32_t w = 0; w < s_nwait0; ++w) {
-            const uint32_t s = s_wait_s[w];
-            const uint64_t key = sched_key(D->slots[s], now);
-            uint32_t k = n < ALLOC_PER_ITER ? n++ : n;          // keep the best ALLOC_PER_ITER
-            if (k == ALLOC_PER_ITER) { if (key >= keys[k - 1]) continue; --k; }
-            while (k > 0 && keys[k - 1] > key) { keys[k] = keys[k - 1]; s_wl[k] = s_wl[k - 1]; --k; }
-            keys[k] = key; s_wl[k] = s;
+    if (__syncthreads_or(tid == 0 && (s_taken || S->stat[GCPU_STAT_WAITING]))) {   // (also orders s_nwait0 = 0)
+        for (uint32_t s = tid; s < NS; s += blockDim.x)            // waiting requests (parallel scan)
+            if (D->slots[s].state == SLOT_WAIT) s_wait_s[atomicAdd(&s_nwait0, 1u)] = s;
+        __syncthreads();
+        if (tid == 0) {
+            const uint64_t now = globaltimer();
+            uint64_t keys[ALLOC_PER_ITER];
+            uint32_t n = 0;
+            for (uint32_t w = 0; w < s_nwait0; ++w) {
+                const uint32_t s = s_wait_s[w];
+                const uint64_t key = sched_key(D->slots[s], now);
+                uint32_t k = n < ALLOC_PER_ITER ? n++ : n;          // keep the best ALLOC_PER_ITER
+                if (k == ALLOC_PER_ITER) { if (key >= keys[k - 1]) continue; --k; }
+                while (k > 0 && keys[k - 1] > key) { keys[k] = keys[k - 1]; s_wl[k] = s_wl[k - 1]; --k; }
+                keys[k] = key; s_wl[k] = s;
+            }
+            s_nw = n;
         }
-        s_nw = n;
-    }
-    __syncthreads();
-    for (uint32_t w = 0; w < s_nw; ++w) {
-        const uint32_t s = s_wl[w];
-        Slot &sl = D->slots[s];
-        const bool fresh = sl.nblocks == 0;
-        uint64_t pfx = 0;
-        uint32_t hit = fresh && D->prefix_cache ? lookup(D, s, &pfx) : 0u;
-        if (D->hybrid && hit) hit = ck_match(D, S, s, hit, &pfx);   // a state exists only at checkpoints
-        // hybrid + speculation: spec_k positions of slack, so a VERIFY step at uniform depth never reaches past the
-        // request's own blocks when the request is within spec_k tokens of its max_new (its extra drafts are never
-        // emitted, but their KV and the side caches derived from it are written); at most max_blocks_per_seq
-        const uint32_t slack = D->hybrid && D->n_ver ? min(D->spec_k, (uint32_t)MAX_DRAFT) : 0u;
-        const uint32_t have = fresh ? hit : sl.nblocks,
-                       total = min((sl.len + sl.max_new - 1 + slack + BS - 1) / BS, MB);
-        const uint32_t need = total > have ? total - have : 0u;
-        for (;;) {   // enough free + evictable blocks? (found blocks that are evictable now do not count)
-            if (tid == 0) s_cnt = 0;
-            __syncthreads();
-            uint32_t c = 0;
-            for (uint32_t i = tid; i < hit; i += blockDim.x) c += D->bk_ref[D->scr32[i]] == 0;
-            if (c) atomicAdd(&s_cnt, c);
-            __syncthreads();
-            if (tid == 0) {
-                s_ok = (uint64_t)need + s_cnt <= (uint64_t)S->kv_top + S->n_evictable;
-                s_victim = -1;
-                if (!s_ok) {   // preempt a parked (idle) agent: lowest priority first, then least recently parked.
-                    // Any priority: an idle agent's KV must not keep a waiting request (and the GPU) idle.
-                    uint64_t best = ~0ull;
-                    for (uint32_t v = 0; v < NS; ++v) {
-                        const Slot &o = D->slots[v];
-                        if (o.state != SLOT_PARKED || o.nblocks == 0) continue;
-                        const uint64_t key = ((uint64_t)min(o.priority, 255u) << 32) | o.park_order;
-                        if (key < best) { best = key; s_victim = (int)v; }
+        __syncthreads();
+        for (uint32_t w = 0; w < s_nw; ++w) {
+            const uint32_t s = s_wl[w];
+            Slot &sl = D->slots[s];
+            const bool fresh = sl.nblocks == 0;
+            uint64_t pfx = 0;
+            uint32_t hit = fresh && D->prefix_cache ? lookup(D, s, &pfx) : 0u;
+            if (D->hybrid && hit) hit = ck_match(D, S, s, hit, &pfx);   // a state exists only at checkpoints
+            // hybrid + speculation: spec_k positions of slack, so a VERIFY step at uniform depth never reaches past the
+            // request's own blocks when the request is within spec_k tokens of its max_new (its extra drafts are never
+            // emitted, but their KV and the side caches derived from it are written); at most max_blocks_per_seq
+            const uint32_t slack = D->hybrid && D->n_ver ? min(D->spec_k, (uint32_t)MAX_DRAFT) : 0u;
+            const uint32_t have = fresh ? hit : sl.nblocks,
+                           total = min((sl.len + sl.max_new - 1 + slack + BS - 1) / BS, MB);
+            const uint32_t need = total > have ? total - have : 0u;
+            for (;;) {   // enough free + evictable blocks? (found blocks that are evictable now do not count)
+                if (tid == 0) s_cnt = 0;
+                __syncthreads();
+                uint32_t c = 0;
+                for (uint32_t i = tid; i < hit; i += blockDim.x) c += D->bk_ref[D->scr32[i]] == 0;
+                if (c) atomicAdd(&s_cnt, c);
+                __syncthreads();
+                if (tid == 0) {
+                    s_ok = (uint64_t)need + s_cnt <= (uint64_t)S->kv_top + S->n_evictable;
+                    s_victim = -1;
+                    if (!s_ok) {   // preempt a parked (idle) agent: lowest priority first, then least recently parked.
+                        // Any priority: an idle agent's KV must not keep a waiting request (and the GPU) idle.
+                        uint64_t best = ~0ull;
+                        for (uint32_t v = 0; v < NS; ++v) {
+                            const Slot &o = D->slots[v];
+                            if (o.state != SLOT_PARKED || o.nblocks == 0) continue;
+                            const uint64_t key = ((uint64_t)min(o.priority, 255u) << 32) | o.park_order;
+                            if (key < best) { best = key; s_victim = (int)v; }
+                        }
+                    }
+                    s_ckv = -1;
+                    if (!s_ok && s_victim < 0 && D->n_ck) {   // then drop the least recently used prompt-cache checkpoint
+                        // (not the most recent one: this admission may just have taken it), which unpins its prefix
+                        uint64_t lo = ~0ull, hi = 0;
+                        for (uint32_t v = 0; v < D->n_ck; ++v) if (S->ck_valid[v] && S->ck_used[v] > hi) hi = S->ck_used[v];
+                        for (uint32_t v = 0; v < D->n_ck; ++v)
+                            if (S->ck_valid[v] && S->ck_used[v] < hi && S->ck_used[v] < lo) { lo = S->ck_used[v]; s_ckv = (int)v; }
                     }
                 }
-                s_ckv = -1;
-                if (!s_ok && s_victim < 0 && D->n_ck) {   // then drop the least recently used prompt-cache checkpoint
-                    // (not the most recent one: this admission may just have taken it), which unpins its prefix
-                    uint64_t lo = ~0ull, hi = 0;
-                    for (uint32_t v = 0; v < D->n_ck; ++v) if (S->ck_valid[v] && S->ck_used[v] > hi) hi = S->ck_used[v];
-                    for (uint32_t v = 0; v < D->n_ck; ++v)
-                        if (S->ck_valid[v] && S->ck_used[v] < hi && S->ck_used[v] < lo) { lo = S->ck_used[v]; s_ckv = (int)v; }
+                __syncthreads();
+                if (s_ok || (s_victim < 0 && s_ckv < 0)) break;
+                if (s_victim >= 0) {
+                    release_blocks(D, S, (uint32_t)s_victim);
+                    if (tid == 0) stat_add(S, GCPU_STAT_PREEMPTIONS, 1);
+                } else {
+                    if (tid == 0) ck_unpin(D, S, (uint32_t)s_ckv);
+                    __syncthreads();
                 }
             }
-            __syncthreads();
-            if (s_ok || (s_victim < 0 && s_ckv < 0)) break;
-            if (s_victim >= 0) {
-                release_blocks(D, S, (uint32_t)s_victim);
-                if (tid == 0) S->stat[GCPU_STAT_PREEMPTIONS]++;
-            } else {
-                if (tid == 0) ck_unpin(D, S, (uint32_t)s_ckv);
-                __syncthreads();
+            if (!s_ok) {
+                if (!fresh) release_blocks(D, S, s);               // hold nothing while waiting (no deadlock)
+                break;
             }
+            uint32_t *blk = D->slot_blocks + (size_t)s * MB;
+            for (uint32_t i = tid; i < hit; i += blockDim.x) {     // take the cached prefix
+                const uint32_t b = D->scr32[i];
+                blk[i] = b;
+                if (atomicAdd(&D->bk_ref[b], 1u) == 0u) { D->bk_lru[b] = NONE32; atomicSub(&S->n_evictable, 1u); }
+            }
+            __syncthreads();
+            if (tid == 0 && fresh) {
+                sl.nblocks = hit; sl.kv = hit * BS; sl.cached = hit; sl.pfx = pfx; sl.rot = 0; sl.nacc = 1;
+                stat_add(S, GCPU_STAT_PREFIX_QUERY_TOKENS, sl.len); stat_add(S, GCPU_STAT_PREFIX_HIT_TOKENS, hit * BS);
+            }
+            __syncthreads();
+            alloc_blocks(D, S, s, need);
+            if (tid == 0) sl.state = SLOT_RUN;
+            __syncthreads();
         }
-        if (!s_ok) {
-            if (!fresh) release_blocks(D, S, s);               // hold nothing while waiting (no deadlock)
-            break;
-        }
-        uint32_t *blk = D->slot_blocks + (size_t)s * MB;
-        for (uint32_t i = tid; i < hit; i += blockDim.x) {     // take the cached prefix
-            const uint32_t b = D->scr32[i];
-            blk[i] = b;
-            if (atomicAdd(&D->bk_ref[b], 1u) == 0u) { D->bk_lru[b] = NONE32; atomicSub(&S->n_evictable, 1u); }
-        }
-        __syncthreads();
-        if (tid == 0 && fresh) {
-            sl.nblocks = hit; sl.kv = hit * BS; sl.cached = hit; sl.pfx = pfx; sl.rot = 0; sl.nacc = 1;
-            S->stat[GCPU_STAT_PREFIX_QUERY_TOKENS] += sl.len; S->stat[GCPU_STAT_PREFIX_HIT_TOKENS] += hit * BS;
-        }
-        __syncthreads();
-        alloc_blocks(D, S, s, need);
-        if (tid == 0) sl.state = SLOT_RUN;
-        __syncthreads();
     }
     const uint64_t t_c1 = globaltimer();
 
@@ -1562,16 +1609,33 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         if (nheld) atomicAdd(&s_nheld, nheld);
     }
     __syncthreads();
+    __shared__ uint32_t s_dl[MAX_SLOTS];
+    __shared__ unsigned long long s_best;
+    // decode rows in round-robin order from S->rr, and prefill rows in the same order (sorted by key below): a
+    // compaction over all threads (thread 0 walking every slot cost ~70 ns per slot, a modulo each)
+    __shared__ uint32_t s_dec[MAX_SLOTS], s_pfl[MAX_SLOTS], s_ndec, s_npfl, s_wd[NWARPS], s_wp[NWARPS];
+    static_assert(MAX_SLOTS <= SCHED_THREADS, "one thread per slot");
+    const bool drafting = D->spec_method == GCPU_SPEC_NGRAM && D->spec_k && D->n_ver && s_stop0 == 0;
+    for (uint32_t s = tid; s < NS; s += blockDim.x) s_dl[s] = 0;
+    {
+        const uint32_t rr = S->rr % NS, sl_i = tid < NS ? (rr + tid < NS ? rr + tid : rr + tid - NS) : 0u;
+        const uint32_t st = tid < NS ? s_st[sl_i] : 0u, lane = tid & 31, w = tid >> 5, below = (1u << lane) - 1u;
+        const uint32_t md = __ballot_sync(0xffffffffu, st == 1), mp = __ballot_sync(0xffffffffu, st == 2);
+        if (lane == 0) { s_wd[w] = __popc(md); s_wp[w] = __popc(mp); }
+        __syncthreads();
+        uint32_t od = 0, op = 0, td = 0, tq = 0;
+        for (uint32_t i = 0; i < NWARPS; ++i) { od += i < w ? s_wd[i] : 0u; op += i < w ? s_wp[i] : 0u; td += s_wd[i]; tq += s_wp[i]; }
+        if (st == 1) s_dec[od + __popc(md & below)] = sl_i;
+        if (st == 2) s_pfl[op + __popc(mp & below)] = sl_i;
+        if (tid == 0) { s_ndec = td; s_npfl = tq; }
+        __syncthreads();
+    }
     // n-gram drafts (prompt lookup) for the decode rows: the earliest occurrence of
     // the longest suffix of nmin..nmax tokens proposes the tokens that followed it (as vLLM's proposer; for text
     // that is being copied, the earliest occurrence is usually the original in the prompt). Drafts are
     // written into the history just past len (the model inputs are read from there; bookkeeping replaces them).
-    __shared__ uint32_t s_dl[MAX_SLOTS];
-    __shared__ unsigned long long s_best;
-    const bool drafting = D->spec_method == GCPU_SPEC_NGRAM && D->spec_k && D->n_ver &&
-                          *(volatile uint32_t *)&ctrl->stop == 0;
-    for (uint32_t s = 0; s < NS; ++s) {
-        if (!drafting || s_st[s] != 1) { if (tid == 0) s_dl[s] = 0; continue; }
+    for (uint32_t j = 0; drafting && j < s_ndec; ++j) {
+        const uint32_t s = s_dec[j];
         const Slot &sl = D->slots[s];
         const uint32_t len = sl.len;
         const uint32_t dmax = min(min(D->spec_k, (uint32_t)MAX_DRAFT), min(sl.max_new - sl.gen - 1, L - len));
@@ -1593,23 +1657,22 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         if (tid == 0) s_dl[s] = d;
         __syncthreads();
     }
+    __shared__ uint32_t s_fill;                                // plain decode step: its rows are written below
     if (tid == 0) {
         const uint64_t t_q0 = globaltimer();
-        s_op = OP_NONE; s_graph = -1;
-        const bool stop = *(volatile uint32_t *)&ctrl->stop != 0;
+        s_op = OP_NONE; s_graph = -1; s_fill = 0;
+        const bool stop = s_stop0 != 0;
         s_stop = stop;
         const uint64_t now = globaltimer();
-        if (s_nheld) S->stat[GCPU_STAT_BACKPRESSURE_WAITS]++;
-        uint32_t pf[MAX_SLOTS], dec[MAX_SLOTS], npf = 0, ndec = 0;
+        if (s_nheld) stat_add(S, GCPU_STAT_BACKPRESSURE_WAITS, 1);
+        uint32_t pf[MAX_SLOTS], npf = 0, ndec = s_ndec, *dec = s_dec;
         uint64_t pkey[MAX_SLOTS];
-        for (uint32_t sc = 0, s = S->rr % NS; sc < NS; ++sc, s = (s + 1) % NS) {   // decode rows round-robin
-            if (s_st[s] == 1) dec[ndec++] = s;
-            else if (s_st[s] == 2) {                           // prefill rows in scheduling order
-                const uint64_t key = prefill_key(D, D->slots[s], now);
-                uint32_t k = npf++;
-                while (k > 0 && pkey[k - 1] > key) { pf[k] = pf[k - 1]; pkey[k] = pkey[k - 1]; --k; }
-                pf[k] = s; pkey[k] = key;
-            }
+        for (uint32_t j = 0; j < s_npfl; ++j) {               // prefill rows in scheduling order (ties: round-robin)
+            const uint32_t s = s_pfl[j];
+            const uint64_t key = prefill_key(D, D->slots[s], now);
+            uint32_t k = npf++;
+            while (k > 0 && pkey[k - 1] > key) { pf[k] = pf[k - 1]; pkey[k] = pkey[k - 1]; --k; }
+            pf[k] = s; pkey[k] = key;
         }
         const uint32_t max_dec = D->n_dec ? D->dec_size[D->n_dec - 1] : 0;
         if (ndec > max_dec) {                                  // more decode rows than fit: priority first
@@ -1649,7 +1712,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             } else { cap_tok = D->mx_size[D->n_mx - 1]; cap_rows = D->mx_rows_max; }
             if (!urgent && now < oldest + win && pend < cap_tok && npf < cap_rows) {
                 hold = true; s_hold_until = oldest + win;
-                S->stat[GCPU_STAT_COALESCE_HOLDS]++;
+                stat_add(S, GCPU_STAT_COALESCE_HOLDS, 1);
             }
         }
         // drafts a decode row can verify this step: n-gram drafts found above, or (EAGLE) up to k from the draft
@@ -1682,7 +1745,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 n = 1; used = 1; nlg = 1; S->nlog = 1;
                 s_op = OP_DECODE; s_graph = D->dec_graph[0]; s_size = D->dec_size[0]; s_rows = D->dec_size[0];
                 S->last_was_mixed = 1;
-                S->stat[GCPU_STAT_DECODE_STEPS]++; S->stat[GCPU_STAT_DECODE_ROWS]++;
+                stat_add(S, GCPU_STAT_DECODE_STEPS, 1); stat_add(S, GCPU_STAT_DECODE_ROWS, 1);
             } else {
             const bool fresh = h0.kv == 0;
             const uint32_t ng = fresh ? D->n_pf : D->n_pc;
@@ -1756,7 +1819,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             S->nlog = P;
             s_op = OP_MIXED; s_graph = gsel; s_size = D->b.graph_size[gsel]; s_rows = D->b.graph_rows[gsel];
             S->last_was_mixed = 1;
-            S->stat[GCPU_STAT_MIXED_STEPS]++; S->stat[GCPU_STAT_MIXED_PREFILL_ROWS] += P; S->stat[GCPU_STAT_PREFILL_TOKENS] += tok;
+            stat_add(S, GCPU_STAT_MIXED_STEPS, 1); stat_add(S, GCPU_STAT_MIXED_PREFILL_ROWS, P); stat_add(S, GCPU_STAT_PREFILL_TOKENS, tok);
             }
         } else if (!D->hybrid && !stop && can_mx && !hold) {
             const uint32_t T = D->mx_size[D->n_mx - 1];
@@ -1783,7 +1846,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                     while (D->dr_size[g] < want) ++g;
                     S->dbi = g; S->dk_run = dmax;
                 }
-                S->stat[GCPU_STAT_MIXED_DECODE_ROWS] += n;
+                stat_add(S, GCPU_STAT_MIXED_DECODE_ROWS, n);
             }
             // Prefill batching by cost. When every pending prefill of the top priority class fits this step, the
             // step takes the first batch of the shortest-first batching that minimizes their summed time to first
@@ -1828,7 +1891,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                         }
                     }
                     pick = ch[0];
-                    S->stat[GCPU_STAT_PLANNED_STEPS] += pick < m;
+                    stat_add(S, GCPU_STAT_PLANNED_STEPS, pick < m);
                 }
             }
             if (pick) {
@@ -1836,13 +1899,13 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 while (k + 1 < D->n_mx && (D->mx_size[k] < used + pre[pick] || D->mx_rows[k] < n + pick)) ++k;
                 const uint32_t cap = D->mx_size[k], rcap = D->mx_rows[k];
                 for (uint32_t j = 0; j < m && n < rcap && used < cap; ++j) {   // goes to the next jobs (partly)
-                    if (j >= pick && j > 0) S->stat[GCPU_STAT_PAD_FILL_TOKENS] += min(csz[j], cap - used);
+                    if (j >= pick && j > 0) stat_add(S, GCPU_STAT_PAD_FILL_TOKENS, min(csz[j], cap - used));
                     const Slot &sl = D->slots[cand[j]];
                     const uint32_t take = min(csz[j], cap - used);
                     S->rows[n] = cand[j]; S->row_n[n] = take; S->row_p0[n] = sl.kv; S->row_sample[n] = take == csz[j];
                     D->slots[cand[j]].begun = 1;
                     S->row_qs[n] = used; S->row_d[n] = 0; S->row_lg[n] = nlg++; ++n; used += take;
-                    S->stat[GCPU_STAT_MIXED_PREFILL_ROWS]++; S->stat[GCPU_STAT_PREFILL_TOKENS] += take;
+                    stat_add(S, GCPU_STAT_MIXED_PREFILL_ROWS, 1); stat_add(S, GCPU_STAT_PREFILL_TOKENS, take);
                 }
             } else {
                 for (uint32_t k = 0; k < npf && n < R && used < T; ++k) {
@@ -1851,7 +1914,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                     S->rows[n] = pf[k]; S->row_n[n] = take; S->row_p0[n] = sl.kv; S->row_sample[n] = take == rem;
                     D->slots[pf[k]].begun = 1;
                     S->row_qs[n] = used; S->row_d[n] = 0; S->row_lg[n] = nlg++; ++n; used += take;
-                    S->stat[GCPU_STAT_MIXED_PREFILL_ROWS]++; S->stat[GCPU_STAT_PREFILL_TOKENS] += take;
+                    stat_add(S, GCPU_STAT_MIXED_PREFILL_ROWS, 1); stat_add(S, GCPU_STAT_PREFILL_TOKENS, take);
                 }
             }
             S->row_qs[n] = used;
@@ -1860,7 +1923,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             s_op = OP_MIXED; s_graph = D->mx_graph[k]; s_size = D->mx_size[k]; s_rows = D->mx_rows[k];
             S->nlog = nlg;
             S->last_was_mixed = 1;
-            S->stat[GCPU_STAT_MIXED_STEPS]++; S->stat[GCPU_STAT_MIXED_PAD_TOKENS] += s_size - used;
+            stat_add(S, GCPU_STAT_MIXED_STEPS, 1); stat_add(S, GCPU_STAT_MIXED_PAD_TOKENS, s_size - used);
         } else if (!stop && can_dec && D->n_ver && npf == 0 && ndec <= D->ver_rows_max && eagle_ok &&
                    [&] {   // speculate? the draft cap (per row) with the most expected tokens per ns, vs plain decode
                        const uint32_t Tv = D->ver_size[D->n_ver - 1];
@@ -1947,9 +2010,9 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                     room = min(room, min(o.max_new - o.gen - 1, L - o.len));
                     nod += dcap(dec[i], cap) < cap;
                 }
-                S->stat[GCPU_STAT_VERIFY_CAP_SUM] += cap;
-                S->stat[GCPU_STAT_VERIFY_ROOM_CLAMPS] += room < min(D->spec_k, (uint32_t)MAX_DRAFT);
-                S->stat[GCPU_STAT_VERIFY_NODRAFT_ROWS] += nod;
+                stat_add(S, GCPU_STAT_VERIFY_CAP_SUM, cap);
+                stat_add(S, GCPU_STAT_VERIFY_ROOM_CLAMPS, room < min(D->spec_k, (uint32_t)MAX_DRAFT));
+                stat_add(S, GCPU_STAT_VERIFY_NODRAFT_ROWS, nod);
             }
             for (uint32_t i = 0; i < ndec; ++i) {
                 const uint32_t s = dec[i], d = D->hybrid ? cap : dcap(s, cap);
@@ -1966,35 +2029,40 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             s_op = OP_VERIFY; s_graph = D->ver_graph[k]; s_size = D->ver_size[k]; s_rows = D->ver_rows[k];
             S->nlog = used;
             S->last_was_mixed = 0;
-            S->stat[GCPU_STAT_VERIFY_STEPS]++; S->stat[GCPU_STAT_DECODE_ROWS] += n;
+            stat_add(S, GCPU_STAT_VERIFY_STEPS, 1); stat_add(S, GCPU_STAT_DECODE_ROWS, n);
         } else if (!stop && can_dec) {
-            const uint32_t want = min(ndec, max_dec);
-            for (uint32_t i = 0; i < want; ++i) {
-                const uint32_t s = dec[i];
-                S->rows[n] = s; S->row_n[n] = 1; S->row_p0[n] = s_kv[s]; S->row_sample[n] = 1;
-                S->row_qs[n] = n; ++n; last = s;
-            }
-            S->row_qs[n] = n; used = n;
-            for (uint32_t r = 0; r < n; ++r) { S->row_d[r] = 0; S->row_lg[r] = r; }
+            n = min(ndec, max_dec); used = n; last = dec[n - 1];
+            s_fill = 1;                                        // the rows: dec[0, n), written below by all threads
             S->nlog = n;
             uint32_t k = 0;
             while (D->dec_size[k] < n) ++k;
             s_op = OP_DECODE; s_graph = D->dec_graph[k]; s_size = D->dec_size[k]; s_rows = s_size;
             S->last_was_mixed = 0;
-            S->stat[GCPU_STAT_DECODE_STEPS]++; S->stat[GCPU_STAT_DECODE_ROWS] += n;
-            S->stat[GCPU_STAT_DECODE_PAD_ROWS] += s_size - n;
+            stat_add(S, GCPU_STAT_DECODE_STEPS, 1); stat_add(S, GCPU_STAT_DECODE_ROWS, n);
+            stat_add(S, GCPU_STAT_DECODE_PAD_ROWS, s_size - n);
         }
         if (last != NONE32) S->rr = (last + 1) % NS;
         if (s_op == OP_NONE) S->dk_run = 0;
         if (s_op != OP_NONE) S->step_id++;
         S->op = s_op; S->graph = s_graph; S->nrows = n; S->ntok = used;
-        if (s_op != OP_NONE) S->stat[GCPU_STAT_PH_DECIDE_NS] += globaltimer() - t_q0;
+        if (s_op != OP_NONE) stat_add(S, GCPU_STAT_PH_DECIDE_NS, globaltimer() - t_q0);
     }
     __syncthreads();
+    if (s_fill) {                                              // (ordered before phase 4 by the barrier below)
+        const uint32_t n = S->nrows;
+        for (uint32_t r = tid; r < n; r += blockDim.x) {
+            const uint32_t s = s_dec[r];
+            S->rows[r] = s; S->row_n[r] = 1; S->row_p0[r] = s_kv[s]; S->row_sample[r] = 1;
+            S->row_qs[r] = r; S->row_d[r] = 0; S->row_lg[r] = r;
+        }
+        if (tid == 0) S->row_qs[n] = n;
+    }
     const uint64_t t_s0 = globaltimer();
     if (D->sel.on) {
-        if (tid == 0)
-            cudaGraphSetConditional(D->sel.h, s_graph >= 0 && (uint32_t)s_graph < D->b.n_graphs ? D->sel.br[s_graph] : D->sel.n);
+        if (tid == 0) {                                        // (a SWITCH keeps its value between iterations)
+            const uint32_t v = s_graph >= 0 && (uint32_t)s_graph < D->b.n_graphs ? D->sel.br[s_graph] : D->sel.n;
+            if (v != S->sel_last || D->b.debug_step) { cudaGraphSetConditional(D->sel.h, v); S->sel_last = v; }
+        }
         if (D->spec_method == GCPU_SPEC_EAGLE)
             for (uint32_t j = tid; j < D->spec_k; j += blockDim.x)
                 cudaGraphSetConditional(D->sel.dr[j], s_op != OP_NONE && j < S->dk_run ? S->dbi : D->n_dr);
@@ -2008,8 +2076,8 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             cudaGraphSetConditional(D->dr_h[j][g], s_op != OP_NONE && g == S->dbi && j < S->dk_run ? 1u : 0u);
         }
     }
-    if (tid == 0) cudaGraphSetConditional(D->loop_h, s_stop || D->b.debug_step ? 0u : 1u);
-    if (tid == 0 && s_op != OP_NONE) S->stat[GCPU_STAT_PH_SEL_NS] += globaltimer() - t_s0;
+    if (tid == 32 && (s_stop || D->b.debug_step)) cudaGraphSetConditional(D->loop_h, 0u);   // it starts at 1 every launch
+    if (tid == 0 && s_op != OP_NONE) stat_add(S, GCPU_STAT_PH_SEL_NS, globaltimer() - t_s0);
     __syncthreads();
     const uint64_t t_ph3 = globaltimer();
 
@@ -2120,11 +2188,11 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             b.query_start_loc[r] = (int32_t)(r <= n ? s_qs[r] : hyb ? used + (r - n) * pb + min(r - n, px) : used);
         // block tables: only the blocks each row holds. Attention reads a row's table only up to its seq_len
         // (<= its blocks); empty rows have seq_len 0, so stale entries further right are never read.
-        for (uint32_t r = 0; r < n; ++r) {
-            const uint32_t nb = s_nb[r], *src = D->slot_blocks + (size_t)s_rs[r] * MB;
-            int32_t *dst = b.block_table + (size_t)r * MB;
-            for (uint32_t k = tid; k < nb; k += blockDim.x) dst[k] = (int32_t)src[k];
-            if (hyb) for (uint32_t k = nb + tid; k < MB; k += blockDim.x) dst[k] = 0;   // no stale entries
+        // A warp per row, four loads in flight per lane (one row after another on every thread took ~0.3 us per row).
+        for (uint32_t r = tid / 32; r < n; r += NWARPS) {
+            const uint32_t nb = s_nb[r];
+            copy_blocks(b.block_table + (size_t)r * MB, D->slot_blocks + (size_t)s_rs[r] * MB, nb);
+            if (hyb) for (uint32_t k = nb + tid % 32; k < MB; k += 32) b.block_table[(size_t)r * MB + k] = 0;   // no stale entries
         }
         if (hyb)                                               // padding rows: all null blocks
             for (uint32_t r = n; r < R; ++r)
@@ -2163,10 +2231,8 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 for (uint32_t r = tid; r < D->dr_size[S->dbi]; r += blockDim.x) {
                     P->d_ids[r] = b.d_ids[r]; P->d_pos[r] = b.d_pos[r]; P->d_lim[r] = b.d_lim[r]; P->d_gidx[r] = b.d_gidx[r];
                 }
-            for (uint32_t r = 0; r < n; ++r) {
-                const uint32_t nb = D->slots[S->rows[r]].nblocks, *src = D->slot_blocks + (size_t)S->rows[r] * MB;
-                for (uint32_t k = tid; k < nb; k += blockDim.x) D->pl.bt[(size_t)r * MB + k] = (int32_t)src[k];
-            }
+            for (uint32_t r = tid / 32; r < n; r += NWARPS)
+                copy_blocks(D->pl.bt + (size_t)r * MB, D->slot_blocks + (size_t)S->rows[r] * MB, D->slots[S->rows[r]].nblocks);
         }
         if (tid == 0) {
             P->op = s_op; P->graph = s_op != OP_NONE ? s_graph : 0u; P->size = s_size; P->rows = s_rows;
@@ -2186,13 +2252,13 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     __syncthreads();
     if (tid == 0) {
         S->iters++;
-        if (s_op == OP_NONE) S->stat[GCPU_STAT_IDLE_ITERS]++;
+        if (s_op == OP_NONE) stat_add(S, GCPU_STAT_IDLE_ITERS, 1);
         else {
             const uint64_t t_ph4 = globaltimer();
-            S->stat[GCPU_STAT_SCHED_BUSY_NS] += t_ph4 - t_start;
-            S->stat[GCPU_STAT_PH_BOOK_NS] += t_c0 - t_start; S->stat[GCPU_STAT_PH_ADMIT_NS] += t_ph2 - t_ph1;
-            S->stat[GCPU_STAT_PH_CHOOSE_NS] += t_ph3 - t_c1; S->stat[GCPU_STAT_PH_WRITE_NS] += t_ph4 - t_ph3;
-            S->stat[GCPU_STAT_PH_CACHE_NS] += (t_ph1 - t_c0) + (t_c1 - t_ph2);
+            stat_add(S, GCPU_STAT_SCHED_BUSY_NS, t_ph4 - t_start);
+            stat_add(S, GCPU_STAT_PH_BOOK_NS, t_c0 - t_start); stat_add(S, GCPU_STAT_PH_ADMIT_NS, t_ph2 - t_ph1);
+            stat_add(S, GCPU_STAT_PH_CHOOSE_NS, t_ph3 - t_c1); stat_add(S, GCPU_STAT_PH_WRITE_NS, t_ph4 - t_ph3);
+            stat_add(S, GCPU_STAT_PH_CACHE_NS, (t_ph1 - t_c0) + (t_c1 - t_ph2));
         }
         S->stat[GCPU_STAT_ITERS] = S->iters;
         S->stat[GCPU_STAT_KV_FREE_BLOCKS] = S->kv_top;
@@ -2201,17 +2267,21 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         S->stat[GCPU_STAT_PARKED] = s_npark;
         S->stat[GCPU_STAT_WAITING] = s_nwait;
         s_idle_until = 0;
-        if (s_op == OP_NONE && *(volatile uint32_t *)&ctrl->stop == 0 && (s_nrun == 0 || s_hold_until)) {
+        if (s_op == OP_NONE && !s_stop0 && (s_nrun == 0 || s_hold_until)) {
             uint64_t until = globaltimer() + 1000ull * D->b.idle_poll_us;
             if (s_hold_until) until = min((unsigned long long)until, s_hold_until);
             s_idle_until = until;
         }
     }
-    __threadfence_system();      // every thread's ring writes are visible before any lane's tail moves
+    // Every thread's ring writes are visible before any lane's tail moves: the barrier orders them before each
+    // publishing thread's release fence, which is cumulative. One fence per publishing thread (in parallel), where a
+    // fence on every thread and then a release per store took three system fences in a row.
     __syncthreads();
     if (tid < NL) {
-        st_release_sys(&ctrl->lane_out[tid].tok_tail, S->tok_tail[tid]);
-        st_release_sys(&ctrl->lane_out[tid].req_head, S->req_head[tid]);
+        const uint64_t tt = S->tok_tail[tid], rh = s_rhead[tid];
+        cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_system);
+        st_relaxed_sys(&ctrl->lane_out[tid].tok_tail, tt);
+        st_relaxed_sys(&ctrl->lane_out[tid].req_head, rh);
     }
     if (s_idle_until) {
         // nothing runnable (or a coalescing hold): bounded wait for a new record on any lane, so idle iterations
@@ -2226,14 +2296,14 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     }
     if (tid == 0) {
         S->t_end = globaltimer();
-        S->stat[GCPU_STAT_GPU_NS] += S->t_end - t_start;
+        stat_add(S, GCPU_STAT_GPU_NS, S->t_end - t_start);
     }
     __syncthreads();
     volatile uint64_t *st = (volatile uint64_t *)ctrl->stat;
     for (uint32_t i = tid; i < GCPU_NSTAT; i += blockDim.x) st[i] = S->stat[i];
     if (tid == 0) {
         *(volatile uint64_t *)&ctrl->heartbeat = S->iters;
-        if (*(volatile uint32_t *)&ctrl->stop) { __threadfence_system(); *(volatile uint32_t *)&ctrl->state = GCPU_STATE_STOPPED; }
+        if (s_stop0) { __threadfence_system(); *(volatile uint32_t *)&ctrl->state = GCPU_STATE_STOPPED; }
     }
 }
 
@@ -3200,7 +3270,7 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     TRY(cudaMemcpy(d.rpow, rp.data(), 8ull * npos, cudaMemcpyHostToDevice));
     const uint64_t scr = std::max<uint64_t>(MB, b.max_tokens / b.block_size + MAXB + 1);
     TRY(cudaMalloc(&d.scr64, 8ull * scr)); TRY(cudaMalloc(&d.scr32, 4ull * scr));
-    State st{}; st.kv_top = nfree; st.acc_all = 0.6f;
+    State st{}; st.kv_top = nfree; st.acc_all = 0.6f; st.sel_last = 0xFFFFFFFFu;
     for (uint32_t j = 0; j < MAX_DRAFT; ++j) { st.pos_t[j] = 8.0f; st.pos_a[j] = 4.8f; }
     d.plan = 1;
     for (uint32_t g = 0; g < b.n_graphs; ++g) { st.gt[g] = b.graph_ns[g]; if (!b.graph_ns[g]) d.plan = 0; }
@@ -3305,6 +3375,12 @@ extern "C" int gcpu_engine_reinstantiate(void *e) {
 }
 extern "C" size_t gcpu_engine_shm_bytes(void *e) { return ((Engine *)e)->shm_bytes; }
 
+// The step switch's branch is unknown before a launch (a new exec, or a handle set outside the loop): the first
+// iteration sets it.
+static cudaError_t reset_sel(Engine *E) {
+    const uint32_t inv = 0xFFFFFFFFu;
+    return cudaMemcpy((uint8_t *)E->h.st + offsetof(State, sel_last), &inv, sizeof inv, cudaMemcpyHostToDevice);
+}
 extern "C" int gcpu_engine_launch(void *e) {
     Engine *E = (Engine *)e;
     if (E->follower) { TRY(cudaGraphLaunch(E->exec, E->stream)); return 0; }
@@ -3313,9 +3389,11 @@ extern "C" int gcpu_engine_launch(void *e) {
         TRY(cudaMemcpyAsync((uint8_t *)E->d_shm + offsetof(GcpuCtrl, state), &running, 4,
                             cudaMemcpyHostToDevice, E->cc_stream));
         TRY(cudaStreamSynchronize(E->cc_stream));
+        TRY(reset_sel(E));
         TRY(cudaGraphLaunch(E->exec, E->stream));
         return 0;
     }
+    TRY(reset_sel(E));
     ((GcpuCtrl *)E->shm)->magic = GCPU_MAGIC;
     __sync_synchronize();
     TRY(cudaGraphLaunch(E->exec, E->stream));

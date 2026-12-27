@@ -46,7 +46,8 @@ GCPU used 0.0 s of host CPU in every row (vLLM: 0.23-0.37 s per row). Unlike on 
 within about 1% of vLLM, GCPU is ~7% slower here up to batch 32. Where the time goes:
 
 - The captured decode graph itself is as fast as vLLM's step: 3.64 ms for batch 1, launched from the host.
-- Inside the resident loop the step takes ~0.3 ms longer: the scheduler kernel (~50 us per step), sampling and the
+- Inside the resident loop the step takes ~0.3 ms longer: the scheduler kernel (~50 us per step; ~26 us since the
+  changes below), sampling and the
   loop turn (~20 us), and ~190 us that depend on the loop's **mixed (prefill) graphs**. With one mixed graph,
   batch 1 runs at 266-268 tok/s (any size: 128, 2048 or 4096 tokens); with two or more, at 254 tok/s, even two
   identical 2048-token graphs, although decode steps never run them. Extra decode-bucket graphs cost nothing.
@@ -58,6 +59,38 @@ within about 1% of vLLM, GCPU is ~7% slower here up to batch 32. Where the time 
 
 `--mixed-chunks 2048` (one mixed graph) recovers most of the gap for decoding (267 vs 275 tok/s at batch 1) but
 makes short prefills run the 2048-token graph (18 ms instead of 4 ms for 128 tokens), so it is not a default.
+
+### Scheduler kernel per step
+
+The scheduler kernel (one thread block) took 47-108 us per step at 1-64 decode rows on Qwen3-8B, plus ~8 us after its
+own timers stop (publishing the lanes' tails). Almost all of it was serial work: on the GPU one thread pays ~70 ns per
+loop iteration (a 64-iteration loop that does nothing took 5.4 us cold and 4.7 us warm, so it is not instruction fetch)
+and ~0.5-1 us per dependent global read. What changed:
+
+- Loops on one thread over every slot, row or lane: the n-gram loop ran over every slot without speculation, the step
+  choice walked every slot with a modulo, the request scan walked every lane, and the finished-turn, prefix-cache and
+  checkpoint checks read each row's slot on thread 0. Now the decode and prefill rows come from a ballot compaction, the
+  row threads flag their own blocks to publish and checkpoints to save, and the request, cancel and waiting-request
+  sections are skipped when nothing is pending.
+- The block-table copy: a warp per row with four loads in flight (all threads used to copy one row after another).
+- Counters: fire-and-forget atomic adds instead of read-modify-writes on thread 0.
+- The end of the iteration: one release fence on each publishing thread (it was a system fence on every thread, then
+  two release stores in a row).
+- The lanes' counters and the stop flag are read over PCIe while the bookkeeping runs (two acquire reads in a row
+  before); the step switch is set only when the step's graph changes, the loop switch only to stop.
+
+| Qwen3-8B bf16 (`bench_chat_tps.py --mtp 0 --gpu-mem 0.1`, greedy) | B=1 | B=8 | B=32 | B=64 |
+|---|---:|---:|---:|---:|
+| scheduler kernel per step, before (us) | 47.5 | 55.0 | 78.2 | 108.3 |
+| after (us) | 26.0 | 29.1 | 34.9 | 41.7 |
+| tok/s before | 264.0 | 2087.4 | 7792.6 | 14128.8 |
+| tok/s after | 266.7 | 2111.9 | 7911.9 | 14317.5 |
+
+On Qwen3-0.6B (steps of ~1.15 ms) the gain is larger: +2.5%, +2.8% and +4.5% tok/s at 1, 8 and 64 rows; the scheduler
+and its untimed end went from 55 to 25 us at 1 row and from 112 to 41 us at 64 rows. Checked: `acceptance.py` (Qwen3-8B,
+64/64 exact vs vLLM, cancel and corrupt-record tests), `agent_mech.py`, `tenant_isolation.py`, the prompt cache on a
+hybrid model (Qwen3.5-0.8B: the restored state gives the same tokens), and 128 of 128 identical outputs with n-gram
+speculation (old vs new engine, batch-invariant). Not run here: MTP speculation (Qwen4) and tensor parallel.
 
 ### Sandbox (`bench/sandbox_scale_bench.py`, no model)
 

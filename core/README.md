@@ -166,11 +166,11 @@ This covers steps 1–5 of [../SIMPLIFY_PLAN.md](../SIMPLIFY_PLAN.md).
    - Pad tokens write to the trash block.
 6. **Publish** every lane's token tail and request head; **idle:** with nothing runnable (or while coalescing), the whole block polls all lanes' tails for up to 50 µs, then iterates.
 
-**Loop overhead per model step** (8B models):
+**Loop overhead per model step** (8B models, A100):
 - scheduler kernel: ~56–60 µs, of which bookkeeping ~5, ring ~5–9, cache work ~4–19 (grows with the prompt tokens of the step), choosing ~17–24, input writes ~10–18;
 - sampler: 8–21 µs, depending on vocabulary size.
 
-That is under 1% of an 8B decode step.
+That is under 1% of an 8B decode step. On a B300 the scheduler kernel now takes 26 µs at 1 decode row and 42 µs at 64 (Qwen3-8B; it was 48–108 µs): see [docs/B300_RESULTS.md](../docs/B300_RESULTS.md#scheduler-kernel-per-step).
 
 ## Results (A100-SXM4-80GB, driver 570 / CUDA 12.8, vLLM 0.19.0, torch 2.10)
 
