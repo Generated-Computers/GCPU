@@ -366,6 +366,7 @@ class AgentService:
         self.default_max_new, self.default_profile = max_new, profile
         self.max_file, self.max_binary = max_file, max_binary
         self.tasks = {}
+        self._live = {}                                   # the tasks that have not ended (see live())
         self._branch_map = {}                             # child branch tid -> (parent Task, branch_idx)
         self._submit_lock = threading.Lock()              # orders the writes into agentd's task ring
         self._state_lock = threading.Lock()               # short: submitted / cancel-requested flags (never waits)
@@ -444,11 +445,12 @@ class AgentService:
                 self._branch_map[br.tid] = (t, br.idx)
         with self._create_lock:                  # counted with the record made, so a burst cannot pass the quota
             mt = req.get("_max_tasks")
-            if mt is not None and sum(1 for x in list(self.tasks.values()) if x.owner == t.owner and not x.terminal()) >= mt:
+            if mt is not None and sum(1 for x in self.live() if x.owner == t.owner) >= mt:
                 for br in t.branches:
                     self._branch_map.pop(br.tid, None)
                 raise TaskError("tenant task quota exceeded (%d)" % mt, 429)
             self.tasks[tid] = t
+            self._live[tid] = t
         try:
             self._prepare_and_submit(t, prompt, repo, req.get("ref"), profile, max_new, skills, inline_files=inline_files)
         except Exception as ex:
@@ -458,6 +460,7 @@ class AgentService:
             t.notify()
             if not t._sent and not any(br._sent for br in t.branches):
                 self.tasks.pop(tid, None)            # the client gets no id for it: forget it and its clone
+                self._live.pop(tid, None)
                 if t.task_dir:
                     shutil.rmtree(t.task_dir, ignore_errors=True)
             raise
@@ -562,18 +565,19 @@ class AgentService:
             except Exception as ex:  # noqa: BLE001 - only cancel depends on it
                 print("agentd submit scan:", repr(ex), flush=True)
             self._track_queue()
-            if self._agd_version < 2 and any(t.cancel_requested and not t.terminal() for t in list(self.tasks.values())):
+            live = self.live()
+            if self._agd_version < 2 and any(t.cancel_requested for t in live):
                 self._track_cancels()
             if evs:
                 idle = 0
                 continue
             idle += 1
-            busy = any(not t.terminal() and t.status != "importing" for t in list(self.tasks.values()))
+            busy = any(t.status != "importing" for t in live)
             time.sleep(0.005 if busy and idle < 200 else 0.05)
 
     def _track_queue(self):
         head = None
-        for t in list(self.tasks.values()):
+        for t in self.live():
             if t.status == "queued":
                 if head is None:
                     head = self.cl.r.g64("task_head")
@@ -807,7 +811,7 @@ class AgentService:
         c, g, L = self.lane.c, self.lane.c.geom, self._agd_lane
         tail = self._agd_req_tail()
         head = max(self._req_seen, tail - g["req_cap"])
-        waiting = [t for t in list(self.tasks.values()) if t.rid is None and t.ids and t.status in ("queued", "running")]
+        waiting = [t for t in self.live() if t.rid is None and t.ids and t.status in ("queued", "running")]
         for seq in range(head, tail):
             if not waiting:
                 break
@@ -862,7 +866,7 @@ class AgentService:
         if t.status in ("queued", "importing"):
             # still in agentd's task ring: the engine request does not exist yet; the reader keeps cancelling
             pass
-        if self._lane_head is None or not any(x.cancel_requested and not x.terminal() for x in list(self.tasks.values())):
+        if self._lane_head is None or not any(x.cancel_requested for x in self.live()):
             self._lane_head = self._agd_tail()
         t.cancel_requested = time.time()
         rid = self._rid(t)
@@ -875,12 +879,23 @@ class AgentService:
     def fail(self, why):
         """agentd is gone: end every open task with an error."""
         self._stop = True
-        for t in list(self.tasks.values()):
+        for t in self.live():
             with t.lock:
                 if not t.terminal():
                     t.error, t.status, t.t_done = why, "failed", time.time()
                     t.events.append(dict(kind="ERROR", text=why, t=round(t.t_done - (t.t_submit or t.t_done), 3)))
             t.notify()
+
+    def live(self):
+        """The tasks that have not ended. The events reader walks these every few ms (and the quota counts them):
+        walking every task the server ever had made its CPU time grow with the server's age."""
+        out = []
+        for tid, t in list(self._live.items()):
+            if t.terminal():
+                self._live.pop(tid, None)
+            else:
+                out.append(t)
+        return out
 
     def _agd_tail(self):
         from gcpu_core.abi import OFF
@@ -901,7 +916,7 @@ class AgentService:
             seqs = np.arange(head, tail, dtype=np.uint64)
             recs = ring[(seqs % np.uint64(cap)).astype(np.int64)]
             ok = recs["seq"] == seqs                       # skip records overwritten meanwhile
-            by_rid = {self._rid(t): t for t in list(self.tasks.values()) if t.cancel_requested and not t.terminal()}
+            by_rid = {self._rid(t): t for t in self.live() if t.cancel_requested}
             by_rid.pop(None, None)
             for rid, fl in zip(recs["req_id"][ok].tolist(), recs["flags"][ok].tolist()):
                 t = by_rid.get(rid)
@@ -916,12 +931,12 @@ class AgentService:
                         self._mark_cancelled(t)
         self._lane_head = tail
         now = time.time()
-        for t in list(self.tasks.values()):
+        for t in self.live():
             # the race where the call returned (and the turn resumed) just before the cancel: then agentd freed the
             # slot silently; nothing more will come
             if t.cancel_seen and not t.terminal() and not t.pending and now - (t.t_last_event or 0) > 2.0:
                 self._mark_cancelled(t)
-        for t in list(self.tasks.values()):
+        for t in self.live():
             rid = self._rid(t)
             if t.cancel_requested and not t.terminal() and rid is not None and now - getattr(t, "_last_cancel", 0) > 0.5:
                 t._last_cancel = now
@@ -988,6 +1003,7 @@ class AgentService:
         if not t.terminal():
             raise TaskError("task is %s; cancel it first or wait until it ends" % t.status, 409)
         self.tasks.pop(t.id, None)
+        self._live.pop(t.id, None)
         for br in t.branches:
             self._branch_map.pop(br.tid, None)
         if t.task_dir:

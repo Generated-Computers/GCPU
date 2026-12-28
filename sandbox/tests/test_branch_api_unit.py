@@ -288,5 +288,29 @@ def run_input_tests():
         agent_api.agentd_host.Client = orig_client
 
 
+def run_live_tests():
+    """The events reader (every 5-50 ms) and the quota walk only the tasks that have not ended: walking every task
+    the server ever had made its CPU time grow with the server's age."""
+    orig_client = agent_api.agentd_host.Client
+    fake = _FakeClient()
+    agent_api.agentd_host.Client = lambda name: fake
+    wd = tempfile.mkdtemp(prefix="gcpu-live-")
+    svc = agent_api.AgentService("fake-agd", _FakeTok(), threading.Lock(), _FakeLane(), wd, profile="gpu-only")
+    try:
+        ts = [svc.create({"prompt": "task %d" % i, "files": {"a.py": "x = 1\n"}}) for i in range(50)]
+        for t in ts[:45]:
+            t.status = "finished"
+        live = svc.live()
+        assert {t.id for t in live} == {t.id for t in ts[45:]}, [t.id for t in live]
+        assert len(svc._live) == 5 and len(svc.tasks) == 50, (len(svc._live), len(svc.tasks))
+        svc.delete(ts[0])
+        assert len(svc.tasks) == 49 and ts[0].id not in svc._live
+        print("[PASS 7/7] 50 tasks, 45 ended: the reader walks the 5 open ones; the API still lists all of them")
+    finally:
+        svc.close()
+        agent_api.agentd_host.Client = orig_client
+
+
 if __name__ == "__main__":
     run_tests()
+    run_live_tests()

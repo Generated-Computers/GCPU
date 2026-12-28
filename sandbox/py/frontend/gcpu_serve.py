@@ -593,7 +593,7 @@ def create_app(rt, chat, agents, model_name, auth=None):
         req_prof = body.get("profile") or agents.default_profile
         if req_prof not in p.profiles:
             return err(403, f"profile {req_prof!r} is not permitted for tenant {p.tenant!r}", "permission_error")
-        active_own = sum(1 for x in agents.tasks.values() if x.owner == p.tenant and not x.terminal())
+        active_own = sum(1 for x in agents.live() if x.owner == p.tenant)
         if active_own >= p.max_tasks:
             return err(429, f"tenant task quota exceeded ({p.max_tasks})", "rate_limit_error")
         body = dict(body, _tenant=p.tenant, _max_tasks=p.max_tasks)
