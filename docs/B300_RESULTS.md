@@ -99,6 +99,28 @@ and its untimed end went from 55 to 25 us at 1 row and from 112 to 41 us at 64 r
 hybrid model (Qwen3.5-0.8B: the restored state gives the same tokens), and 128 of 128 identical outputs with n-gram
 speculation (old vs new engine, batch-invariant). Not run here: MTP speculation (Qwen4) and tensor parallel.
 
+### 256 rows per step
+
+A step held at most 64 rows (sequences), so throughput stopped growing at 64 requests in flight. The limit is 256 now
+(`MAXB`; up to 1024 logits rows with drafts). Qwen3-8B bf16, `bench_chat_tps.py --mtp 0` (64 chat prompts reused,
+512 tokens each, greedy), decode buckets up to 256, 2026-12-28. Another user's job shared the GPU during these runs, so
+single numbers are noisy; GCPU and vLLM ran one after the other:
+
+| Requests at once | GCPU tok/s | vLLM 0.32 tok/s |
+|---:|---:|---:|
+| 1 | 256.3 | 260.4 |
+| 64 | 14,346 | 14,641 |
+| 128 | 24,411 | 20,059 |
+| 256 | 34,079 | 36,543 |
+
+- **Exact:** `acceptance.py --batch-invariant --nreq 256 --slots 256 --decode-buckets 1,...,256` gives 256/256
+  token-identical to vLLM's batch-1 reference, with up to 168 requests in flight at once; cancel and corrupt-record
+  checks pass and the boot process stays frozen.
+- **Nothing is lost at small batches:** at 1 row the scheduler (28.6 us) and the sampler (10.1 us) take what they did
+  with the 64-row build; the model step is the same graph.
+- **Per step at 256 rows:** scheduler 106 us, sampler 47 us (6.6 ms steps). The 256 prompts of a round arrive at once
+  and are prefilled in 64-row steps (first token after at most 394 ms).
+
 ### Sandbox (`bench/sandbox_scale_bench.py`, no model)
 
 | Workload | B300 | A100 (README) |

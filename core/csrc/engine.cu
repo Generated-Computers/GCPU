@@ -54,8 +54,8 @@
 #include <utility>
 #include <vector>
 
-#define MAXB 64                 // max rows (sequences) per step
-#define MAXLOG 256              // max logits rows per step (a VERIFY step has one per token)
+#define MAXB 256                // max rows (sequences) per step
+#define MAXLOG 1024             // max logits rows per step (a VERIFY step has one per token)
 #define MAX_NGRAM 8             // hybrid: max n-gram context tokens per row
 #define MAX_TP 8                // tensor-parallel ranks
 #define MAX_DRAFT 7             // draft tokens per row at most
@@ -1159,7 +1159,9 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     // flight, so this is where they cost nothing). A record that lands meanwhile is taken at the next iteration. Phase
     // 2 adds the acquire fence where a lane has a new record (its bytes are read after the tail); a stale tok_head only
     // holds a lane back longer.
-    static_assert(SCHED_THREADS >= 128 + 2 * GCPU_MAX_CLIENTS && MAXB <= 127, "lane reads use threads 127..");
+    // (with more than 127 rows, the threads that read lanes also have a row: still correct, the values are used
+    // after the next barrier)
+    static_assert(SCHED_THREADS >= 128 + 2 * GCPU_MAX_CLIENTS && MAXB <= SCHED_THREADS, "lane reads use threads 127..; a thread per row");
     uint64_t lane_rd = 0;
     if (tid >= 128 && tid < 128 + NL) lane_rd = ld_relaxed_sys(&ctrl->lane_in[tid - 128].req_tail);
     else if (tid >= 128 + GCPU_MAX_CLIENTS && tid < 128 + GCPU_MAX_CLIENTS + NL)
@@ -1864,7 +1866,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 if (m == R - n || sl.len - sl.kv > T - used) fits = false;
                 else { cand[m] = pf[k]; csz[m] = sl.len - sl.kv; ++m; }
             }
-            if (fits && m >= 2) {
+            if (fits && m >= 2 && m <= 64) {                  // (O(m^2) on one thread: more prefills use the order)
                 for (uint32_t i = 1; i < m; ++i) {             // shortest first
                     const uint32_t c = cand[i], z = csz[i];
                     uint32_t k = i;
@@ -3004,7 +3006,7 @@ static uint32_t hybrid_layout(GcpuBoot &b) {
 extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void **out) {
     const GcpuBoot &b = *bp;
     CHECK(b.n_graphs >= 1 && b.n_graphs <= GCPU_MAX_GRAPHS, "n_graphs out of range");
-    CHECK(b.max_rows >= 1 && b.max_rows <= MAXB, "max_rows must be in [1, 64]");
+    CHECK(b.max_rows >= 1 && b.max_rows <= MAXB, "max_rows must be in [1, 256]");
     CHECK(b.nblocks >= 2 && b.block_size >= 1 && b.max_blocks_per_seq >= 1, "bad KV geometry");
     CHECK((uint64_t)b.max_blocks_per_seq * b.block_size >= b.max_model_len, "max_blocks_per_seq * block_size < max_model_len");
     CHECK(b.max_prompt >= 1 && b.max_prompt <= b.max_model_len, "bad max_prompt");
@@ -3015,7 +3017,7 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     d.b = b;
     d.tp = b.tp_size;
     CHECK(b.nslots >= 1 && b.nslots <= MAX_SLOTS, "nslots must be in [1, 256]");
-    CHECK(b.max_logits >= b.max_rows && b.max_logits <= MAXLOG, "max_logits must be in [max_rows, 256]");
+    CHECK(b.max_logits >= b.max_rows && b.max_logits <= MAXLOG, "max_logits must be in [max_rows, 1024]");
     CHECK(b.vocab >= 1 && b.vocab <= b.logits_stride && b.vocab_offset + b.vocab <= b.vocab_total, "bad vocabulary shard");
     if (d.tp > 1) {
         TRY(cudaMalloc(&E->plan_mem, plan_bytes(b)));
@@ -3495,8 +3497,8 @@ extern "C" int gcpu_follower_create(const GcpuBoot *bp, const void *plan_handle,
     const GcpuBoot &b = *bp;
     CHECK(b.tp_size >= 2 && b.tp_size <= 8 && b.tp_rank >= 1 && b.tp_rank < b.tp_size, "follower needs tp_rank in [1, tp_size)");
     CHECK(b.n_graphs >= 1 && b.n_graphs <= GCPU_MAX_GRAPHS, "n_graphs out of range");
-    CHECK(b.max_rows >= 1 && b.max_rows <= MAXB, "max_rows must be in [1, 64]");
-    CHECK(b.max_logits >= b.max_rows && b.max_logits <= MAXLOG, "max_logits must be in [max_rows, 256]");
+    CHECK(b.max_rows >= 1 && b.max_rows <= MAXB, "max_rows must be in [1, 256]");
+    CHECK(b.max_logits >= b.max_rows && b.max_logits <= MAXLOG, "max_logits must be in [max_rows, 1024]");
     for (uint32_t g = 0; g < b.n_graphs; ++g) CHECK(b.graphs[g], "null graph");
     Engine *E = new Engine{};
     E->follower = true;

@@ -20,7 +20,7 @@ This covers steps 1–5 of [../SIMPLIFY_PLAN.md](../SIMPLIFY_PLAN.md).
 ```
  BOOT (CPU, once: ~25-40 s for 8B)               STEADY STATE (GPU only)
  adapter loads the model with the library  ─▶  WHILE (not stopped) {                        one host launch, ever
- captures decode buckets 1..64 and mixed        sample_kernel  greedy / exact sampling, 16 blocks per row
+ captures decode buckets 1..256 and mixed       sample_kernel  greedy / exact sampling, 16 blocks per row
  token budgets 32..8192 as raw graphs,          sched_kernel   publish tokens, end or park turns, cache full KV
  times each graph once (cost model)                            blocks; submit / resume / cancel from the ring;
  engine builds one resident graph, launches                    KV for waiting requests (cache lookup, LRU evict,
@@ -581,6 +581,9 @@ The HF adapter now uses the same mixed-step scheduler. Per-graph cost with HF's 
 
 ## Known limits
 
+- **At most 256 rows per step** (decode buckets up to 256; 1024 logits rows with drafts) and 256 requests in flight
+  (`--slots`): the scheduler gives each slot and each row one of its 256 threads. The default buckets stop at 32; pass
+  `--decode-buckets ...,128,256` for large batches.
 - **KV is reserved per turn** (history + `max_new`). Running requests are never preempted, only parked ones; a request that needs more than the whole KV is rejected.
 - **The prefix cache works at block granularity** (16 tokens; 64 for Qwen4 with `--kv-block 64`): a shared prefix that ends mid-block shares only its full blocks.
 - **Planned batching optimizes time to first token,** not ITL: ITL p99 is 11–12% higher than vLLM's on the agent workload, and burst throughput up to 1.4% lower.

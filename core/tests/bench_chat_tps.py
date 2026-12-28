@@ -63,7 +63,7 @@ def run_gcpu(a, tok, eos):
     from gcpu_core import abi
     shm = "gcpu_tps_" + a.tag
     extra = ["--adapter", a.adapter, "--dtype", "bfloat16", "--slots", str(max(a.batches)), "--max-model-len", "4096",
-             "--decode-buckets", ",".join(str(b) for b in sorted({1, 2, 4, 8, 16, 32, 64} & set(range(1, max(a.batches) + 1)))),
+             "--decode-buckets", ",".join(str(b) for b in sorted({1, 2, 4, 8, 16, 32, 64, 128, 256} & set(range(1, max(a.batches) + 1)))),
              "--gpu-mem", str(a.gpu_mem)] + (["--spec-mtp", str(a.mtp)] if a.mtp else []) + a.boot_extra.split()
     os.makedirs(a.logdir, exist_ok=True)
     p, ready = boot(a.model, a.gpu, shm, extra, os.path.join(a.logdir, "tps_%s_boot.log" % a.tag))
