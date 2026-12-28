@@ -63,6 +63,7 @@ curl -s 'localhost:8811/v1/agent/tasks/<id>/diff?binary=1' > change.patch
 
 # the model through the OpenAI API (any OpenAI client works: base_url=http://127.0.0.1:8811/v1)
 curl -s -H 'Content-Type: application/json' localhost:8811/v1/chat/completions -d '{"model":"gcpu","messages":[{"role":"user","content":"hi"}]}'
+curl -s -H 'Content-Type: application/json' localhost:8811/v1/completions -d '{"model":"gcpu","prompt":"The capital of France is","max_tokens":8}'
 ```
 
 ## 4. Let an agent use the interface

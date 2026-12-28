@@ -480,6 +480,13 @@ def create_app(rt, chat, agents, model_name, auth=None):
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):
+        return await generate(request, chat.prepare, chat.stream, chat.complete)
+
+    @app.post("/v1/completions")
+    async def completions(request: Request):
+        return await generate(request, chat.prepare_completion, chat.stream_text, chat.complete_text)
+
+    async def generate(request, prepare, stream, complete):
         if who(request) is None:
             return err(401, "missing or invalid API key", "authentication_error")
         loop = asyncio.get_running_loop()
@@ -487,20 +494,21 @@ def create_app(rt, chat, agents, model_name, auth=None):
             body = await request.json()
         except ValueError:
             return err(400, "body is not JSON")
+        scope = who(request)                          # a parked conversation is only resumed for its own tenant
         try:
-            p = await loop.run_in_executor(None, chat.prepare, body)
+            p = await loop.run_in_executor(None, prepare, body, scope)
         except BadRequest as ex:
             return err(ex.code, str(ex))
-        p["scope"] = who(request)                     # a parked conversation is only resumed for its own tenant
+        p["scope"] = scope
         if p["stream"]:
             async def gen():
                 try:
-                    async for s in chat.stream(p, loop):
+                    async for s in stream(p, loop):
                         yield s
                 except BadRequest as ex:
                     yield "data: " + json.dumps({"error": {"message": str(ex), "type": "invalid_request_error"}}) + "\n\n"
             return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
-        job = asyncio.ensure_future(chat.complete(p, loop))
+        job = asyncio.ensure_future(complete(p, loop))
 
         async def gone():
             while (await request.receive())["type"] != "http.disconnect":
@@ -798,7 +806,8 @@ def main(argv=None):
                 log(event="warn", msg="the model's own encoder is unavailable (%r); using %s" % (ex, tokdir))
         if tok_enc is None:
             tok_enc = AutoTokenizer.from_pretrained(tokdir)
-        log(event="tokenizer", encoder=type(tok_enc).__name__, decoder=type(tok_dec).__name__)
+        log(event="tokenizer", encoder=type(tok_enc).__name__, decoder=type(tok_dec).__name__,
+            segment_cache=model_tok.cache_segments(tok_enc))
         enc_lock = threading.Lock()
         rt.lane = EngineLane(rt.shm)
         if rt.agents_off is None:

@@ -475,6 +475,7 @@ class AgentService:
         # task slot: header, prompt ids (4 B each), workspace image; keep room for the prompt (+ the import note)
         msgs0 = [{"role": "system", "content": self.system}, {"role": "user", "content": prompt}]
         with self.enc_lock:
+            self.tok.segment_scope = ("agent", t.owner)    # the tokenizer's segment cache is per tenant
             n0 = len(self._ids_of(msgs0, True))
         budget = r.task_bytes - agentd_host.TASK_HDR - 4 * (n0 + 4096) - skill_bytes - 4096
         if budget < 4096:
@@ -505,6 +506,7 @@ class AgentService:
                 note += " Not imported: %s%s." % (shown, " and %d more" % (len(t.skipped) - 20) if len(t.skipped) > 20 else "")
         msgs = [{"role": "system", "content": self.system}, {"role": "user", "content": prompt + note}]
         with self.enc_lock:
+            self.tok.segment_scope = ("agent", t.owner)
             ids = self._ids_of(msgs, True)
             try:
                 pre = self._ids_of(msgs[:1], False)

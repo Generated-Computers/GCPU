@@ -2,8 +2,9 @@
 
   python test_openai.py [--base http://127.0.0.1:8811/v1] [--out results.json]
 
-Checks: models, plain, streaming (+usage), stop strings, max_tokens (length), a tool call (streaming and not), a
-multi-turn conversation with a tool result, parallel requests; measures time to first token and tokens/s.
+Checks: models, plain, text completions (/v1/completions: streaming, echo), streaming (+usage), stop strings,
+max_tokens (length), a tool call (streaming and not), a multi-turn conversation with a tool result, parallel requests;
+measures time to first token and tokens/s.
 """
 import argparse
 import concurrent.futures as cf
@@ -76,6 +77,21 @@ def main():
                      dict(content=r.choices[0].message.content, usage=r.usage.model_dump(), latency_s=round(lat, 3))))
     res.append(check("plain usage", r.usage.prompt_tokens > 0 and r.usage.completion_tokens > 0 and
                      r.usage.total_tokens == r.usage.prompt_tokens + r.usage.completion_tokens, r.usage.model_dump()))
+
+    # text completions (/v1/completions): no chat template; greedy, so streaming gives the same text
+    tc = cl.completions.create(model=model, prompt="The capital of France is", max_tokens=8, temperature=0)
+    res.append(check("text completion", tc.object == "text_completion" and "paris" in tc.choices[0].text.lower() and
+                     tc.usage.completion_tokens == 8 and tc.choices[0].finish_reason == "length",
+                     dict(text=tc.choices[0].text, usage=tc.usage.model_dump())))
+    parts = list(cl.completions.create(model=model, prompt="The capital of France is", max_tokens=8, temperature=0,
+                                       stream=True, stream_options={"include_usage": True}))
+    st = "".join(c.choices[0].text for c in parts if c.choices)
+    use = [c.usage for c in parts if c.usage]
+    res.append(check("text completion (stream)", st == tc.choices[0].text and use and use[-1].completion_tokens == 8,
+                     dict(text=st)))
+    ec = cl.completions.create(model=model, prompt="1, 2, 3,", max_tokens=6, temperature=0, echo=True, stop=["7"])
+    res.append(check("text completion echo + stop", ec.choices[0].text.startswith("1, 2, 3,") and "7" not in
+                     ec.choices[0].text[8:] and ec.choices[0].finish_reason in ("stop", "length"), ec.choices[0].text))
 
     # streaming
     m = stream_measure(cl, model, [{"role": "user", "content": "List the first five prime numbers, comma separated."}], 40)

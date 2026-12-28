@@ -116,6 +116,31 @@ def check_disconnect():
     print("PASS a client that goes away: its engine request is cancelled (streaming and not)")
 
 
+def check_completions():
+    """/v1/completions requests: bad ones are a 400; a prompt is text or token ids; the raw parser keeps only text."""
+    chat = service()
+    bad = [dict(prompt=""), dict(prompt=[]), dict(prompt=["a", "b"]), dict(prompt=[1, "x"]), dict(prompt=5), dict(),
+           dict(prompt=[True]), dict(prompt=[-1]), dict(prompt="a", logprobs=2), dict(prompt="a", n=2),
+           dict(prompt="a", best_of=2), dict(prompt="a", suffix="b"), dict(prompt="a", max_tokens=0), dict(prompt="a", stop=5)]
+    for b in bad:
+        try:
+            chat.prepare_completion(b)
+            raise SystemExit("accepted: %r" % b)
+        except oa.BadRequest as ex:
+            assert ex.code == 400, (b, ex.code)
+    p = chat.prepare_completion(dict(prompt="hi"))
+    assert p["ids"] == [1000 + ord("h"), 1000 + ord("i")] and p["max_new"] == 16 and p["raw"] and not p["thinking"], p
+    assert "echo" not in p and p["ckpt"] == 0 and p["tools"] == [], p
+    p = chat.prepare_completion(dict(prompt=[[1001, 1002, 6]], max_tokens=3, echo=True, logprobs=None, stream=True))
+    assert p["ids"] == [1001, 1002, 6] and p["max_new"] == 3 and p["echo"] == chat.tok_dec.decode([1001, 1002, 6]), p
+    assert p["stream"], p
+    rp = oa.RawParser(chat.tok_dec, chat.ct)                   # <think> is not reasoning here; <|im_end|> is not text
+    out = [x for t in (1000 + ord("a"), 6, 1000 + ord("b"), 2) for x in rp.push(t)] + rp.finish()
+    assert rp.content == "ab" and all(k == "content" for k, _ in out) and not rp.reasoning, (rp.content, out)
+    print("PASS completions: %d bad requests -> 400; text and token-id prompts, echo, default max_tokens 16" % len(bad))
+
+
 if __name__ == "__main__":
     check_requests()
+    check_completions()
     check_disconnect()

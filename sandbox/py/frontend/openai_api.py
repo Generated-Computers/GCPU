@@ -22,6 +22,35 @@ from gcpu_core import abi
 API_ID_BIT = 1 << 62            # API request ids: bit 62 set (agentd task ids stay below 2^55, subagents use bit 63)
 
 
+class LoopSink:
+    """A request's callback that puts its token records into an asyncio queue. The lane's poll thread delivers the
+    records of all requests of one event loop with one call_soon_threadsafe per poll (each such call writes to the
+    loop's wake-up pipe: once per request and engine step was most of the front end's CPU time at 64+ streams)."""
+    __slots__ = ("loop", "put")
+
+    def __init__(self, loop, q):
+        self.loop, self.put = loop, q.put_nowait
+
+    def __call__(self, recs):                        # direct calls (errors: recs is None)
+        self.loop.call_soon_threadsafe(self.put, recs)
+
+
+def _merge(events):
+    """Consecutive text deltas of the same kind -> one (a batch of tokens becomes one chunk per kind)."""
+    out = []
+    for ev in events:
+        if out and ev[0] == out[-1][0] and ev[1] == out[-1][1] and isinstance(ev[2], str) and isinstance(out[-1][2], str):
+            out[-1] = (ev[0], ev[1], out[-1][2] + ev[2])
+        else:
+            out.append(ev)
+    return out
+
+
+def _deliver(items):
+    for put, recs in items:
+        put(recs)
+
+
 class EngineLane:
     """One engine lane shared by all API requests. submit() registers a callback that receives lists of
     (index, token, flags) records; a poll thread delivers them in order."""
@@ -87,13 +116,21 @@ class EngineLane:
                 by = {}
                 for rid, idx, tok, fl in recs:
                     by.setdefault(rid, []).append((idx, tok, fl))
+                loops = {}                           # LoopSink callbacks: one wake-up per event loop and poll
                 for rid, lst in by.items():
                     with self._lock:
                         cb = self._subs.get(rid)
                         if cb is not None and lst[-1][2] & abi.TOK_FINAL:
                             del self._subs[rid]
-                    if cb is not None:
+                    if isinstance(cb, LoopSink):
+                        loops.setdefault(cb.loop, []).append((cb.put, lst))
+                    elif cb is not None:
                         cb(lst)
+                for loop, items in loops.items():
+                    try:
+                        loop.call_soon_threadsafe(_deliver, items)
+                    except RuntimeError:             # that event loop is closed: nobody is waiting
+                        pass
                 time.sleep(min(0.6 * gap, 0.01))     # nothing arrives before that: do not spin
                 continue
             if not self._subs:                       # nothing outstanding: sleep until a submit
@@ -357,6 +394,26 @@ class OutputParser:
         return out
 
 
+class RawParser:
+    """Text completions: token ids -> text only (no reasoning or tool-call parsing); end-of-turn ids are not text."""
+
+    def __init__(self, tok, ct):
+        self.det, self.ct = Detok(tok), ct
+        self.reasoning, self.content, self.tool_calls = "", "", []
+
+    def push(self, t):
+        if t in self.ct.eos:
+            return []
+        s = self.det.push(t)
+        self.content += s
+        return [("content", s)] if s else []
+
+    def finish(self):
+        s = self.det.flush()
+        self.content += s
+        return [("content", s)] if s else []
+
+
 class BadRequest(Exception):
     def __init__(self, msg, code=400, etype="invalid_request_error"):
         super().__init__(msg)
@@ -522,7 +579,7 @@ class ChatService:
         self.stats = dict(requests=0, prompt_tokens=0, completion_tokens=0, errors=0)
 
     # -- request -> prompt ids (runs in a worker thread: template + tokenizer are host CPU work)
-    def prepare(self, body):
+    def prepare(self, body, scope=None):
         if not isinstance(body, dict):
             raise BadRequest("body must be a JSON object")
         if _int(body.get("n") or 1, "n") != 1:
@@ -554,6 +611,7 @@ class ChatService:
             tkw["reasoning_effort"] = effort
         try:
             with self.enc_lock:
+                self.tok_enc.segment_scope = scope          # the tokenizer's segment cache is per tenant
                 ids = self.tok_enc.apply_chat_template(msgs, tools=tools, tokenize=True, add_generation_prompt=True, **tkw)
         except BadRequest:
             raise
@@ -562,15 +620,20 @@ class ChatService:
         if hasattr(ids, "keys"):
             ids = ids["input_ids"]
         ids = list(ids)
-        ckpt = self._prefix_len(msgs, tools, tkw, ids)
+        ckpt = self._prefix_len(msgs, tools, tkw, ids, scope)
+        return dict(self._limits(body, ids, "messages", self.default_max_tokens), ids=ids, ckpt=ckpt,
+                    thinking=self.ct.opens_thinking(ids), tools=tools or [])
+
+    def _limits(self, body, ids, what, default_max):
+        """Output length, stop strings, sampling and stream options (chat and text completions alike)."""
         room = self.max_model_len - len(ids)
         if room < 1 or len(ids) > self.lane.geom["max_prompt"]:
-            raise BadRequest("This model's maximum context length is %d tokens; the messages have %d tokens."
-                             % (self.max_model_len, len(ids)))
+            raise BadRequest("This model's maximum context length is %d tokens; the %s have %d tokens."
+                             % (self.max_model_len, what, len(ids)))
         mx = body.get("max_completion_tokens")
         if mx is None:                                # a client may send the unused one as null
             mx = body.get("max_tokens")
-        mx = self.default_max_tokens if mx is None else _int(mx, "max_tokens")
+        mx = default_max if mx is None else _int(mx, "max_tokens")
         if mx < 1:
             raise BadRequest("max_tokens must be >= 1")
         stop = body.get("stop")
@@ -602,13 +665,50 @@ class ChatService:
         ignore_eos = body.get("ignore_eos")             # vLLM's extension: generate max_tokens whatever the model ends with
         if ignore_eos is not None and not isinstance(ignore_eos, bool):
             raise BadRequest("ignore_eos must be a boolean")
-        return dict(ids=ids, ckpt=ckpt, max_new=min(mx, room), stop=stop, temperature=temp,
-                    top_k=top_k, top_p=top_p, seed=seed, ignore_eos=bool(ignore_eos),
-                    thinking=self.ct.opens_thinking(ids), tools=tools or [],
-                    stream=bool(body.get("stream")),
-                    include_usage=bool(so.get("include_usage")))
+        return dict(max_new=min(mx, room), stop=stop, temperature=temp, top_k=top_k, top_p=top_p, seed=seed,
+                    ignore_eos=bool(ignore_eos), stream=bool(body.get("stream")), include_usage=bool(so.get("include_usage")))
 
-    def _prefix_len(self, msgs, tools, tkw, ids):
+    # -- text completions (/v1/completions): a prompt (text or token ids) -> text, no chat template
+    def prepare_completion(self, body, scope=None):
+        if not isinstance(body, dict):
+            raise BadRequest("body must be a JSON object")
+        if _int(body.get("n") or 1, "n") != 1:
+            raise BadRequest("only n=1 is supported")
+        if body.get("best_of") not in (None, 1):
+            raise BadRequest("only best_of=1 is supported")
+        if body.get("logprobs") not in (None, 0, False):
+            raise BadRequest("logprobs are not supported yet")
+        if body.get("suffix") is not None:
+            raise BadRequest("suffix is not supported")
+        prompt = body.get("prompt")
+        if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], (str, list)):
+            prompt = prompt[0]                        # a batch of one
+        try:
+            vocab = len(self.tok_dec)
+        except TypeError:                             # a tokenizer without a size: ids are only checked to be >= 0
+            vocab = 1 << 31
+        if isinstance(prompt, str):
+            if not prompt:
+                raise BadRequest("prompt is empty")
+            bt = getattr(self.tok_dec, "backend_tokenizer", None)
+            with self.enc_lock:                       # the Rust tokenizer: no shared settings are changed
+                ids = list(bt.encode(prompt, add_special_tokens=True).ids if bt is not None else self.tok_dec.encode(prompt))
+            echo = prompt
+        elif isinstance(prompt, list) and prompt and all(isinstance(t, int) and not isinstance(t, bool) for t in prompt):
+            if not all(0 <= t < vocab for t in prompt):
+                raise BadRequest("prompt token ids must be in [0, %d)" % vocab)
+            ids = list(prompt)
+            echo = None
+        else:
+            raise BadRequest("prompt must be a string or a list of token ids (batches of more than one are not supported)")
+        if not ids:
+            raise BadRequest("prompt is empty")
+        p = dict(self._limits(body, ids, "prompt", 16), ids=ids, ckpt=0, thinking=False, tools=[], raw=True)
+        if body.get("echo"):
+            p["echo"] = echo if echo is not None else self.tok_dec.decode(ids)
+        return p
+
+    def _prefix_len(self, msgs, tools, tkw, ids, scope=None):
         """Length of the prompt's leading system messages + tools as the template renders them: the prefix other
         requests with the same instructions and tools share. The engine's prompt cache checkpoints it (hybrid
         models), so those requests skip its prefill. 0 if the prompt does not start with it."""
@@ -624,6 +724,7 @@ class ChatService:
         if pre is None:
             try:
                 with self.enc_lock:
+                    self.tok_enc.segment_scope = scope
                     pre = self.tok_enc.apply_chat_template(lead, tools=tools, tokenize=True, add_generation_prompt=False, **tkw)
                 pre = list(pre["input_ids"] if hasattr(pre, "keys") else pre)
             except Exception:  # noqa: BLE001 - e.g. a template that needs a user turn: no checkpoint
@@ -638,14 +739,14 @@ class ChatService:
         import asyncio
         q = asyncio.Queue()
         rid = self.lane.new_id()
-        parser = OutputParser(self.tok_dec, self.ct, p["thinking"], p["tools"])
+        parser = RawParser(self.tok_dec, self.ct) if p.get("raw") else OutputParser(self.tok_dec, self.ct, p["thinking"], p["tools"])
         stops = p["stop"]
         hold = max((len(s) for s in stops), default=1) - 1
         sent = 0                               # content chars already released (stop-string hold-back)
         n_tok, finish, t_first = 0, None, None
         gen = []                               # the answer's tokens, as the engine has them (the conversation cache)
         eos = [] if p.get("ignore_eos") else self.ct.eos
-        cb = lambda recs: loop.call_soon_threadsafe(q.put_nowait, recs)   # noqa: E731
+        cb = LoopSink(loop, q)
         scope = p.get("scope")
 
         def fresh():
@@ -667,8 +768,12 @@ class ChatService:
             try:
                 while finish is None:
                     recs = await q.get()
+                    while recs is not None and not q.empty():   # all that is here already: one batch, fewer chunks
+                        more = q.get_nowait()
+                        recs = None if more is None else recs + more
                     if recs is None:
                         raise BadRequest("the engine stopped: %s" % self.lane.error, 503, "server_error")
+                    pend = []                          # this batch's deltas, merged before they go out
                     for idx, tok, fl in recs:
                         if fl & abi.TOK_REJECTED and resumed and n_tok == 0:   # the parked request is gone: start over
                             self.lane.forget(rid)
@@ -684,12 +789,11 @@ class ChatService:
                         n_tok += 1
                         gen.append(tok)
                         t_first = t_first or time.perf_counter()
-                        for kind, val in parser.push(tok):
-                            yield ("delta", kind, val)
+                        # with stop strings, content goes out as "release" events (hold-back) only
+                        pend += [("delta", kind, val) for kind, val in parser.push(tok) if not (stops and kind == "content")]
                         if fl & abi.TOK_FINAL:
                             finish = "length" if fl & abi.TOK_LENGTH and not fl & abi.TOK_EOS else "stop"
-                            for kind, val in parser.finish():
-                                yield ("delta", kind, val)
+                            pend += [("delta", kind, val) for kind, val in parser.finish() if not (stops and kind == "content")]
                         if stops and finish != "stop_string":
                             # release content up to the hold-back; cut at a stop string
                             cut = min((i for i in (parser.content.find(s, max(0, sent - len(s))) for s in stops) if i >= 0),
@@ -697,7 +801,7 @@ class ChatService:
                             if cut >= 0:
                                 parser.content = parser.content[:cut]
                                 if cut > sent:
-                                    yield ("release", "content", parser.content[sent:cut])
+                                    pend.append(("release", "content", parser.content[sent:cut]))
                                 sent = cut
                                 finish = "stop_string"
                                 self.lane.forget(rid)
@@ -705,10 +809,12 @@ class ChatService:
                                 break
                             upto = len(parser.content) if finish else max(sent, len(parser.content) - hold)
                             if upto > sent:
-                                yield ("release", "content", parser.content[sent:upto])
+                                pend.append(("release", "content", parser.content[sent:upto]))
                                 sent = upto
                         if finish:
                             break
+                    for ev in _merge(pend):
+                        yield ev
             except BaseException:
                 if finish is None:                     # client went away or an error: free the engine slot
                     self.lane.forget(rid)
@@ -745,6 +851,44 @@ class ChatService:
         return {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()),
                 "model": self.model_name,
                 "choices": [{"index": 0, "message": msg, "finish_reason": finish, "logprobs": None}], "usage": usage}
+
+    async def complete_text(self, p, loop):
+        """/v1/completions, not streaming."""
+        res = None
+        async for ev in self.generate(p, loop):
+            if ev[0] == "end":
+                res = ev
+        _, finish, usage, parser = res
+        return {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion", "created": int(time.time()),
+                "model": self.model_name, "usage": usage,
+                "choices": [{"index": 0, "text": (p.get("echo") or "") + parser.content, "logprobs": None,
+                             "finish_reason": finish}]}
+
+    async def stream_text(self, p, loop):
+        """/v1/completions, streaming: SSE lines (text_completion objects)."""
+        cid, created = "cmpl-" + uuid.uuid4().hex, int(time.time())
+
+        def chunk(text, finish=None, usage=None, choices=True):
+            d = {"id": cid, "object": "text_completion", "created": created, "model": self.model_name,
+                 "choices": [{"index": 0, "text": text, "logprobs": None, "finish_reason": finish}] if choices else []}
+            if usage is not None:
+                d["usage"] = usage
+            return "data: " + json.dumps(d, ensure_ascii=False) + "\n\n"
+
+        if p.get("echo"):
+            yield chunk(p["echo"])
+        has_stops = bool(p["stop"])
+        async for ev in self.generate(p, loop):
+            if ev[0] == "end":
+                _, finish, usage, _parser = ev
+                yield chunk("", finish)
+                if p["include_usage"]:
+                    yield chunk("", usage=usage, choices=False)
+                break
+            if ev[1] != "content" or (ev[0] == "delta" and has_stops):
+                continue                               # with stop strings, text goes out through "release"
+            yield chunk(ev[2])
+        yield "data: [DONE]\n\n"
 
     async def stream(self, p, loop):
         """Streaming: SSE lines (chat.completion.chunk)."""
