@@ -356,7 +356,7 @@ class AgentService:
     """Tasks on one agentd region. One background thread reads agentd's event ring (the only reader)."""
 
     def __init__(self, agd_name, tok_enc, enc_lock, lane, work_dir, max_new=4096, profile="offline",
-                 max_file=1 << 20, max_binary=64 << 10, python=True):
+                 max_file=1 << 20, max_binary=64 << 10, python=True, keep_tasks=512, keep_s=86400.0):
         self.cl = agentd_host.Client(agd_name)
         self.agd_name = agd_name
         self.system = tools_spec.SYSTEM + ("" if python else tools_spec.NO_PYTHON)
@@ -367,6 +367,9 @@ class AgentService:
         self.max_file, self.max_binary = max_file, max_binary
         self.tasks = {}
         self._live = {}                                   # the tasks that have not ended (see live())
+        # finished tasks are forgotten (record, workspace export, clone) beyond the newest keep_tasks or after keep_s
+        # seconds: a long-running server otherwise grew in memory and on disk with every task (see _reap())
+        self.keep_tasks, self.keep_s, self._t_reap = int(keep_tasks), float(keep_s), 0.0
         self._branch_map = {}                             # child branch tid -> (parent Task, branch_idx)
         self._submit_lock = threading.Lock()              # orders the writes into agentd's task ring
         self._state_lock = threading.Lock()               # short: submitted / cancel-requested flags (never waits)
@@ -573,6 +576,8 @@ class AgentService:
                 continue
             idle += 1
             busy = any(t.status != "importing" for t in live)
+            if time.time() - self._t_reap > 10.0:
+                self._reap()
             time.sleep(0.005 if busy and idle < 200 else 0.05)
 
     def _track_queue(self):
@@ -1008,6 +1013,24 @@ class AgentService:
             self._branch_map.pop(br.tid, None)
         if t.task_dir:
             shutil.rmtree(t.task_dir, ignore_errors=True)
+
+    def _reap(self, now=None):
+        """Forget finished tasks beyond the newest keep_tasks, and those finished more than keep_s seconds ago (their
+        clones too). Returns how many were forgotten."""
+        now = time.time() if now is None else now
+        self._t_reap = now
+        done = sorted((t for t in list(self.tasks.values()) if t.terminal()), key=lambda t: t.t_done or t.t_created)
+        old = [t for t in done if now - (t.t_done or t.t_created) > self.keep_s]
+        over = done[:max(0, len(done) - self.keep_tasks)]
+        gone = {t.id: t for t in old + over}
+        for t in gone.values():
+            self.tasks.pop(t.id, None)
+            self._live.pop(t.id, None)
+            for br in t.branches:
+                self._branch_map.pop(br.tid, None)
+            if t.task_dir:
+                shutil.rmtree(t.task_dir, ignore_errors=True)
+        return len(gone)
 
     def close(self, remove_dirs=True):
         self._stop = True

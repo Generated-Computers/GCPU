@@ -311,6 +311,34 @@ def run_live_tests():
         agent_api.agentd_host.Client = orig_client
 
 
+def run_reap_tests():
+    """Finished tasks are forgotten beyond the newest keep_tasks and after keep_s (their task folders too); open tasks
+    never are: a long-running server used to keep every task's record, export and clone."""
+    orig_client = agent_api.agentd_host.Client
+    fake = _FakeClient()
+    agent_api.agentd_host.Client = lambda name: fake
+    wd = tempfile.mkdtemp(prefix="gcpu-reap-")
+    svc = agent_api.AgentService("fake-agd", _FakeTok(), threading.Lock(), _FakeLane(), wd, profile="gpu-only",
+                                 keep_tasks=5, keep_s=3600.0)
+    try:
+        ts = [svc.create({"prompt": "task %d" % i, "files": {"a.py": "x = 1\n"}}) for i in range(22)]
+        now = time.time()
+        for i, t in enumerate(ts[:20]):
+            t.status, t.t_done = "finished", now - 100 + i
+            t.task_dir = tempfile.mkdtemp(dir=wd)
+        dirs = [t.task_dir for t in ts[:20]]
+        assert svc._reap(now) == 15 and len(svc.tasks) == 7, len(svc.tasks)
+        assert {t.id for t in svc.tasks.values()} == {t.id for t in ts[15:]}          # the newest 5 and the 2 open ones
+        assert not any(os.path.exists(d) for d in dirs[:15]) and all(os.path.exists(d) for d in dirs[15:])
+        assert svc._reap(now + 3700) == 5 and {t.id for t in svc.tasks.values()} == {ts[20].id, ts[21].id}
+        print("[PASS] retention: 20 finished + 2 open, keep 5: the 15 oldest forgotten (folders removed); after keep_s "
+              "only the open ones")
+    finally:
+        svc.close()
+        agent_api.agentd_host.Client = orig_client
+
+
 if __name__ == "__main__":
     run_tests()
     run_live_tests()
+    run_reap_tests()

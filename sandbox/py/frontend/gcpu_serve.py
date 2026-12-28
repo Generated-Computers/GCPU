@@ -805,6 +805,9 @@ def main(argv=None):
     ap.add_argument("--log-dir", default=None)
     ap.add_argument("--work-dir", default=None, help="where task clones live (removed at exit unless --keep-work)")
     ap.add_argument("--keep-work", action="store_true")
+    ap.add_argument("--keep-tasks", type=int, default=512,
+                    help="finished agent tasks kept (their events, diff, clone); older ones are forgotten")
+    ap.add_argument("--keep-tasks-hours", type=float, default=24.0, help="... and none longer than this after they end")
     a = ap.parse_args(argv)
     a.mps = None
     a.local_only = a.host in ("127.0.0.1", "localhost", "::1")
@@ -871,6 +874,7 @@ def main(argv=None):
         rt.lane = EngineLane(rt.shm, interval_s=a.stream_interval_ms / 1000.0)
         if rt.agents_off is None:
             rt.agents = AgentService(rt.agd, tok_enc, enc_lock, rt.lane, a.work_dir, max_new=a.agent_max_new, profile=a.profile,
+                                     keep_tasks=a.keep_tasks, keep_s=a.keep_tasks_hours * 3600.0,
                                      python=rt.python)
         name = a.served_model_name or os.path.basename(a.model.rstrip("/"))
         import uvicorn

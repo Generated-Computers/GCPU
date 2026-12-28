@@ -358,6 +358,9 @@ Untested opencode provider entry (opencode is not installed here):
 `"provider": {"gcpu": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "http://127.0.0.1:8811/v1"}, "models": {"qwen4-35b-a3b-fp8-view": {}}}}`.
 
 **Agent API.** The whole agent loop runs on the GPU.
+- **Retention.** A finished task (its events, diff and clone) is kept until it is deleted, but at most the newest 512
+  and none longer than 24 hours after it ends (`--keep-tasks`, `--keep-tasks-hours`): a long-running server does not
+  grow with every task it has run. Open tasks are never forgotten.
 - **Import.** `repo` is a local path or a git URL.
   - The host runs `git clone --depth 1` (and `ref`: a branch or a commit id) with no user or system git config.
   - Never executed: anything from the repo.
