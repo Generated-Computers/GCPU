@@ -337,7 +337,9 @@ curl 127.0.0.1:8811/v1/agent/tasks/ID/diff          # git diff of the exported w
 **OpenAI-compatible model API.** `/v1/models`, `/v1/chat/completions` and `/v1/completions` (text in, text out, no chat template: what `vllm bench serve` and most load tools send) run on their own engine lane, not agentd's, so tools such as opencode can use GCPU as a provider.
 - **Requests:** streaming or not; `tools`, and tool-role messages in the history.
 - **Tool calls:** the model's Qwen3-Coder XML calls, delimited by the special ids 248058/248059, become OpenAI `tool_calls`, with argument values typed from the tool's schema.
-- **Options:** `reasoning_content` with thinking on; `temperature` (default 0); `max_tokens`; `stop` (best effort); usage counts.
+- **Options:** `reasoning_content` with thinking on; `temperature` (default 0); `max_tokens`; `stop` (best effort); usage counts;
+  `n` up to 16 (the choices after the first start when its first token is out, so the prompt is computed once and the
+  others find it in the prefix cache; seeds `seed + i`).
 - **Prompt encoding:** the model's own Qwen4 encoder, so message text never becomes a control token.
 - **Prompt token cache:** the server keeps the token ids of the pieces a prompt is made of (per tenant), so the next
   turn of a conversation tokenizes only its new messages: Qwen4's encoder works segment by segment; for other models

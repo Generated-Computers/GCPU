@@ -64,13 +64,14 @@ def check_requests():
     bad = [dict(temperature="hot"), dict(temperature=float("nan")), dict(temperature=-1), dict(temperature=1e9),
            dict(seed="a"), dict(max_tokens=float("inf")), dict(max_tokens=10.5), dict(max_tokens=0), dict(n="x"),
            dict(stop=5), dict(stop=[1]), dict(stop=["s%d" % i for i in range(9)]), dict(top_p=float("nan")),
-           dict(top_k=65), dict(top_k=-2), dict(stream_options=True), dict(chat_template_kwargs="x")]
+           dict(top_k=65), dict(top_k=-2), dict(stream_options=True), dict(chat_template_kwargs="x"), dict(n=0), dict(n=17)]
     for b in bad:
         try:
             chat.prepare(dict(messages=msgs, **b))
             raise SystemExit("accepted: %r" % b)
         except oa.BadRequest as ex:
             assert ex.code == 400, (b, ex.code)
+    assert chat.prepare(dict(messages=msgs, n=16))["n"] == 16 and chat.prepare(dict(messages=msgs, n=None))["n"] == 1
     p = chat.prepare(dict(messages=msgs, max_completion_tokens=None, max_tokens=7, stop="", top_k=-1, temperature=0.5))
     assert p["max_new"] == 7 and p["stop"] == [] and p["top_k"] == 0 and p["temperature"] == 0.5, p
     p = chat.prepare(dict(messages=msgs, stop=["", "x"], max_tokens="12", top_k=64, seed=-5))
@@ -86,7 +87,7 @@ def check_disconnect():
         return
     import types
 
-    async def call(app, body, after):
+    async def call(app, body, after, path="/v1/chat/completions"):
         sent = [False]
 
         async def receive():
@@ -99,28 +100,31 @@ def check_disconnect():
         async def send(msg):
             pass
         scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1", "method": "POST",
-                 "scheme": "http", "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions", "query_string": b"",
+                 "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
                  "headers": [(b"content-type", b"application/json")], "client": ("127.0.0.1", 1),
                  "server": ("127.0.0.1", 2), "root_path": ""}
         await app(scope, receive, send)
 
     async def main():
-        for stream in (True, False):
-            lane = Lane()
-            app = gcpu_serve.create_app(types.SimpleNamespace(dead=False), service(lane), None, "m")
-            await call(app, {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 300, "stream": stream}, 0.2)
-            await asyncio.sleep(0.1)
-            made = list(lane.made.values())
-            assert lane.cancelled and made[0] < 150, (stream, made, lane.cancelled)
+        for path, body in (("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+                           ("/v1/completions", {"prompt": "hi"})):
+            for n in (1, 3):
+                for stream in (True, False):
+                    lane = Lane()
+                    app = gcpu_serve.create_app(types.SimpleNamespace(dead=False), service(lane), None, "m")
+                    await call(app, dict(body, max_tokens=300, stream=stream, n=n), 0.2, path)
+                    await asyncio.sleep(0.1)
+                    made = list(lane.made.values())
+                    assert len(made) == n and set(lane.made) <= lane.cancelled and max(made) < 150, (path, n, stream, made, lane.cancelled)
     asyncio.run(main())
-    print("PASS a client that goes away: its engine request is cancelled (streaming and not)")
+    print("PASS a client that goes away: all its engine requests are cancelled (chat and text, n 1 and 3, streaming and not)")
 
 
 def check_completions():
     """/v1/completions requests: bad ones are a 400; a prompt is text or token ids; the raw parser keeps only text."""
     chat = service()
     bad = [dict(prompt=""), dict(prompt=[]), dict(prompt=["a", "b"]), dict(prompt=[1, "x"]), dict(prompt=5), dict(),
-           dict(prompt=[True]), dict(prompt=[-1]), dict(prompt="a", logprobs=2), dict(prompt="a", n=2),
+           dict(prompt=[True]), dict(prompt=[-1]), dict(prompt="a", logprobs=2), dict(prompt="a", n=0), dict(prompt="a", n=17),
            dict(prompt="a", best_of=2), dict(prompt="a", suffix="b"), dict(prompt="a", max_tokens=0), dict(prompt="a", stop=5)]
     for b in bad:
         try:

@@ -2,7 +2,7 @@
 
   python test_openai.py [--base http://127.0.0.1:8811/v1] [--out results.json]
 
-Checks: models, plain, text completions (/v1/completions: streaming, echo), /metrics, streaming (+usage), stop strings,
+Checks: models, plain, text completions (/v1/completions: streaming, echo), n=3, /metrics, streaming (+usage), stop strings,
 max_tokens (length), a tool call (streaming and not), a multi-turn conversation with a tool result, parallel requests;
 measures time to first token and tokens/s.
 """
@@ -92,6 +92,12 @@ def main():
     ec = cl.completions.create(model=model, prompt="1, 2, 3,", max_tokens=6, temperature=0, echo=True, stop=["7"])
     res.append(check("text completion echo + stop", ec.choices[0].text.startswith("1, 2, 3,") and "7" not in
                      ec.choices[0].text[8:] and ec.choices[0].finish_reason in ("stop", "length"), ec.choices[0].text))
+
+    # n > 1: several sampled choices of one request (their prompt is computed once: prefix cache)
+    nr = cl.chat.completions.create(model=model, messages=[{"role": "user", "content": "Name a color. One word."}],
+                                    max_tokens=10, n=3, temperature=1.0, seed=7)
+    res.append(check("n=3 choices", [c.index for c in nr.choices] == [0, 1, 2] and all(c.message.content for c in nr.choices)
+                     and nr.usage.completion_tokens >= 3, [c.message.content for c in nr.choices]))
 
     # Prometheus metrics (the server root, not /v1)
     import urllib.request

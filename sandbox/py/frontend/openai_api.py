@@ -445,6 +445,7 @@ def _float(v, name):
 
 
 MAX_STOP = 8
+MAX_N = 16                      # choices per request (n)
 
 
 def _args_dict(a):
@@ -582,8 +583,9 @@ class ChatService:
     def prepare(self, body, scope=None):
         if not isinstance(body, dict):
             raise BadRequest("body must be a JSON object")
-        if _int(body.get("n") or 1, "n") != 1:
-            raise BadRequest("only n=1 is supported")
+        n = 1 if body.get("n") is None else _int(body["n"], "n")
+        if not 1 <= n <= MAX_N:
+            raise BadRequest("n must be in [1, %d]" % MAX_N)
         msgs = template_messages(body.get("messages"))
         tools = body.get("tools") or None
         if body.get("tool_choice") == "none":
@@ -622,7 +624,7 @@ class ChatService:
         ids = list(ids)
         ckpt = self._prefix_len(msgs, tools, tkw, ids, scope)
         return dict(self._limits(body, ids, "messages", self.default_max_tokens), ids=ids, ckpt=ckpt,
-                    thinking=self.ct.opens_thinking(ids), tools=tools or [])
+                    thinking=self.ct.opens_thinking(ids), tools=tools or [], n=n)
 
     def _limits(self, body, ids, what, default_max):
         """Output length, stop strings, sampling and stream options (chat and text completions alike)."""
@@ -672,8 +674,9 @@ class ChatService:
     def prepare_completion(self, body, scope=None):
         if not isinstance(body, dict):
             raise BadRequest("body must be a JSON object")
-        if _int(body.get("n") or 1, "n") != 1:
-            raise BadRequest("only n=1 is supported")
+        n = 1 if body.get("n") is None else _int(body["n"], "n")
+        if not 1 <= n <= MAX_N:
+            raise BadRequest("n must be in [1, %d]" % MAX_N)
         if body.get("best_of") not in (None, 1):
             raise BadRequest("only best_of=1 is supported")
         if body.get("logprobs") not in (None, 0, False):
@@ -703,7 +706,7 @@ class ChatService:
             raise BadRequest("prompt must be a string or a list of token ids (batches of more than one are not supported)")
         if not ids:
             raise BadRequest("prompt is empty")
-        p = dict(self._limits(body, ids, "prompt", 16), ids=ids, ckpt=0, thinking=False, tools=[], raw=True)
+        p = dict(self._limits(body, ids, "prompt", 16), ids=ids, ckpt=0, thinking=False, tools=[], raw=True, n=n)
         if body.get("echo"):
             p["echo"] = echo if echo is not None else self.tok_dec.decode(ids)
         return p
@@ -752,7 +755,7 @@ class ChatService:
         def fresh():
             self.lane.submit(rid, p["ids"], p["max_new"], cb, eos, temperature=p["temperature"], seed=p["seed"],
                              ckpt=p.get("ckpt", 0), top_k=p.get("top_k", 0), top_p=p.get("top_p", 1.0),
-                             park=self.conv is not None)
+                             park=self.conv is not None and not p.get("no_park"))
         async with self.slots:
             if self.lane.error:
                 raise BadRequest("the engine stopped: %s" % self.lane.error, 503, "server_error")
@@ -834,93 +837,142 @@ class ChatService:
         self.stats["completion_tokens"] += n_tok
         yield ("end", finish, usage, parser)
 
-    async def complete(self, p, loop):
-        """Non-streaming: the whole message."""
-        res = None
-        async for ev in self.generate(p, loop):
+    async def choices(self, p, loop):
+        """(choice index, event) of generate() for each of the request's n choices. Choice 0 starts at once; the others
+        when its first token is out, so their prompt is in the prefix cache by then (computed once, not n times).
+        They sample with seeds seed + i. A choice that fails, or the client going away, ends all of them."""
+        import asyncio
+        n = p.get("n", 1)
+        if n == 1:
+            async for ev in self.generate(p, loop):
+                yield 0, ev
+            return
+        q, first = asyncio.Queue(), asyncio.Event()
+
+        async def run(i):
+            try:
+                if i:
+                    await first.wait()
+                async for ev in self.generate(dict(p, seed=(p["seed"] + i) & 0x7FFFFFFF, no_park=True), loop):
+                    first.set()
+                    q.put_nowait((i, ev))
+            except asyncio.CancelledError:
+                raise
+            except BaseException as ex:  # noqa: BLE001 - delivered to the request
+                q.put_nowait((i, ex))
+            finally:
+                first.set()
+        tasks = [asyncio.ensure_future(run(i)) for i in range(n)]
+        try:
+            left = n
+            while left:
+                i, ev = await q.get()
+                if isinstance(ev, BaseException):
+                    raise ev
+                yield i, ev
+                left -= ev[0] == "end"
+        finally:
+            for t in tasks:
+                t.cancel()
+
+    @staticmethod
+    def _usage(ends):
+        """Usage of n choices: the prompt once, the completions summed."""
+        u = dict(ends[0][2])
+        u["completion_tokens"] = sum(e[2]["completion_tokens"] for e in ends)
+        u["total_tokens"] = u["prompt_tokens"] + u["completion_tokens"]
+        return u
+
+    async def _ends(self, p, loop):
+        ends = {}
+        async for i, ev in self.choices(p, loop):
             if ev[0] == "end":
-                res = ev
-        _, finish, usage, parser = res
-        msg = {"role": "assistant", "content": parser.content if (parser.content.strip() or not parser.tool_calls) else None}
-        if parser.reasoning:
-            msg["reasoning_content"] = parser.reasoning
-        if parser.tool_calls:
-            msg["tool_calls"] = [{"id": c["id"], "type": "function",
-                                  "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}
-                                 for c in parser.tool_calls]
+                ends[i] = ev
+        return [ends[i] for i in range(len(ends))]
+
+    async def complete(self, p, loop):
+        """Non-streaming: the whole message of each choice."""
+        ends, out = await self._ends(p, loop), []
+        for i, (_, finish, _u, parser) in enumerate(ends):
+            msg = {"role": "assistant", "content": parser.content if (parser.content.strip() or not parser.tool_calls) else None}
+            if parser.reasoning:
+                msg["reasoning_content"] = parser.reasoning
+            if parser.tool_calls:
+                msg["tool_calls"] = [{"id": c["id"], "type": "function",
+                                      "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}
+                                     for c in parser.tool_calls]
+            out.append({"index": i, "message": msg, "finish_reason": finish, "logprobs": None})
         return {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion", "created": int(time.time()),
-                "model": self.model_name,
-                "choices": [{"index": 0, "message": msg, "finish_reason": finish, "logprobs": None}], "usage": usage}
+                "model": self.model_name, "choices": out, "usage": self._usage(ends)}
 
     async def complete_text(self, p, loop):
         """/v1/completions, not streaming."""
-        res = None
-        async for ev in self.generate(p, loop):
-            if ev[0] == "end":
-                res = ev
-        _, finish, usage, parser = res
+        ends = await self._ends(p, loop)
         return {"id": "cmpl-" + uuid.uuid4().hex, "object": "text_completion", "created": int(time.time()),
-                "model": self.model_name, "usage": usage,
-                "choices": [{"index": 0, "text": (p.get("echo") or "") + parser.content, "logprobs": None,
-                             "finish_reason": finish}]}
+                "model": self.model_name, "usage": self._usage(ends),
+                "choices": [{"index": i, "text": (p.get("echo") or "") + e[3].content, "logprobs": None,
+                             "finish_reason": e[1]} for i, e in enumerate(ends)]}
 
     async def stream_text(self, p, loop):
         """/v1/completions, streaming: SSE lines (text_completion objects)."""
         cid, created = "cmpl-" + uuid.uuid4().hex, int(time.time())
 
-        def chunk(text, finish=None, usage=None, choices=True):
+        def chunk(i, text, finish=None, usage=None):
             d = {"id": cid, "object": "text_completion", "created": created, "model": self.model_name,
-                 "choices": [{"index": 0, "text": text, "logprobs": None, "finish_reason": finish}] if choices else []}
+                 "choices": [{"index": i, "text": text, "logprobs": None, "finish_reason": finish}] if usage is None else []}
             if usage is not None:
                 d["usage"] = usage
             return "data: " + json.dumps(d, ensure_ascii=False) + "\n\n"
 
         if p.get("echo"):
-            yield chunk(p["echo"])
-        has_stops = bool(p["stop"])
-        async for ev in self.generate(p, loop):
+            for i in range(p.get("n", 1)):
+                yield chunk(i, p["echo"])
+        has_stops, ends = bool(p["stop"]), {}
+        async for i, ev in self.choices(p, loop):
             if ev[0] == "end":
-                _, finish, usage, _parser = ev
-                yield chunk("", finish)
-                if p["include_usage"]:
-                    yield chunk("", usage=usage, choices=False)
-                break
+                ends[i] = ev
+                yield chunk(i, "", ev[1])
+                continue
             if ev[1] != "content" or (ev[0] == "delta" and has_stops):
                 continue                               # with stop strings, text goes out through "release"
-            yield chunk(ev[2])
+            yield chunk(i, ev[2])
+        if p["include_usage"]:
+            yield chunk(0, "", usage=self._usage([ends[i] for i in range(len(ends))]))
         yield "data: [DONE]\n\n"
 
     async def stream(self, p, loop):
         """Streaming: SSE lines (chat.completion.chunk)."""
         cid, created = "chatcmpl-" + uuid.uuid4().hex, int(time.time())
 
-        def chunk(delta, finish=None, usage=None, choices=True):
+        def chunk(i, delta, finish=None, usage=None):
             d = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": self.model_name,
-                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish, "logprobs": None}] if choices else []}
+                 "choices": [{"index": i, "delta": delta, "finish_reason": finish, "logprobs": None}] if usage is None else []}
             if usage is not None:
                 d["usage"] = usage
             return "data: " + json.dumps(d, ensure_ascii=False) + "\n\n"
 
-        yield chunk({"role": "assistant", "content": ""})
-        ntc = 0
+        n = p.get("n", 1)
+        for i in range(n):
+            yield chunk(i, {"role": "assistant", "content": ""})
+        ntc, ends = [0] * n, {}
         has_stops = bool(p["stop"])
-        async for ev in self.generate(p, loop):
+        async for i, ev in self.choices(p, loop):
             if ev[0] == "end":
-                _, finish, usage, _parser = ev
-                yield chunk({}, finish)
-                if p["include_usage"]:
-                    yield chunk({}, usage=usage, choices=False)
-                break
+                ends[i] = ev
+                yield chunk(i, {}, ev[1])
+                continue
             kind, val = ev[1], ev[2]
             if ev[0] == "delta" and kind == "content" and has_stops:
                 continue                               # content goes out through "release" (stop-string hold-back)
             if kind == "content":
-                yield chunk({"content": val})
+                yield chunk(i, {"content": val})
             elif kind == "reasoning":
-                yield chunk({"reasoning_content": val})
+                yield chunk(i, {"reasoning_content": val})
             elif kind == "tool_call":
-                yield chunk({"tool_calls": [{"index": ntc, "id": val["id"], "type": "function",
-                                             "function": {"name": val["name"],
-                                                          "arguments": json.dumps(val["arguments"], ensure_ascii=False)}}]})
-                ntc += 1
+                yield chunk(i, {"tool_calls": [{"index": ntc[i], "id": val["id"], "type": "function",
+                                                "function": {"name": val["name"],
+                                                             "arguments": json.dumps(val["arguments"], ensure_ascii=False)}}]})
+                ntc[i] += 1
+        if p["include_usage"]:
+            yield chunk(0, {}, usage=self._usage([ends[i] for i in range(len(ends))]))
         yield "data: [DONE]\n\n"
