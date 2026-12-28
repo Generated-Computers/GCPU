@@ -2,7 +2,7 @@
 
   python test_openai.py [--base http://127.0.0.1:8811/v1] [--out results.json]
 
-Checks: models, plain, text completions (/v1/completions: streaming, echo), streaming (+usage), stop strings,
+Checks: models, plain, text completions (/v1/completions: streaming, echo), /metrics, streaming (+usage), stop strings,
 max_tokens (length), a tool call (streaming and not), a multi-turn conversation with a tool result, parallel requests;
 measures time to first token and tokens/s.
 """
@@ -92,6 +92,14 @@ def main():
     ec = cl.completions.create(model=model, prompt="1, 2, 3,", max_tokens=6, temperature=0, echo=True, stop=["7"])
     res.append(check("text completion echo + stop", ec.choices[0].text.startswith("1, 2, 3,") and "7" not in
                      ec.choices[0].text[8:] and ec.choices[0].finish_reason in ("stop", "length"), ec.choices[0].text))
+
+    # Prometheus metrics (the server root, not /v1)
+    import urllib.request
+    mt = urllib.request.urlopen(a.base.rstrip("/").rsplit("/v1", 1)[0] + "/metrics", timeout=30).read().decode()
+    vals = {ln.split()[0]: float(ln.split()[1]) for ln in mt.splitlines() if ln and not ln.startswith("#")}
+    res.append(check("metrics", vals.get("gcpu_engine_decode_steps_total", 0) > 0 and vals.get("gcpu_api_requests_total", 0) >= 3,
+                     {k: vals.get(k) for k in ("gcpu_engine_decode_steps_total", "gcpu_api_requests_total",
+                                               "gcpu_engine_kv_free_blocks", "gcpu_host_boot_cpu_seconds_since_ready")}))
 
     # streaming
     m = stream_measure(cl, model, [{"role": "user", "content": "List the first five prime numbers, comma separated."}], 40)

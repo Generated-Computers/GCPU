@@ -140,7 +140,39 @@ def check_completions():
     print("PASS completions: %d bad requests -> 400; text and token-id prompts, echo, default max_tokens 16" % len(bad))
 
 
+def check_metrics():
+    """GET /metrics: valid Prometheus text (a HELP and TYPE per metric, legal names, counters end in _total)."""
+    import re
+    import gcpu_serve
+    from gcpu_core import abi as a
+
+    class C:
+        geom = {"nblocks": 10, "nslots": 4, "block_size": 16, "max_model_len": 4096}
+
+        def stats(self):
+            return dict({k: 3 for k in a.STATS}, step_ns=2500000000, heartbeat=7, state=2)
+
+    class RT:
+        @staticmethod
+        def cpu():
+            return {"boot_cpu_s_since_ready": 0.0, "server_cpu_s": 2.5, "uptime_s": 9.0, "boot_pid": 11}
+    lane = Lane()
+    lane.c, lane.active = C(), lambda: 0
+    text = gcpu_serve.prometheus(service(lane), None, RT)
+    lines = text.strip().split("\n")
+    names = [ln.split()[0] for ln in lines if not ln.startswith("#")]
+    kinds = {ln.split()[2]: ln.split()[3] for ln in lines if ln.startswith("# TYPE")}
+    assert names and len(names) == len(set(names)) == len(kinds), (len(names), len(kinds))
+    assert all(re.fullmatch(r"[a-zA-Z_:][a-zA-Z0-9_:]*", n) for n in names), names
+    assert all(n.endswith("_total") for n in names if kinds[n] == "counter"), [n for n in names if kinds[n] == "counter"]
+    vals = {ln.split()[0]: float(ln.split()[1]) for ln in lines if not ln.startswith("#")}
+    assert vals["gcpu_engine_step_seconds_total"] == 2.5 and vals["gcpu_engine_kv_free_blocks"] == 3, vals
+    assert vals["gcpu_host_boot_cpu_seconds_since_ready"] == 0.0 and "gcpu_engine_pos_tried_0_total" not in vals, vals
+    print("PASS metrics: %d Prometheus metrics, valid names and types" % len(names))
+
+
 if __name__ == "__main__":
     check_requests()
     check_completions()
+    check_metrics()
     check_disconnect()

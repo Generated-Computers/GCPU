@@ -445,6 +445,55 @@ def _terminate(pid, popen=None, wait_s=10):
         pass
 
 
+# engine stats that are levels, not running totals; *_ns totals are exported in seconds
+PROM_GAUGES = {"kv_free_blocks": "KV blocks free", "kv_cached_blocks": "KV blocks cached that no request holds",
+               "active": "requests in the engine", "parked": "agents parked with their KV", "waiting": "requests waiting for KV"}
+PROM_TIMES = {"sched_busy_ns": "scheduler kernel time in steps", "step_ns": "model step time (scheduler end to sampling)",
+              "sample_ns": "sampling time", "draft_ns": "draft replay time"}
+PROM_CPU = {"boot_cpu_s_since_ready": ("gcpu_host_boot_cpu_seconds_since_ready", "CPU time of the engine's boot process since READY (0: frozen)"),
+            "server_cpu_s": ("gcpu_host_server_cpu_seconds", "CPU time of this API server process"),
+            "server_children_cpu_s": ("gcpu_host_server_children_cpu_seconds", "CPU time of the server's finished children"),
+            "jail_cpu_s": ("gcpu_host_jail_cpu_seconds", "CPU time of the host jail worker"),
+            "uptime_s": ("gcpu_uptime_seconds", "seconds since the engine was ready")}
+PROM_SKIP = ("pos_", "ph_", "verify_cap", "verify_room", "verify_nodraft", "sched_gpu_ns", "tp_wait_ns")
+
+
+def prometheus(chat, agents, rt):
+    out = []
+
+    def metric(name, kind, help_, value, labels=""):
+        out.append("# HELP %s %s\n# TYPE %s %s\n%s%s %s" % (name, help_, name, kind, name, labels, value))
+    c = getattr(chat.lane, "c", None)
+    if c is not None:
+        st = c.stats()
+        for k, v in st.items():
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or k.startswith(PROM_SKIP):
+                continue
+            if k in PROM_GAUGES:
+                metric("gcpu_engine_" + k, "gauge", PROM_GAUGES[k], v)
+            elif k in PROM_TIMES:
+                metric("gcpu_engine_" + k[:-3] + "_seconds_total", "counter", PROM_TIMES[k], "%.6f" % (v / 1e9))
+            elif not k.endswith("_ns") and k not in ("heartbeat", "state"):
+                metric("gcpu_engine_" + k + "_total", "counter", "engine counter " + k, v)
+        g = c.geom
+        for k in ("nblocks", "nslots", "block_size", "max_model_len"):
+            if k in g:
+                metric("gcpu_engine_" + k, "gauge", "engine configuration: " + k, g[k])
+    a = dict(chat.stats, **(chat.conv.stats if chat.conv else {}))
+    for k, v in a.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            metric("gcpu_api_" + k + "_total", "counter", "chat API: " + k, v)
+    metric("gcpu_api_active_requests", "gauge", "chat API requests in progress", chat.lane.active())
+    if agents is not None:
+        metric("gcpu_agent_tasks", "gauge", "agent tasks known to the server", len(agents.tasks))
+    cpu = rt.cpu() if callable(getattr(rt, "cpu", None)) else None
+    for k, (name, help_) in PROM_CPU.items():
+        v = cpu.get(k) if isinstance(cpu, dict) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            metric(name, "gauge", help_, v)
+    return "\n".join(out) + "\n"
+
+
 def create_app(rt, chat, agents, model_name, auth=None):
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -652,6 +701,13 @@ def create_app(rt, chat, agents, model_name, auth=None):
         except TaskError as ex:
             return err(ex.code, str(ex))
         return {"id": str(t.id), "deleted": True}
+
+    @app.get("/metrics")
+    async def metrics(request: Request):
+        """Prometheus text format: the engine's counters (shared memory, no GPU work) and the API's."""
+        if who(request) is None:
+            return err(401, "missing or invalid API key", "authentication_error")
+        return PlainTextResponse(prometheus(chat, agents, rt), media_type="text/plain; version=0.0.4")
 
     @app.get("/v1/gcpu/stats")
     async def gstats(request: Request):

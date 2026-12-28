@@ -341,6 +341,9 @@ curl 127.0.0.1:8811/v1/agent/tasks/ID/diff          # git diff of the exported w
 - **Prompt encoding:** the model's own Qwen4 encoder, so message text never becomes a control token. It tokenizes a
   conversation message by message, and the server keeps those ids (per tenant), so a new turn of an 86k-token agent
   conversation costs 2.3 ms of host time instead of 20 ms.
+- **Metrics:** `GET /metrics` (Prometheus text): the engine's counters from shared memory (steps, tokens, KV blocks
+  free and cached, prefix-cache hits, drafts accepted, scheduler and step time), the API's, and the host CPU time of the
+  boot process (0 while it is frozen) and of the server.
 - **Streaming:** one engine poll wakes the event loop once, and the tokens a request already has go out as one chunk
   (with MTP, one chunk per step, as vLLM sends). On a fake engine, one Python process delivers 55.8k tokens/s to 256
   streams (it was 29-34k, with chunks bunched up to 0.6 s late).
