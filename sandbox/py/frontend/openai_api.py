@@ -759,7 +759,8 @@ class ChatService:
         async with self.slots:
             if self.lane.error:
                 raise BadRequest("the engine stopped: %s" % self.lane.error, 503, "server_error")
-            hit = self.conv.claim(scope, p["ids"]) if self.conv is not None else None
+            conv = self.conv if not p.get("no_park") else None   # n > 1: no choice is parked or resumed
+            hit = conv.claim(scope, p["ids"]) if conv is not None else None
             resumed = hit is not None
             if resumed:
                 rid = hit[0]
@@ -823,9 +824,9 @@ class ChatService:
                     self.lane.forget(rid)
                     self.lane.cancel(rid)
                 raise
-        if self.conv is not None:
+        if conv is not None:
             if finish in ("stop", "length"):           # ended normally: parked in the engine, kept for the next turn
-                self.conv.put(rid, scope, list(p["ids"]) + gen)
+                conv.put(rid, scope, list(p["ids"]) + gen)
             elif finish == "cancelled":
                 self.lane.forget(rid)
         if finish == "stop_string":

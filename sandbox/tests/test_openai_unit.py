@@ -35,6 +35,8 @@ class Lane:
 
     def submit(self, rid, ids, max_new, cb, eos, **kw):
         self.made[rid] = 0
+        self.parks = getattr(self, "parks", {})
+        self.parks[rid] = kw.get("park")
 
         def run():
             for i in range(max_new):
@@ -175,8 +177,27 @@ def check_metrics():
     print("PASS metrics: %d Prometheus metrics, valid names and types" % len(names))
 
 
+def check_parked_n():
+    """--api-parked: n = 1 parks the answer for the next turn; with n > 1 no choice is parked or kept."""
+    sp = {"<|im_start|>": 1, "<|im_end|>": 2, "<|endoftext|>": 3, "<tool_call>": 4, "</tool_call>": 5, "<think>": 6, "</think>": 7}
+    t = Enc(sp, "<|im_end|>")
+    for n, parked in ((3, 0), (1, 1)):
+        lane = Lane()
+        chat = oa.ChatService(lane, t, t, model_tok.ChatTokens(t), threading.Lock(), "m", 4096, asyncio.Semaphore(8), parked=4)
+
+        async def run():
+            p = chat.prepare(dict(messages=[{"role": "user", "content": "hi"}], max_tokens=3, n=n))
+            p["scope"] = "tenant"
+            return await chat.complete(p, asyncio.get_running_loop())
+        r = asyncio.run(run())
+        assert len(r["choices"]) == n and len(chat.conv._e) == parked, (n, len(chat.conv._e))
+        assert list(lane.parks.values()) == [bool(parked)] * n, (n, lane.parks)
+    print("PASS --api-parked: n=1 parks its answer; n=3 parks none and keeps none")
+
+
 if __name__ == "__main__":
     check_requests()
+    check_parked_n()
     check_completions()
     check_metrics()
     check_disconnect()
