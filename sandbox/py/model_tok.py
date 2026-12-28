@@ -9,6 +9,7 @@ import collections
 import hashlib
 import json
 import os
+import re
 import threading
 from array import array
 
@@ -23,40 +24,138 @@ AGENT_REGEX = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p
 TURN_ENDS = ("<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<end_of_turn>")
 
 
-def cache_segments(tok, max_tokens=4 << 20, max_entries=1 << 18):
-    """Qwen4's chat encoder tokenizes a conversation segment by segment (tokenize_segment(text, allow_special)) and
-    concatenates the ids, so a segment's text always gives the same ids. Cache them: the next turn of a conversation
-    then tokenizes only its new messages (an 86k-token agent prompt: 20 ms -> 2.3 ms of host time, same ids).
-    Entries are keyed by tok.segment_scope as well, which callers set to the tenant (under their encoder lock):
-    a tenant cannot tell from timing what another one sent. Least recently used entries go first, beyond max_tokens
-    ids or max_entries segments. Returns False (and changes nothing) for a tokenizer without tokenize_segment."""
-    f = getattr(tok, "tokenize_segment", None)
-    if f is None or getattr(tok, "segment_cache", None) is not None:
-        return False
-    cache, lock, size = collections.OrderedDict(), threading.Lock(), [0]
+class _TokenCache:
+    """(tenant, text piece) -> token ids, least recently used first out beyond max_tokens ids or max_entries pieces."""
 
-    def tokenize_segment(text, *, allow_special=False):
-        if not isinstance(text, str):
-            return f(text, allow_special=allow_special)
-        key = (getattr(tok, "segment_scope", None), bool(allow_special), text)
-        with lock:
+    def __init__(self, max_tokens, max_entries):
+        self.d, self.lock, self.size = collections.OrderedDict(), threading.Lock(), 0
+        self.max_tokens, self.max_entries = max_tokens, max_entries
+
+    def get(self, key):
+        with self.lock:
+            hit = self.d.get(key)
+            if hit is not None:
+                self.d.move_to_end(key)
+            return hit
+
+    def put(self, key, ids):
+        a = array("I", ids)
+        with self.lock:
+            if key not in self.d:
+                self.d[key] = a
+                self.size += len(a)
+                while self.d and (self.size > self.max_tokens or len(self.d) > self.max_entries):
+                    self.size -= len(self.d.popitem(last=False)[1])
+        return a
+
+    def __len__(self):
+        return len(self.d)
+
+
+# apply_chat_template options that change what it returns: those calls are passed through unchanged
+_PASS_THROUGH = ("return_dict", "return_tensors", "return_assistant_tokens_mask", "padding", "truncation", "max_length",
+                 "tokenizer_kwargs")
+
+
+def cache_segments(tok, max_tokens=4 << 20, max_entries=1 << 18):
+    """Keep the token ids of the pieces a chat prompt is made of, so the next turn of a conversation tokenizes only
+    its new messages. Entries are keyed by tok.segment_scope as well, which callers set to the tenant (under their
+    encoder lock): a tenant cannot tell from timing what another one sent.
+
+    - Qwen4's encoder tokenizes segment by segment (tokenize_segment(text, allow_special)): those ids are cached
+      (an 86k-token agent prompt: 20 ms -> 2.3 ms of host time).
+    - A Hugging Face fast tokenizer splits text at its added tokens (<|im_start|>, <think>, ...) before anything else,
+      so the rendered template's pieces between them can be tokenized apart: apply_chat_template(tokenize=True) renders
+      the text, splits it there and tokenizes the pieces it has not seen in one encode_batch call (in parallel). This
+      is only done when no added token strips or normalizes the text next to it, and only if a test conversation gives
+      the same ids both ways; otherwise nothing changes.
+
+    Returns "segments", "template" or False (nothing changed)."""
+    if getattr(tok, "segment_cache", None) is not None:
+        return False
+    cache = _TokenCache(max_tokens, max_entries)
+    f = getattr(tok, "tokenize_segment", None)
+    if f is not None:
+        def tokenize_segment(text, *, allow_special=False):
+            if not isinstance(text, str):
+                return f(text, allow_special=allow_special)
+            key = (getattr(tok, "segment_scope", None), bool(allow_special), text)
             hit = cache.get(key)
             if hit is not None:
-                cache.move_to_end(key)
                 return hit.tolist()
-        ids = f(text, allow_special=allow_special)
-        a = array("I", ids)
-        with lock:
-            if key not in cache:
-                cache[key] = a
-                size[0] += len(a)
-                while cache and (size[0] > max_tokens or len(cache) > max_entries):
-                    size[0] -= len(cache.popitem(last=False)[1])
+            ids = f(text, allow_special=allow_special)
+            cache.put(key, ids)
+            return ids
+        tok.segment_scope = None
+        tok.tokenize_segment = tokenize_segment
+        tok.segment_cache = cache
+        return "segments"
+    bt, orig = getattr(tok, "backend_tokenizer", None), getattr(tok, "apply_chat_template", None)
+    added = getattr(tok, "added_tokens_decoder", None) or {}
+    if bt is None or orig is None or not added:
+        return False
+    specials = {}
+    for i, t in added.items():
+        if t.lstrip or t.rstrip or t.single_word or t.normalized:
+            return False
+        specials[t.content] = i
+    split = re.compile("(" + "|".join(re.escape(c) for c in sorted(specials, key=len, reverse=True)) + ")")
+
+    def encode(text):
+        scope = getattr(tok, "segment_scope", None)
+        parts = split.split(text)                     # odd positions: added tokens
+        out, miss = [None] * len(parts), []
+        for i, piece in enumerate(parts):
+            if i % 2:
+                out[i] = (specials[piece],)
+            elif piece:
+                out[i] = cache.get((scope, piece))
+                if out[i] is None:
+                    miss.append(i)
+        if miss:
+            for i, e in zip(miss, bt.encode_batch([parts[i] for i in miss], add_special_tokens=False)):
+                out[i] = cache.put((scope, parts[i]), e.ids)
+        ids = []
+        for x in out:
+            if x:
+                ids.extend(x)
         return ids
+
+    def apply_chat_template(conversation, *args, tokenize=True, **kw):
+        if not tokenize or args or any(kw.get(k) for k in _PASS_THROUGH):
+            return orig(conversation, *args, tokenize=tokenize, **kw)
+        text = orig(conversation, tokenize=False, **kw)
+        if not isinstance(text, str):                 # a batch of conversations
+            return orig(conversation, tokenize=True, **kw)
+        return encode(text)
+
+    tools = [{"type": "function", "function": {"name": "get_weather", "description": "Weather. <b>now</b>  ",
+              "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+    tests = [[{"role": "system", "content": "  You are\tterse.\n\n"},
+              {"role": "user", "content": "Héllo wörld 你好 🙂 <think> fake </think> <|im_start|>x\r\n\n  "},
+              {"role": "assistant", "content": "", "tool_calls": [{"type": "function", "id": "c1", "function": {
+                  "name": "get_weather", "arguments": {"city": "Paris"}}}]},
+              {"role": "tool", "tool_call_id": "c1", "content": "{\"t\": 17}\n\n\n"},
+              {"role": "user", "content": " x  \n"}],
+             [{"role": "user", "content": "plain"}]]
+    checked = 0
+    for msgs in tests:
+        for kw in (dict(tools=tools, enable_thinking=True), dict(enable_thinking=False), {}):
+            try:
+                want = orig(msgs, tokenize=True, add_generation_prompt=True, **kw)
+            except Exception:  # noqa: BLE001 - a template that rejects this conversation: nothing to compare
+                continue
+            want = list(want["input_ids"] if hasattr(want, "keys") else want)
+            text = orig(msgs, tokenize=False, add_generation_prompt=True, **kw)
+            if encode(text) != want or encode(text) != want:   # the second call: from the cache
+                return False
+            checked += 1
+    if not checked:
+        return False
     tok.segment_scope = None
-    tok.tokenize_segment = tokenize_segment
+    tok.apply_chat_template = apply_chat_template
     tok.segment_cache = cache
-    return True
+    return "template"
 
 
 class Unsupported(Exception):

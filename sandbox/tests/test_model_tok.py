@@ -103,6 +103,25 @@ def stub_tests():
     assert parse(th, ch, th.encode("<|channel|>final<|message|>cut off"), False) == ("", "cut off", [])
     print("PASS stub tokenizer: tool calls (XML and JSON), thinking, stop tokens, models without these tokens, harmony")
 
+    class Seg:                                       # a segment tokenizer (Qwen4's API) that counts its calls
+        calls = 0
+
+        def tokenize_segment(self, text, *, allow_special=False):
+            Seg.calls += 1
+            return [ord(c) for c in text]
+    sg = Seg()
+    assert model_tok.cache_segments(sg, max_entries=3) == "segments" and model_tok.cache_segments(sg) is False
+    sg.segment_scope = "A"
+    assert sg.tokenize_segment("ab") == [97, 98] and sg.tokenize_segment("ab") == [97, 98] and Seg.calls == 1
+    sg.segment_scope = "B"                           # another tenant: its own entries
+    assert sg.tokenize_segment("ab") == [97, 98] and Seg.calls == 2
+    for t in ("c", "d", "e"):
+        sg.tokenize_segment(t)
+    assert len(sg.segment_cache) == 3
+    sg.segment_scope = "A"                           # evicted (least recently used)
+    assert sg.tokenize_segment("ab") == [97, 98] and Seg.calls == 6
+    print("PASS token cache: hits, per-tenant entries, eviction")
+
 
 def model_tests(d):
     from transformers import AutoTokenizer
@@ -122,12 +141,26 @@ def model_tests(d):
         i = len(base) + full[len(base):].index(ct.tool)
         assert parse(tok, ct, full[i:], False) == ("", "", [("get_weather", ARGS)]), tok.decode(full[i:])
         assert any(x in ct.eos for x in full[i:]), "its turn end is not a stop token"
+    # the prompt token cache: same ids as the plain tokenizer, turn after turn
+    cached = AutoTokenizer.from_pretrained(td)
+    mode = model_tok.cache_segments(cached)
+    conv = list(q)
+    for k in range(4):
+        if ct.tools:
+            conv += [{"role": "assistant", "content": "", "tool_calls": [{"type": "function", "id": "c%d" % k, "function": {
+                     "name": "get_weather", "arguments": ARGS}}]}, {"role": "tool", "tool_call_id": "c%d" % k, "content": "17 C\n"}]
+        else:
+            conv += [{"role": "assistant", "content": "Answer %d. \u2014 \U0001f642" % k}, {"role": "user", "content": " more  \n"}]
+        kw = dict(tools=TOOLS) if ct.tools else {}
+        want = ids(conv, add_generation_prompt=not ct.tools, enable_thinking=False, **kw)
+        got = list(cached.apply_chat_template(conv, tokenize=True, add_generation_prompt=not ct.tools, enable_thinking=False, **kw))
+        assert got == want, (k, mode)
     try:
         agents = "agents: yes, " + os.path.basename(model_tok.agent_table(d, log=print))
     except model_tok.Unsupported as ex:
         agents = "agents: no, " + str(ex)
-    print("PASS %s  adapter %s  eos %s  tools %s  thinking prompt %s  %s" % (
-        d.rstrip("/").split("models--")[-1][:40], model_tok.adapter_for(d), list(ct.eos), ct.tools, ct.opens_thinking(on), agents))
+    print("PASS %s  adapter %s  eos %s  tools %s  thinking prompt %s  token cache %s  %s" % (
+        d.rstrip("/").split("models--")[-1][:40], model_tok.adapter_for(d), list(ct.eos), ct.tools, ct.opens_thinking(on), mode, agents))
 
 
 if __name__ == "__main__":

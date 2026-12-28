@@ -338,9 +338,12 @@ curl 127.0.0.1:8811/v1/agent/tasks/ID/diff          # git diff of the exported w
 - **Requests:** streaming or not; `tools`, and tool-role messages in the history.
 - **Tool calls:** the model's Qwen3-Coder XML calls, delimited by the special ids 248058/248059, become OpenAI `tool_calls`, with argument values typed from the tool's schema.
 - **Options:** `reasoning_content` with thinking on; `temperature` (default 0); `max_tokens`; `stop` (best effort); usage counts.
-- **Prompt encoding:** the model's own Qwen4 encoder, so message text never becomes a control token. It tokenizes a
-  conversation message by message, and the server keeps those ids (per tenant), so a new turn of an 86k-token agent
-  conversation costs 2.3 ms of host time instead of 20 ms.
+- **Prompt encoding:** the model's own Qwen4 encoder, so message text never becomes a control token.
+- **Prompt token cache:** the server keeps the token ids of the pieces a prompt is made of (per tenant), so the next
+  turn of a conversation tokenizes only its new messages: Qwen4's encoder works segment by segment; for other models
+  the rendered template is cut at the tokenizer's added tokens (only where that gives the same ids, checked when the
+  server starts). A new turn of an 83k-token conversation: Qwen3-8B 78 ms -> 2.3 ms of host time, Qwen4 20 -> 2.3 ms
+  (Llama-3.2, Qwen3.5, GLM-5.3: 44-85 ms -> 1.7-2.3 ms at ~65k tokens).
 - **Metrics:** `GET /metrics` (Prometheus text): the engine's counters from shared memory (steps, tokens, KV blocks
   free and cached, prefix-cache hits, drafts accepted, scheduler and step time), the API's, and the host CPU time of the
   boot process (0 while it is frozen) and of the server.
