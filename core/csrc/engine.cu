@@ -3377,9 +3377,10 @@ extern "C" size_t gcpu_engine_shm_bytes(void *e) { return ((Engine *)e)->shm_byt
 
 // The step switch's branch is unknown before a launch (a new exec, or a handle set outside the loop): the first
 // iteration sets it.
+// In the launch stream, so the loop's first iteration sees it (a cudaMemcpy from host memory may return before its
+// DMA lands, and the launch stream does not wait for the legacy stream).
 static cudaError_t reset_sel(Engine *E) {
-    const uint32_t inv = 0xFFFFFFFFu;
-    return cudaMemcpy((uint8_t *)E->h.st + offsetof(State, sel_last), &inv, sizeof inv, cudaMemcpyHostToDevice);
+    return cudaMemsetAsync((uint8_t *)E->h.st + offsetof(State, sel_last), 0xFF, sizeof(uint32_t), E->stream);
 }
 extern "C" int gcpu_engine_launch(void *e) {
     Engine *E = (Engine *)e;
