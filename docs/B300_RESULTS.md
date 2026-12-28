@@ -42,23 +42,30 @@ libibverbs headers `core/build.sh` now builds the engine and skips only the RDMA
 | 32 | 7,266.7 | 7,864.5 | 0.92x |
 | 64 | 13,783.3 | 13,870.7 | 0.99x |
 
-GCPU used 0.0 s of host CPU in every row (vLLM: 0.23-0.37 s per row). Unlike on the A100, where plain decoding is
-within about 1% of vLLM, GCPU is ~7% slower here up to batch 32. Where the time goes:
+GCPU used 0.0 s of host CPU in every row (vLLM: 0.23-0.37 s per row). These rows are from Dec 20, when the loop had
+one IF node per graph; GCPU was ~7% slower than vLLM up to batch 32. **That loop was the cause.** With one SWITCH node
+choosing the step's graph (the default on one GPU since Dec 21) and the scheduler changes below, Qwen3-8B decodes
+within 1% of vLLM (2026-12-28, same GPU one after the other):
 
-- The captured decode graph itself is as fast as vLLM's step: 3.64 ms for batch 1, launched from the host.
-- Inside the resident loop the step takes ~0.3 ms longer: the scheduler kernel (~50 us per step; ~26 us since the
-  changes below), sampling and the
-  loop turn (~20 us), and ~190 us that depend on the loop's **mixed (prefill) graphs**. With one mixed graph,
-  batch 1 runs at 266-268 tok/s (any size: 128, 2048 or 4096 tokens); with two or more, at 254 tok/s, even two
-  identical 2048-token graphs, although decode steps never run them. Extra decode-bucket graphs cost nothing.
-- The model's kernels do not get slower (3.84 ms of kernel time per step either way, from an nsys trace); the
-  time is lost between the scheduler and the step graph. Moving the mixed graphs under one more IF node did not
-  change it (254.0 vs 253.1 tok/s), so it is not the number of IF nodes in the loop body.
+| Qwen3-8B bf16, `bench_chat_tps.py --mtp 0` (64 chat prompts, 512 tokens each, greedy), tok/s | B=1 | B=8 | B=32 |
+|---|---:|---:|---:|
+| GCPU, SWITCH loop | 266.6 | 2105.9 | 7930.3 |
+| GCPU, IF loop (`GCPU_GRAPH_SWITCH=0`) | 253.8 | 2002.9 | 7592.8 |
+| vLLM 0.32 | 269.5 | 2112.0 | 8001.6 |
+
+- **The IF nodes cost ~190 us per step.** From the scheduler's end to the next sample kernel, a step took 3897 us at
+  batch 1 in the IF loop and 3709 us in the SWITCH loop. `core/tests/loop_branch_bench.cu` (no model) shows why: one
+  chain of 300 kernels runs in every iteration and up to 64 other graphs never run. With an IF node per graph, the graphs
+  that never run add 13 us to 1.8 ms per iteration, depending on how many there are and what they contain. With one
+  SWITCH node they add nothing: 277-290 us per iteration for any number of them (the chain alone, launched from the
+  host: 268.5 us).
+- **What is left is the loop's own work, ~63 us per token at batch 1.** Timestamps around the step graph: 9.5 us from
+  the scheduler's end to the graph's start, 3678 us of graph, 10.2 us from its end to the next sample kernel; then
+  sampling (9.5 us) and the scheduler (27 us). vLLM's own per-step work is inside its 3711 us per token.
+- The number of graphs in the loop no longer matters: with 8 instead of 144 prefill graphs (`--prefill-sizes 2048
+  --prefill-rows 1`), batch 1 runs at 265.4 tok/s.
 - `nsys --cuda-graph-trace=node` adds ~2 us per graph node to every device-side launch in the loop (measured on a
-  synthetic loop), so it cannot show these gaps: it turns them into ~1 ms.
-
-`--mixed-chunks 2048` (one mixed graph) recovers most of the gap for decoding (267 vs 275 tok/s at batch 1) but
-makes short prefills run the 2048-token graph (18 ms instead of 4 ms for 128 tokens), so it is not a default.
+  synthetic loop), so it cannot show gaps like these: it turns them into ~1 ms.
 
 ### Scheduler kernel per step
 
@@ -382,7 +389,8 @@ The changes:
   inputs. Draft depth: a fixed depth 3 gained ~1% at 8 requests.
 - **RDMA lanes:** not tested (no libibverbs headers on this node); streaming numbers above use shared memory.
 - **Tensor parallel:** NCCL could not initialize in vLLM's own setup on this node (TP=2, GPUs 0,1), so neither TP nor
-  the SWITCH loop for TP followers (off by default there) was run.
+  the SWITCH loop for TP followers (off by default there) was run. TP therefore still runs the IF loop, which costs
+  ~190 us per step on one GPU (above); turning the SWITCH loop on for TP (`want_switch` in `engine.cu`) needs that run.
 - **Qwen4 exactness vs vLLM** (`qwen4_exact.py`): its reference script (`proto/q4ref.py`) is not in the repository.
 - **`--slots 1`** cannot boot (any GPU): a one-slot KV pool is exactly one sequence long and the engine asks for one
   block more; the error says "hybrid:" for a non-hybrid model. Not changed here.
