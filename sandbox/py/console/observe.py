@@ -320,11 +320,12 @@ class Observer:
         if t.status == "ask" and not t.asks:
             t.status = "run"
 
-    def sample(self):
+    def sample(self, gpu=True):
+        """gpu=False: reuse the last GPU reading (the console samples without a viewer only to keep up with events)."""
         now = time.time()
         e = self.engine.sample()
         a = self.agentd.sample() if self.agentd else None
-        g = self.gpu.sample()
+        g = self.gpu.sample() if gpu or not self.last else self.last["gpu"]
         if self.agentd:
             for ev in self.agentd.events():
                 self._feed(ev, now)

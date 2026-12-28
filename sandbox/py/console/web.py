@@ -111,24 +111,43 @@ setInterval(tick, 250); tick();
 </script></body></html>"""
 
 
+VIEW_S, IDLE_S = 30.0, 1.0    # a viewer counts for 30 s after its last screen or command; sampling without one: 1 s
+
+
+def viewed(console):
+    """Someone looks at the console: sample at full rate (at once, if the sampler was idling)."""
+    console.last_view = time.time()
+    if getattr(console, "wake", None) is not None and not getattr(console, "sampling_fast", False):
+        console.wake.set()
+
+
 class Sampler(threading.Thread):
-    """Samples the system a few times a second for every viewer."""
+    """Samples the system for the console: 4 times a second while someone looks at it; otherwise once a second and
+    without the GPU query, which keeps the log and the task table up with agentd's events at almost no CPU. (It
+    sampled 4 times a second from the server's start, nobody watching; without pynvml each sample ran nvidia-smi:
+    36% of a CPU core.)"""
 
     def __init__(self, console, hz=4):
         super().__init__(daemon=True)
         self.console, self.dt = console, 1.0 / hz
+        console.wake = threading.Event()
+        console.last_view = getattr(console, "last_view", 0.0)
 
     def run(self):
-        while not self.console.quit:
+        c = self.console
+        while not c.quit:
+            fast = c.sampling_fast = time.time() - c.last_view < VIEW_S
             try:
-                with self.console.lock:
-                    self.console.obs.sample()
+                with c.lock:
+                    c.obs.sample(gpu=fast)
             except Exception:  # noqa: BLE001
                 pass
-            time.sleep(self.dt)
+            c.wake.wait(self.dt if fast else IDLE_S)
+            c.wake.clear()
 
 
 def screen_json(console, input_=""):
+    viewed(console)
     with console.lock:
         ui = dict(console.ui, input=input_ if input_ is not None else console.ui.get("input", ""))
         g = render(console.obs, ui)
@@ -138,11 +157,13 @@ def screen_json(console, input_=""):
 
 
 def screen_text(console):
+    viewed(console)
     with console.lock:
         return render(console.obs, console.ui).text()
 
 
 def command(console, cmd):
+    viewed(console)
     out = console.run(cmd or "")
     console.ui["msg"] = out.splitlines()[0][:100] if out else ""
     return out
@@ -166,6 +187,7 @@ def install(app, console):
     async def screen_png():
         from fastapi.responses import Response
         from .framebuffer import png
+        viewed(console)
         with console.lock:
             g = render(console.obs, console.ui)
         return Response(png(g, console.ui["theme"]), media_type="image/png")
@@ -213,6 +235,7 @@ def serve(console, host="127.0.0.1", port=8812):
                 self._send(200, json.dumps(screen_json(console, inp)), "application/json")
             elif p in ("/screen.png", "/console/screen.png"):
                 from .framebuffer import png
+                viewed(console)
                 with console.lock:
                     g = render(console.obs, console.ui)
                 self._send(200, png(g, console.ui["theme"]), "image/png")

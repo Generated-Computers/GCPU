@@ -31,6 +31,8 @@ echo "== vllm32 adapter: one KV cache group for full + sliding-window attention"
 $PY core/tests/test_one_kv_group.py
 echo "== chat API request checks, cancel on disconnect"
 $PY sandbox/tests/test_openai_unit.py
+echo "== console: samples only while someone looks at it"
+$PY sandbox/tests/test_console_sampler.py
 echo "== router over several servers: sticky conversations, load, failover, agent tasks"
 $PY sandbox/tests/test_router.py
 echo "== workspace diffs apply (git apply as the referee)"
