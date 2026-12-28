@@ -5,6 +5,7 @@
   gcpu pull Qwen/Qwen3-8B --dir /big/models/q3  ... into a folder you choose (--include/--exclude PATTERN: other files)
   gcpu run Qwen/Qwen3-8B --gpu 1 --port 8812    start the server (downloads first if needed); any gcpu_serve option
   gcpu run Qwen3-8B --gpu auto -d               ... on an idle GPU, in the background (gcpu ps / logs / stop)
+  gcpu run Qwen3-8B --dp 4 --gpu auto           4 servers on 4 idle GPUs behind one endpoint (gcpu_router), port 8811
   gcpu run Qwen3-8B --gpu-mem 0.9 --env VLLM_X=1 --save   ... and remember these options for this model
   gcpu chat Qwen3-8B "Hello"                    ask a running server (no prompt: a chat session); shows the speed
   gcpu ps | gcpu logs Qwen3-8B | gcpu stop Qwen3-8B (or a port, or --all)
@@ -34,6 +35,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.realpath(__file__))
 FRONT = os.path.join(ROOT, "sandbox", "py", "frontend")
+SERVE = os.environ.get("GCPU_SERVE_SCRIPT") or os.path.join(FRONT, "gcpu_serve.py")   # (tests: a stand-in server)
 sys.path.insert(0, FRONT)
 import gcpu_models as gm  # noqa: E402
 
@@ -91,7 +93,7 @@ def alive(st):
             cmd = f.read()
     except (OSError, KeyError, TypeError):
         return False
-    return b"gcpu_serve.py" in cmd and ("%d" % st["port"]).encode() in cmd
+    return (b"gcpu_serve.py" in cmd or b"gcpu_router.py" in cmd) and ("%d" % st["port"]).encode() in cmd
 
 
 def servers():
@@ -243,6 +245,8 @@ def cmd_run(a, rest):
     rest = drop_opts(rest, set(given))
     if "served_model_name" not in settings and gm.is_repo_id(name.split("@")[0]):
         settings["served_model_name"] = name            # clients ask for "Qwen/Qwen3-8B", not a folder name
+    if a.dp > 1:
+        return run_replicas(a, path, settings, rest, env_set, entry, cfg)
     gpu = str(settings.get("gpu", "0"))
     if gpu == "auto":
         free = idle_gpus()
@@ -261,12 +265,8 @@ def cmd_run(a, rest):
             raise SystemExit("gcpu: a gcpu server already runs on port %d (gcpu ps); use --port" % port)
         if not port_free(host, port):
             raise SystemExit("gcpu: port %d is taken on %s; use --port" % (port, host))
-    argv = [sys.executable, os.path.join(FRONT, "gcpu_serve.py"), "--model", path] + gm.serve_args(settings) + rest
-    env = dict(os.environ)
-    env.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
-    if cfg.token():
-        env.setdefault("HF_TOKEN", cfg.token())
-    env.update({k: str(v) for k, v in env_set.items()})
+    argv = [sys.executable, SERVE, "--model", path] + gm.serve_args(settings) + rest
+    env = server_env(cfg, env_set)
     print("starting: " + " ".join(argv[1:]) + "".join(" [%s=%s]" % kv for kv in env_set.items()), flush=True)
     if a.dry_run:
         return
@@ -312,6 +312,110 @@ def cmd_run(a, rest):
     print("gcpu: not ready after %d s; it keeps starting in the background (gcpu logs %d)" % (a.timeout, port))
 
 
+def server_env(cfg, env_set):
+    env = dict(os.environ)
+    env.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    if cfg.token():
+        env.setdefault("HF_TOKEN", cfg.token())
+    env.update({k: str(v) for k, v in env_set.items()})
+    return env
+
+
+def spawn(argv, env, state):
+    """Start a process in the background with its log and state file in run_dir()."""
+    log = os.path.join(run_dir(), "%d.log" % state["port"])
+    with open(log, "w") as lf:
+        p = subprocess.Popen(argv, env=env, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             start_new_session=True, cwd=ROOT)
+    state.update(pid=p.pid, log=log, started=time.time())
+    with open(os.path.join(run_dir(), "%d.json" % state["port"]), "w") as f:
+        json.dump(state, f)
+    return p
+
+
+def logged(log, event):
+    with open(log) as f:
+        return any(line.startswith("{") and '"%s"' % event in line for line in f)
+
+
+def run_replicas(a, path, settings, rest, env_set, entry, cfg):
+    """--dp N: N servers (each on its own GPUs, --tp of them) behind one gcpu_router on the requested port."""
+    dp, tp = a.dp, int(settings.get("tp", 1) or 1)
+    gpu = str(settings.get("gpu", "0"))
+    if gpu == "auto":
+        gpus = [str(g) for g in idle_gpus()]
+        if len(gpus) < dp * tp:
+            raise SystemExit("gcpu: --dp %d --gpu auto: %d idle GPUs, %d needed" % (dp, len(gpus), dp * tp))
+    else:
+        gpus = gpu.split(",")
+    if len(gpus) < dp * tp:
+        raise SystemExit("gcpu: --dp %d needs %d GPUs (--gpu 0,1,... or --gpu auto); got --gpu %s" % (dp, dp * tp, gpu))
+    groups = [",".join(gpus[i * tp:(i + 1) * tp]) for i in range(dp)]
+    host, port = str(settings.get("host", "127.0.0.1")), int(settings.get("port", 8811))
+    ports = [port + 1 + i for i in range(dp)]
+    if not a.force:
+        use = gm.gpu_usage()
+        for g in ",".join(groups).split(","):
+            if g.isdigit() and int(g) in use and use[int(g)][1]:
+                raise SystemExit("gcpu: GPU %s is in use (processes %s); pick others with --gpu, or --force" %
+                                 (g, ",".join(map(str, use[int(g)][1]))))
+        taken = {s["port"] for s in servers()}
+        for h, q in [(host, port)] + [("127.0.0.1", q) for q in ports]:
+            if q in taken or not port_free(h, q):
+                raise SystemExit("gcpu: port %d is taken; use --port (the replicas use the %d ports after it)" % (q, dp))
+    served = settings.get("served_model_name") or os.path.basename(path.rstrip("/"))
+    env = server_env(cfg, env_set)
+    cmds = []
+    for g, q in zip(groups, ports):
+        s = dict(settings, gpu=g, port=q, host="127.0.0.1")   # the replicas: only the router faces clients
+        cmds.append([sys.executable, SERVE, "--model", path] + gm.serve_args(s) + rest)
+    router = [sys.executable, os.path.join(FRONT, "gcpu_router.py"), "--host", host, "--port", str(port),
+              "--backends", ",".join("http://127.0.0.1:%d" % q for q in ports)]
+    for c in cmds + [router]:
+        print("starting: " + " ".join(c[1:]) + "".join(" [%s=%s]" % kv for kv in env_set.items()), flush=True)
+    if a.dry_run:
+        return
+    if entry is not None:
+        entry["last_run"] = datetime.datetime.now().isoformat(timespec="seconds")
+        cfg.save()
+    procs = []
+    for c, g, q in zip(cmds, groups, ports):
+        st = dict(port=q, host="127.0.0.1", gpu=g, model=path, name=served, detached=True, replica_of=port)
+        procs.append((spawn(c, env, st), st))
+    t0 = time.time()
+    try:
+        while True:
+            for p, st in procs:
+                if p.poll() is not None:
+                    print(open(st["log"]).read()[-3000:])
+                    for p2, st2 in procs:
+                        if p2.poll() is None:
+                            stop_one(st2)
+                    raise SystemExit("gcpu: the server on port %d exited (code %s) before it was ready; log: %s" %
+                                     (st["port"], p.returncode, st["log"]))
+            ready = [logged(st["log"], "serving") for _, st in procs]
+            if all(ready):
+                break
+            if time.time() - t0 > a.timeout:
+                raise SystemExit("gcpu: %d of %d servers not ready after %d s (gcpu ps; gcpu logs PORT)" %
+                                 (ready.count(False), dp, a.timeout))
+            time.sleep(2)
+    except KeyboardInterrupt:
+        raise SystemExit("\ninterrupted: the servers keep starting in the background (gcpu ps; gcpu stop --all)")
+    rst = dict(port=port, host=host, gpu=" ".join(groups), model=path, name=served, detached=True, router=True,
+               replicas=ports)
+    rp = spawn(router, dict(os.environ), rst)
+    for _ in range(60):
+        if logged(rst["log"], "routing") or rp.poll() is not None:
+            break
+        time.sleep(0.5)
+    if rp.poll() is not None:
+        print(open(rst["log"]).read()[-2000:])
+        raise SystemExit("gcpu: the router exited; the servers keep running (gcpu ps; gcpu stop --all)")
+    print("ready after %.0f s: %s  (%d servers, ports %s; model %r; gcpu stop %d stops them all)" %
+          (time.time() - t0, base_url(rst), dp, ",".join(map(str, ports)), served, port), flush=True)
+
+
 def cmd_ps(a):
     live = servers()
     if not live:
@@ -320,8 +424,12 @@ def cmd_ps(a):
     rows = [("PORT", "STATE", "GPU", "PID", "UP", "MODEL")]
     for s in live:
         up = int(time.time() - s.get("started", time.time()))
-        rows.append((str(s["port"]), health(s), str(s.get("gpu")), str(s["pid"]), "%dh%02dm" % (up // 3600, up // 60 % 60),
-                     s["name"] + ("" if s.get("host", "127.0.0.1") == "127.0.0.1" else "  (on %s)" % s["host"])))
+        what = s["name"] + ("" if s.get("host", "127.0.0.1") == "127.0.0.1" else "  (on %s)" % s["host"])
+        if s.get("router"):
+            what = "router -> ports %s: %s" % (",".join(map(str, s.get("replicas", []))), what)
+        elif s.get("replica_of"):
+            what += "  (behind the router on %d)" % s["replica_of"]
+        rows.append((str(s["port"]), health(s), str(s.get("gpu")), str(s["pid"]), "%dh%02dm" % (up // 3600, up // 60 % 60), what))
     w = [max(len(r[i]) for r in rows) for i in range(5)]
     for r in rows:
         print("  ".join(r[i].ljust(w[i]) for i in range(5)) + "  " + r[5])
@@ -352,7 +460,11 @@ def cmd_stop(a):
         for s in live:
             stop_one(s)
         return
-    stop_one(find_server(a.target))
+    s = find_server(a.target)
+    stop_one(s)
+    for r in servers():                                # a router's replicas go with it
+        if r.get("replica_of") == s["port"] and s.get("router"):
+            stop_one(r)
 
 
 def cmd_logs(a):
@@ -684,6 +796,9 @@ def main():
     p.add_argument("--dir", default=None, help="if it must be downloaded: into this folder")
     p.add_argument("--revision", default=None)
     p.add_argument("--dry-run", action="store_true", help="print the server command and stop")
+    p.add_argument("--dp", type=int, default=1, metavar="N",
+                   help="N servers (each on its own GPUs: --gpu lists N x --tp of them, or auto) behind one router on "
+                        "--port; they run in the background")
     p = sub.add_parser("chat", help="ask a running server (no prompt: a chat session)")
     p.add_argument("target", nargs="?", help="port or model of the server (default: the only one running)")
     p.add_argument("prompt", nargs="*")

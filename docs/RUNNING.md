@@ -68,13 +68,15 @@ curl -s -H 'Content-Type: application/json' localhost:8811/v1/completions -d '{"
 
 ### Several GPUs: one endpoint
 
-Start one server per GPU and put `gcpu_router.py` in front of them. Clients use the router's address.
+One server per GPU behind one router; clients use the router's address (here :8811, the servers 8812-8815):
 
 ```bash
-for g in 0 1 2 3; do ./gcpu run Qwen3-8B --gpu $g --port $((8811 + g)) -d; done
-python3 sandbox/py/frontend/gcpu_router.py --port 8800 \
-    --backends http://127.0.0.1:8811,http://127.0.0.1:8812,http://127.0.0.1:8813,http://127.0.0.1:8814
+./gcpu run Qwen3-8B --dp 4 --gpu 0,1,2,3     # or --gpu auto (idle GPUs); with --tp 2: --gpu lists 8 GPUs
+./gcpu ps                                     # the router and its servers;  ./gcpu stop 8811 stops them all
 ```
+
+The same by hand: start the servers (`gcpu run ... --port P -d`), then
+`python3 sandbox/py/frontend/gcpu_router.py --port 8800 --backends http://127.0.0.1:8811,...`.
 
 - **Conversations stay where their prefix is cached.** The router picks a server from the API key, the model and the
   start of the conversation, so the next turn (and other requests with the same instructions) finds its KV there. A

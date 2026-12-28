@@ -240,5 +240,73 @@ class Cli(unittest.TestCase):
             self.assertNotEqual(run("config", "set", "defaults.env.1x", "7").returncode, 0)
 
 
+FAKE_SERVE = r"""
+import argparse, json, sys
+from aiohttp import web
+ap = argparse.ArgumentParser(); ap.add_argument("--port", type=int); a, _ = ap.parse_known_args()
+async def health(r): return web.json_response({"ok": True})
+async def chat(r): return web.json_response({"choices": [{"message": {"content": "port %d" % a.port}}]})
+app = web.Application(); app.router.add_get("/health", health); app.router.add_post("/v1/chat/completions", chat)
+print(json.dumps({"event": "serving", "port": a.port}), flush=True)
+web.run_app(app, host="127.0.0.1", port=a.port, print=None)
+"""
+
+
+class Replicas(unittest.TestCase):
+    def test_dp_router_end_to_end(self):
+        """gcpu run --dp 2: two servers (stand-ins) behind a router; ps shows them; stopping the router stops all."""
+        try:
+            import aiohttp  # noqa: F401
+        except ImportError:
+            self.skipTest("aiohttp is not installed")
+        import socket
+        import urllib.request
+
+        def free_base():
+            for base in range(18900, 19400, 10):
+                ok = True
+                for q in range(base, base + 3):
+                    s = socket.socket()
+                    try:
+                        s.bind(("127.0.0.1", q))
+                    except OSError:
+                        ok = False
+                    finally:
+                        s.close()
+                if ok:
+                    return base
+            raise RuntimeError("no free ports")
+        with tempfile.TemporaryDirectory() as h:
+            fake = os.path.join(h, "fake_gcpu_serve.py")             # "gcpu_serve.py" in its command line, as the real one
+            with open(fake, "w") as f:
+                f.write(FAKE_SERVE)
+            env = dict(os.environ, GCPU_HOME=h, GCPU_SERVE_SCRIPT=fake)
+            run = lambda *a: subprocess.run([sys.executable, GCPU] + list(a), env=env, capture_output=True, text=True, timeout=120)  # noqa: E731
+            m = os.path.join(h, "model")
+            os.makedirs(m)
+            wjson({"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3"}, os.path.join(m, "config.json"))
+            self.assertNotEqual(run("run", m, "--dp", "3", "--gpu", "0,1", "--force", "--dry-run").returncode, 0)
+            P = free_base()
+            r = run("run", m, "--dp", "2", "--gpu", "0,1", "--port", str(P), "--force", "--timeout", "60")
+            try:
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("ready after", r.stdout)
+                ps = run("ps").stdout
+                self.assertIn("router -> ports %d,%d" % (P + 1, P + 2), ps)
+                self.assertEqual(ps.count("behind the router on %d" % P), 2, ps)
+                h1 = json.load(urllib.request.urlopen("http://127.0.0.1:%d/health" % P, timeout=10))
+                self.assertTrue(h1["ok"] and len(h1["servers"]) == 2, h1)
+                req = urllib.request.Request("http://127.0.0.1:%d/v1/chat/completions" % P, json.dumps(
+                    {"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode(), {"content-type": "application/json"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    body = json.load(resp)
+                    self.assertIn(resp.headers["x-gcpu-server"], ("0", "1"))
+                    self.assertIn(body["choices"][0]["message"]["content"], ("port %d" % (P + 1), "port %d" % (P + 2)))
+            finally:
+                st = run("stop", str(P))
+            self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+            self.assertIn("no gcpu server running", run("ps").stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
