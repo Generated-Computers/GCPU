@@ -66,6 +66,25 @@ curl -s -H 'Content-Type: application/json' localhost:8811/v1/chat/completions -
 curl -s -H 'Content-Type: application/json' localhost:8811/v1/completions -d '{"model":"gcpu","prompt":"The capital of France is","max_tokens":8}'
 ```
 
+### Several GPUs: one endpoint
+
+Start one server per GPU and put `gcpu_router.py` in front of them. Clients use the router's address.
+
+```bash
+for g in 0 1 2 3; do ./gcpu run Qwen3-8B --gpu $g --port $((8811 + g)) -d; done
+python3 sandbox/py/frontend/gcpu_router.py --port 8800 \
+    --backends http://127.0.0.1:8811,http://127.0.0.1:8812,http://127.0.0.1:8813,http://127.0.0.1:8814
+```
+
+- **Conversations stay where their prefix is cached.** The router picks a server from the API key, the model and the
+  start of the conversation, so the next turn (and other requests with the same instructions) finds its KV there. A
+  server with more than `--slack` (default 8) requests in flight beyond the least busy one passes them on.
+- **Agent tasks** go to the least busy server; their ids are unique across servers and every call about a task reaches
+  its server.
+- **A server that is down is skipped**, and `/metrics` shows every server's metrics with a `server` label.
+- **One router process relays about 150k tokens/s of streams** (fake engines, 768 streams, 0.8 of a CPU core), more
+  than eight B300s produce with Qwen3-8B at 64 rows.
+
 ## 4. Let an agent use the interface
 
 The console is text all the way down, so an agent (Claude Code, a script, an agent inside GCPU) can drive it:
