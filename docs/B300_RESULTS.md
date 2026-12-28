@@ -414,5 +414,6 @@ The changes:
   the SWITCH loop for TP followers (off by default there) was run. TP therefore still runs the IF loop, which costs
   ~190 us per step on one GPU (above); turning the SWITCH loop on for TP (`want_switch` in `engine.cu`) needs that run.
 - **Qwen4 exactness vs vLLM** (`qwen4_exact.py`): its reference script (`proto/q4ref.py`) is not in the repository.
-- **`--slots 1`** cannot boot (any GPU): a one-slot KV pool is exactly one sequence long and the engine asks for one
-  block more; the error says "hybrid:" for a non-hybrid model. Not changed here.
+- **`--slots 1`** boots and runs with the default KV pool (Qwen3-0.6B, 2026-12-28: 416 tok/s). A KV pool of about one
+  sequence cannot boot: the engine needs room for more than one `max_model_len` sequence. The error message used to say
+  "hybrid:" for any model; it now says what must fit.

@@ -3242,7 +3242,9 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     CHECK(d.n_ck == 0 || b.nfg * 2u <= MAXCP, "prompt cache: too many state groups for one iteration's copies");
     d.ck_base = 1u + (d.hybrid ? b.nslots * d.b.fg_spb : 0u);
     const uint32_t reserved = d.hybrid ? b.nslots * d.b.fg_spb + d.n_ck * b.nfg : 0u;
-    CHECK(reserved + 1 + b.max_blocks_per_seq < NB, "hybrid: KV pool too small for the state and checkpoint blocks");
+    CHECK(reserved + 1 + b.max_blocks_per_seq < NB, d.hybrid ?
+          "KV pool too small: one sequence of max_model_len, the trash block and the state and checkpoint blocks must fit" :
+          "KV pool too small: it must hold more than one sequence of max_model_len (and the trash block)");
     const uint32_t nfree = NB - 1 - reserved;
     TRY(cudaMalloc(&d.ck_blk, 4ull * std::max(1u, d.n_ck) * MB));
     std::vector<uint32_t> fb(nfree);
