@@ -195,8 +195,44 @@ def check_parked_n():
     print("PASS --api-parked: n=1 parks its answer; n=3 parks none and keeps none")
 
 
+def check_interval():
+    """EngineLane with a stream interval: a request's first and final records go out at once, the rest at most every
+    interval; a forgotten request's held records are dropped. (Driven through _route, as the poll thread does.)"""
+    class Client:
+        geom = {"max_prompt": 1000}
+
+        def submit(self, *a, **k):
+            pass
+
+        def poll(self):
+            return []
+    got = []
+    lane = oa.EngineLane(None, interval_s=0.05, client=Client())
+    lane._stop = True                                        # the poll thread ends; the test drives _route itself
+    lane._wake.set()
+    lane.th.join(2)
+    lane.submit(1, [1], 10, lambda recs: got.append([r[0] for r in recs]), [])
+    lane.submit(2, [1], 10, lambda recs: got.append(["b%d" % r[0] for r in recs]), [])
+    t = lane._t_flush = 100.0
+    lane._route({1: [(0, 5, 0)]}, t + 0.001)                 # first record: at once
+    lane._route({1: [(1, 5, 0)]}, t + 0.002)                 # held
+    lane._route({1: [(2, 5, 0)]}, t + 0.003)                 # held
+    assert got == [[0]], got
+    lane._route({1: [(3, 5, 0)]}, t + 0.06)                  # the interval has passed: everything held
+    assert got == [[0], [1, 2, 3]], got
+    lane._route({2: [(0, 5, 0)]}, t + 0.061)                 # request 2's first: at once
+    lane._route({2: [(1, 5, 0)]}, t + 0.062)
+    lane._route({1: [(4, 5, abi.TOK_FINAL)]}, t + 0.063)     # final: at once (not request 2's held record)
+    assert got == [[0], [1, 2, 3], ["b0"], [4]], got
+    lane.forget(2)
+    lane._route({}, t + 0.2)
+    assert got == [[0], [1, 2, 3], ["b0"], [4]] and not lane._held, (got, lane._held)
+    print("PASS stream interval: first and final records at once, the rest held for the interval; cancel drops them")
+
+
 if __name__ == "__main__":
     check_requests()
+    check_interval()
     check_parked_n()
     check_completions()
     check_metrics()

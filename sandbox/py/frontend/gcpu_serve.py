@@ -759,6 +759,9 @@ def main(argv=None):
     ap.add_argument("--api-slots", type=int, default=None,
                     help="concurrent OpenAI API requests, engine slots on top of --agents (default: 4 next to GPU agents, "
                          "32 for a chat-only server)")
+    ap.add_argument("--stream-interval-ms", type=float, default=0.0,
+                    help="send a stream's tokens at most every N ms (its first and last at once): fewer, larger chunks "
+                         "and less host CPU per token; 0 (default): every engine step's tokens as they arrive")
     ap.add_argument("--api-parked", type=int, default=None,
                     help="engine slots that keep finished chat conversations (prompt + answer) for their next turn, "
                          "which then sends only its new tokens (default: --api-slots; 0: off)")
@@ -865,7 +868,7 @@ def main(argv=None):
         log(event="tokenizer", encoder=type(tok_enc).__name__, decoder=type(tok_dec).__name__,
             segment_cache=model_tok.cache_segments(tok_enc))
         enc_lock = threading.Lock()
-        rt.lane = EngineLane(rt.shm)
+        rt.lane = EngineLane(rt.shm, interval_s=a.stream_interval_ms / 1000.0)
         if rt.agents_off is None:
             rt.agents = AgentService(rt.agd, tok_enc, enc_lock, rt.lane, a.work_dir, max_new=a.agent_max_new, profile=a.profile,
                                      python=rt.python)

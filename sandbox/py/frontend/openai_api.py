@@ -55,9 +55,14 @@ class EngineLane:
     """One engine lane shared by all API requests. submit() registers a callback that receives lists of
     (index, token, flags) records; a poll thread delivers them in order."""
 
-    def __init__(self, shm, wait_s=60):
-        self.c = abi.Client(shm, wait_s=wait_s)
+    def __init__(self, shm, wait_s=60, interval_s=0.0, client=None):
+        """interval_s > 0: a request's tokens are delivered at most every interval_s seconds (its first and last at
+        once), so a stream gets fewer, larger chunks: less host CPU per token (fewer event-loop turns and socket
+        writes) for coarser streaming. client: a stand-in for the shared-memory client (tests)."""
+        self.c = client if client is not None else abi.Client(shm, wait_s=wait_s)
         self.geom = self.c.geom
+        self.interval = max(0.0, float(interval_s))
+        self._held, self._started, self._t_flush = {}, set(), 0.0   # interval: undelivered records per request
         self._subs = {}
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -92,6 +97,8 @@ class EngineLane:
     def forget(self, rid):
         with self._lock:
             self._subs.pop(rid, None)
+            self._held.pop(rid, None)
+            self._started.discard(rid)
 
     def active(self):
         return len(self._subs)
@@ -116,29 +123,57 @@ class EngineLane:
                 by = {}
                 for rid, idx, tok, fl in recs:
                     by.setdefault(rid, []).append((idx, tok, fl))
-                loops = {}                           # LoopSink callbacks: one wake-up per event loop and poll
-                for rid, lst in by.items():
-                    with self._lock:
-                        cb = self._subs.get(rid)
-                        if cb is not None and lst[-1][2] & abi.TOK_FINAL:
-                            del self._subs[rid]
-                    if isinstance(cb, LoopSink):
-                        loops.setdefault(cb.loop, []).append((cb.put, lst))
-                    elif cb is not None:
-                        cb(lst)
-                for loop, items in loops.items():
-                    try:
-                        loop.call_soon_threadsafe(_deliver, items)
-                    except RuntimeError:             # that event loop is closed: nobody is waiting
-                        pass
+                self._route(by, now)
                 time.sleep(min(0.6 * gap, 0.01))     # nothing arrives before that: do not spin
                 continue
+            if self._held and time.monotonic() - self._t_flush >= self.interval:
+                self._route({}, time.monotonic())   # held records whose interval has passed
             if not self._subs:                       # nothing outstanding: sleep until a submit
                 self._wake.wait(0.2)
                 self._wake.clear()
                 continue
             idle += 1
             time.sleep(0.0005 if idle < 100 else 0.002)
+
+    def _route(self, by, now):
+        """Deliver this poll's records {rid: [(index, token, flags)]}: everything at once (interval 0), or held until
+        the interval since the last delivery has passed (a request's first and final records go at once)."""
+        flush_all = self.interval <= 0.0 or now - self._t_flush >= self.interval
+        out = []
+        with self._lock:
+            for rid, lst in by.items():
+                cb = self._subs.get(rid)
+                if cb is None:
+                    continue
+                final = lst[-1][2] & abi.TOK_FINAL
+                if final:
+                    del self._subs[rid]
+                held = self._held.pop(rid, None)
+                if held is not None:
+                    lst = held[1] + lst
+                if flush_all or final or rid not in self._started:
+                    out.append((cb, lst))
+                    if final:
+                        self._started.discard(rid)
+                    else:
+                        self._started.add(rid)
+                else:
+                    self._held[rid] = (cb, lst)
+            if flush_all:
+                out += self._held.values()
+                self._held = {}
+                self._t_flush = now
+        loops = {}                                   # LoopSink callbacks: one wake-up per event loop and delivery
+        for cb, lst in out:
+            if isinstance(cb, LoopSink):
+                loops.setdefault(cb.loop, []).append((cb.put, lst))
+            else:
+                cb(lst)
+        for loop, items in loops.items():
+            try:
+                loop.call_soon_threadsafe(_deliver, items)
+            except RuntimeError:                     # that event loop is closed: nobody is waiting
+                pass
 
     def fail(self, why):
         """The engine is gone: end every open request with an error, and refuse new ones."""

@@ -351,7 +351,8 @@ curl 127.0.0.1:8811/v1/agent/tasks/ID/diff          # git diff of the exported w
   boot process (0 while it is frozen) and of the server.
 - **Streaming:** one engine poll wakes the event loop once, and the tokens a request already has go out as one chunk
   (with MTP, one chunk per step, as vLLM sends). On a fake engine, one Python process delivers 55.8k tokens/s to 256
-  streams (it was 29-34k, with chunks bunched up to 0.6 s late).
+  streams (it was 29-34k, with chunks bunched up to 0.6 s late). `--stream-interval-ms 20` sends a stream's tokens
+  at most every 20 ms (its first and last at once): 5x fewer chunks and 30-50% less server CPU at 64 streams.
 
 Untested opencode provider entry (opencode is not installed here):
 `"provider": {"gcpu": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "http://127.0.0.1:8811/v1"}, "models": {"qwen4-35b-a3b-fp8-view": {}}}}`.
