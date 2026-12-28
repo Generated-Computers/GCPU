@@ -319,6 +319,20 @@ __device__ uint32_t scan_bool(bool v, uint32_t *total) {   // exclusive rank of 
     *total = tot;
     return off + __popc(m & ((1u << lane) - 1u));
 }
+__device__ uint32_t scan_u32(uint32_t v) {                  // inclusive prefix sum over the threads
+    __shared__ uint32_t s_w[NWARPS];
+    const uint32_t lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    for (uint32_t o = 1; o < 32; o <<= 1) {
+        const uint32_t u = __shfl_up_sync(0xffffffffu, v, o);
+        if (lane >= o) v += u;
+    }
+    if (lane == 31) s_w[w] = v;
+    __syncthreads();
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < w; ++i) off += s_w[i];
+    __syncthreads();
+    return v + off;
+}
 __device__ uint64_t scan_addm(uint64_t v) {                 // inclusive prefix sum mod p over the threads
     __shared__ uint64_t s_w[NWARPS];
     const uint32_t lane = threadIdx.x & 31, w = threadIdx.x >> 5;
@@ -485,17 +499,28 @@ __device__ void sample_block(const float *__restrict__ logits, uint32_t stride, 
     }
 
     float best = -INFINITY; uint32_t bi = 0xFFFFFFFFu;
-    for (uint32_t base = c0 + threadIdx.x; base < c1; base += SAMPLE_THREADS * 8) {
-        float v[8];
+    auto visit = [&](uint32_t i, float x) {
+        if (T > 0.f) x = x / T - logf(-logf(uniform01(sd, st, voff + i)));   // Gumbel-max == exact sampling
+        better(best, bi, x, voff + i);
+    };
+    // 16-byte loads over the aligned middle of the slice, four in flight per thread; single floats before and after.
+    // The pick is the same in any order (the larger value, then the smaller id), so the token is too.
+    uint32_t head = (uint32_t)((16u - ((uintptr_t)(row + c0) & 15u)) & 15u) / 4u;
+    if (((uintptr_t)row & 3u) || head > c1 - c0) head = c1 - c0;   // (rows not even float-aligned: all single)
+    const uint32_t a0 = c0 + head, n4 = (c1 - a0) / 4u, a1 = a0 + 4u * n4;
+    for (uint32_t i = c0 + threadIdx.x; i < a0; i += SAMPLE_THREADS) visit(i, row[i]);
+    for (uint32_t i = a1 + threadIdx.x; i < c1; i += SAMPLE_THREADS) visit(i, row[i]);
+    const float4 *r4 = (const float4 *)(row + a0);
+    for (uint32_t base = threadIdx.x; base < n4; base += SAMPLE_THREADS * 4) {
+        float4 v[4];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) { const uint32_t i = base + k * SAMPLE_THREADS; v[k] = i < c1 ? row[i] : -INFINITY; }
+        for (int k = 0; k < 4; ++k) { const uint32_t q = base + k * SAMPLE_THREADS; if (q < n4) v[k] = r4[q]; }
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const uint32_t i = base + k * SAMPLE_THREADS;
-            if (i >= c1) continue;
-            float x = v[k];
-            if (T > 0.f) x = x / T - logf(-logf(uniform01(sd, st, voff + i)));   // Gumbel-max == exact sampling
-            better(best, bi, x, voff + i);
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t q = base + k * SAMPLE_THREADS;
+            if (q >= n4) continue;
+            const uint32_t i = a0 + 4u * q;
+            visit(i, v[k].x); visit(i + 1, v[k].y); visit(i + 2, v[k].z); visit(i + 3, v[k].w);
         }
     }
     for (int o = 16; o; o >>= 1) better(best, bi, __shfl_down_sync(0xffffffffu, best, o), __shfl_down_sync(0xffffffffu, bi, o));
@@ -1265,11 +1290,16 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     __syncthreads();
     const uint64_t t_c0 = globaltimer();
     // publish the KV blocks this step completed: hashes in parallel, table inserts in order on thread 0
+    __shared__ uint32_t s_prow[MAXB];                          // rows with blocks to publish, in row order
+    uint32_t npr = 0;
     if (s_npub) {                                              // (block-uniform: read after a barrier)
-        if (tid == 0) {
-            s_po[0] = 0;
-            for (uint32_t r = 0; r < nprev; ++r) s_po[r + 1] += s_po[r];
-        }
+        // offsets of the rows' blocks by a parallel scan, and the rows that have any, so thread 0 visits only those
+        // (one thread summing and walking every row paid ~70 ns per row)
+        const uint32_t cnt = tid < nprev ? s_po[tid + 1] : 0u;
+        const uint32_t incl = scan_u32(cnt);
+        const uint32_t k = scan_bool(cnt > 0u, &npr);
+        if (tid < nprev) { s_po[tid + 1] = incl; if (cnt) s_prow[k] = tid; }
+        if (tid == 0) s_po[0] = 0;
         __syncthreads();
         const uint32_t total = s_po[nprev];
         for (uint32_t q = tid; q < total; q += blockDim.x) {
@@ -1280,8 +1310,8 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         }
         __syncthreads();
         if (tid == 0) {
-            for (uint32_t r = 0; r < nprev; ++r) {
-                if (s_po[r + 1] == s_po[r]) continue;
+            for (uint32_t pi = 0; pi < npr; ++pi) {
+                const uint32_t r = s_prow[pi];
                 const uint32_t s = s_rslot[r];
                 Slot &sl = D->slots[s];
                 uint64_t P = sl.pfx;
