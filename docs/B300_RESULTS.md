@@ -138,6 +138,10 @@ and counts the step's statistics once: the step choice 76 -> 70 us (short prompt
 tokens again. What remains for a burst is mostly the planner's dynamic program on thread 0 (~2k dependent steps for
 64 prompts) and the per-request KV admission (~125 us per iteration).
 
+On the agent workload of the host-CPU audit (`gcpu_serve`, Qwen3.5-0.8B, 8 tasks of 40 GPU tool calls each, every turn
+a burst of tool results) the tasks now end in 3.61 s instead of 3.83-3.85 s, at 0.014 host cores; the live API test
+(`test_openai.py`, Qwen3-8B) still passes 21 of 21 at 266-268 tok/s for one stream.
+
 ### 256 rows per step
 
 A step held at most 64 rows (sequences), so throughput stopped growing at 64 requests in flight. The limit is 256 now
