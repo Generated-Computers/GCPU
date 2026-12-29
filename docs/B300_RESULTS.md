@@ -132,6 +132,30 @@ The turn latency was 1.45 s before this branch: the Python API allocated and zer
 (~0.8 ms; 5x the GPU time of a small command). The bwrap baseline is much faster on this host than on the A100's,
 so the speedup over it is smaller (8x, not 130x); GCPU's own times are better than on the A100.
 
+## Host CPU
+
+The engine's boot process stays frozen (state `T`, 0 CPU ticks) in every run; the host CPU that remains is the API
+server's. Measured per process from `/proc` on 2026-12-28/29 (`gcpu_serve` with agents and the console on,
+Qwen3.5-0.8B):
+
+| | Host CPU |
+|---|---:|
+| Idle, 30 s | 0.001 cores (server), 0 (boot process) |
+| 64 chat streams (4 API slots with agents on: 2.7k tok/s) | 0.076 cores, ~28 us per token |
+| 8 agent tasks at once: 284 tool calls, all on the GPU, 5 s | 0.05 CPU-seconds in all (0.01 cores) |
+
+Fixed on the way:
+- **The agent events reader walked every task the server ever had**, four times per pass, every 5 ms while a task ran
+  (and so did the quota check): 1.44 ms per pass at 10,000 tasks (29% of a core), now 0.01 ms (only open tasks).
+- **The console sampled the system 4 times a second from the server's start**, nobody watching; without pynvml each
+  sample ran `nvidia-smi` (90 ms of CPU: 36% of a core). Now only while someone looks at it.
+- **Finished agent tasks were kept forever** (record, workspace export, clone): now at most the newest 512, for 24 h.
+- **Streaming cost a wake-up per request and step and a socket write per token**: one wake-up per engine poll and one
+  chunk per request and poll; `--stream-interval-ms 20` cuts chunks 5x and server CPU 30-50% at 64 streams.
+
+What is left under load is per chunk: the HTTP framework and one socket write per stream and step (an event loop on
+uvloop instead of asyncio saved only ~5%).
+
 ## GPU stack
 
 The GPU shell guards its recursion with a stack budget computed from the static call-chain depth of the kernel
