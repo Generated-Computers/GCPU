@@ -116,6 +116,24 @@ Checked: identical tokens old vs new engine with sampling (224 of 224 requests, 
 64/64, `agent_mech.py` 18/18, `tenant_isolation.py` with and without isolation, and the Qwen4 prompt cache (the same hits
 and tokens as the old engine).
 
+**Bursts of short prompts** (64 x 100 tokens, as a burst of tool results) spent 660-680 us per busy iteration in the
+scheduler beside a 2.84 ms model step. Three serial parts on thread 0, now parallel or cheaper:
+- admission read each request's header field by field from host memory (~1-2 us per PCIe read, ~23 us per request):
+  the header's 25 words now come into shared memory in one round trip, and the checksum covers exactly that copy;
+- the prefill rows' order: thread 0 read every row's slot and insertion-sorted them; now a thread per row computes its
+  key and its rank (stable, as before);
+- the shortest-first planner looked up the step graph for each of its ~m^2/2 candidates (m = 64) by scanning the graph
+  table; the graph that holds a candidate only moves forward with it, so one pass per row does.
+
+| per busy iteration (us) | 64 x 100 tokens: before | after | 64 x 2,000 tokens: before | after |
+|---|---:|---:|---:|---:|
+| admission | 323-327 | 81-88 | 44-47 | 26-28 |
+| step choice (thread 0) | 181-208 | 73-77 | 54 | 47 |
+| scheduler kernel | 661-677 | 307-314 | 200-204 | 177-178 |
+| wall time of the burst (ms) | 15.0-15.2 | 13.5 | 234.7 | 232.6-233.4 |
+
+The same tokens as the previous engine with sampling (224 of 224).
+
 ### 256 rows per step
 
 A step held at most 64 rows (sequences), so throughput stopped growing at 64 requests in flight. The limit is 256 now

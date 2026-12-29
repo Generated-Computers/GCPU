@@ -1456,18 +1456,24 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 s_lane = c; S->lane_rr = (c + 1) % NL;
                 s_rec = (const volatile uint32_t *)(D->req_ring + ((size_t)c * D->b.req_cap + s_rhead[c] % D->b.req_cap) *
                                                                       D->req_rec_bytes);
-                const uint32_t n = s_rec[6];
-                s_n = (s_rec[0] == GCPU_REQ_MAGIC && n <= D->b.max_prompt) ? n : 0;
-                s_rid = (unsigned long long)s_rec[2] | ((unsigned long long)s_rec[3] << 32);
                 s_have = 1;
                 break;
             }
         }
         __syncthreads();
         if (!s_have) break;
+        // the header's words 0..24 (every field used below, and the checksum) into shared memory in one round trip:
+        // thread 0 reading the fields one by one from host memory paid ~1-2 us each over PCIe (~23 us per request in
+        // a burst of short prompts). The checksum below covers exactly this copy, which the decision then reads.
+        __shared__ __align__(16) uint32_t s_hdr[32];
+        if (tid <= GCPU_REQ_CHECK_WORDS) s_hdr[tid] = s_rec[tid];
+        __syncthreads();
+        const uint32_t nrec = s_hdr[0] == GCPU_REQ_MAGIC && s_hdr[6] <= D->b.max_prompt ? s_hdr[6] : 0u;
+        const unsigned long long rid = (unsigned long long)s_hdr[2] | ((unsigned long long)s_hdr[3] << 32);
+        if (tid == 0) { s_n = nrec; s_rid = rid; }
         uint32_t part = 0, bad = 0;
-        for (uint32_t i = tid; i < GCPU_REQ_CHECK_WORDS + s_n; i += blockDim.x) {
-            const uint32_t w = i < GCPU_REQ_CHECK_WORDS ? s_rec[i] : s_rec[32 + i - GCPU_REQ_CHECK_WORDS];
+        for (uint32_t i = tid; i < GCPU_REQ_CHECK_WORDS + nrec; i += blockDim.x) {
+            const uint32_t w = i < GCPU_REQ_CHECK_WORDS ? s_hdr[i] : s_rec[32 + i - GCPU_REQ_CHECK_WORDS];
             part += check_term(w, i);
             if (i >= GCPU_REQ_CHECK_WORDS && w >= D->b.vocab_total) bad = 1;   // the embedding has no row for it
         }
@@ -1476,18 +1482,17 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         for (uint32_t s = tid; s < NS; s += blockDim.x) {      // a free slot; the live slot with this id
             const Slot &sl = D->slots[s];
             if (sl.state == SLOT_FREE) atomicMin(&s_free, s);
-            else if (sl.req_id == s_rid && sl.owner == s_lane) atomicMin(&s_match, s);   // ids are per lane
+            else if (sl.req_id == rid && sl.owner == s_lane) atomicMin(&s_match, s);   // ids are per lane
         }
         __syncthreads();
         if (tid == 0) {
             s_dst = -1; s_wait = 0;
             const uint32_t lane = s_lane;
-            const volatile GcpuReq *h = (const volatile GcpuReq *)s_rec;
+            const GcpuReq *h = (const GcpuReq *)s_hdr;
             const uint64_t req_id = s_rid, now = globaltimer();
             const uint32_t type = h->type, n = s_n;
             const bool complete = h->magic == GCPU_REQ_MAGIC && h->seq == s_rhead[lane] && fmix32(s_sum) == h->check &&
-                                  h->n_tokens == n && h->req_id == req_id;   // n and the id were read before the
-                                                                             // checksum: a record still landing waits
+                                  h->n_tokens == n;   // a record still landing (its checksum fails) waits
             uint32_t reject = 0;
             if (!complete && (!S->rec_since[lane] || now - S->rec_since[lane] < 1000ull * D->b.record_wait_us)) {
                 if (!S->rec_since[lane]) S->rec_since[lane] = now;
@@ -1840,22 +1845,34 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         __syncthreads();
     }
     __shared__ uint32_t s_fill;                                // plain decode step: its rows are written below
+    // prefill rows in scheduling order (ties: round-robin, the order of s_pfl): a thread per row computes its key and
+    // its rank (thread 0 reading every row's slot and insertion-sorting them took ~50 us at 64 prefill rows)
+    __shared__ unsigned long long s_now, s_pk[MAX_SLOTS];
+    __shared__ uint32_t s_pfs[MAX_SLOTS];
+    if (tid == 0) s_now = globaltimer();
+    __syncthreads();
+    {
+        const uint32_t npfl = s_npfl;
+        if (tid < npfl) s_pk[tid] = prefill_key(D, D->slots[s_pfl[tid]], s_now);
+        __syncthreads();
+        if (tid < npfl) {
+            const uint64_t kj = s_pk[tid];
+            uint32_t rank = 0;
+            for (uint32_t k = 0; k < npfl; ++k) { const uint64_t kk = s_pk[k]; rank += kk < kj || (kk == kj && k < tid); }
+            s_pfs[rank] = s_pfl[tid];
+        }
+        __syncthreads();
+    }
     if (tid == 0) {
         const uint64_t t_q0 = globaltimer();
         s_op = OP_NONE; s_graph = -1; s_fill = 0;
         const bool stop = s_stop0 != 0;
         s_stop = stop;
-        const uint64_t now = globaltimer();
+        const uint64_t now = globaltimer();                  // (the keys above used s_now: only their deadline and
+                                                             // SRPT terms read it, at 65.5 us and 1 ms resolution)
         if (s_nheld) stat_add(S, GCPU_STAT_BACKPRESSURE_WAITS, 1);
-        uint32_t pf[MAX_SLOTS], npf = 0, ndec = s_ndec, *dec = s_dec;
-        uint64_t pkey[MAX_SLOTS];
-        for (uint32_t j = 0; j < s_npfl; ++j) {               // prefill rows in scheduling order (ties: round-robin)
-            const uint32_t s = s_pfl[j];
-            const uint64_t key = prefill_key(D, D->slots[s], now);
-            uint32_t k = npf++;
-            while (k > 0 && pkey[k - 1] > key) { pf[k] = pf[k - 1]; pkey[k] = pkey[k - 1]; --k; }
-            pf[k] = s; pkey[k] = key;
-        }
+        const uint32_t npf = s_npfl, *pf = s_pfs;
+        uint32_t ndec = s_ndec, *dec = s_dec;
         const uint32_t max_dec = D->n_dec ? D->dec_size[D->n_dec - 1] : 0;
         if (ndec > max_dec) {                                  // more decode rows than fit: priority first
             uint64_t dkey[MAX_SLOTS];
@@ -2063,12 +2080,22 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                 if (fits) {
                     uint64_t f[MAXB + 1]; uint32_t ch[MAXB + 1];
                     f[m] = 0;
+                    const uint32_t nmx = D->n_mx;
                     for (int i = (int)m - 1; i >= 0; --i) {
                         f[i] = ~0ull; ch[i] = m;
+                        // mixed_cost(tok, rows) inline: tok and rows only grow with j, so the graph that holds them
+                        // only moves forward (one pass over the graphs per i, not one per candidate: ~170 us -> less
+                        // for a burst of 64 short prompts)
+                        uint32_t k = 0, ksz = D->mx_size[0], krw = D->mx_rows[0];
+                        uint64_t kc = S->gt[D->mx_graph[0]];
                         for (uint32_t j = i + 1; j <= m; ++j) {
                             const uint32_t tok = used + pre[j] - pre[i], rows = n + j - i;
                             if (tok > T || rows > R) break;
-                            const uint64_t c = (uint64_t)(m - i) * mixed_cost(D, S, tok, rows) + f[j];
+                            if (ksz < tok || krw < rows) {
+                                while (k + 1 < nmx && (D->mx_size[k] < tok || D->mx_rows[k] < rows)) ++k;
+                                ksz = D->mx_size[k]; krw = D->mx_rows[k]; kc = S->gt[D->mx_graph[k]];
+                            }
+                            const uint64_t c = (uint64_t)(m - i) * kc + f[j];
                             if (c < f[i]) { f[i] = c; ch[i] = j; }
                         }
                     }
