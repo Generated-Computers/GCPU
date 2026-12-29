@@ -39,25 +39,35 @@ unknown-arch error, which is expected.
 
 ## What the converter accepts and rejects
 
-Converted: **contiguous, zero-offset, single-row device-to-device copies
-where both endpoints live on the current device.** Every other MEMCPY
-request is rejected with **−7** at capture time, so boot fails loudly rather
+Converted: **contiguous, zero-offset, single-row copies where every endpoint
+is either device memory on the current device or *pinned* (registered) host
+memory** — the pinned-host arm lands in v3.1. Every other MEMCPY request is
+rejected with **−7** at capture time, so boot fails loudly rather
 than corrupting silently:
 
 - pitched / multi-row / non-contiguous copies;
-- copies with a host-side endpoint: **Qwen4-35B-A3B does not run with the
-  converter at any tensor-parallel size** — TP=2 fails at boot on an 8-byte
-  H2D copy, and fp8 TP=1 fails on a 1-byte H2D copy captured in a decode
-  graph. Any model that captures H2D/D2H copies inside its graphs fails at
-  boot this way;
+- copies with a **pageable** host endpoint: `cuMemHostGetFlags` proves
+  registration, and pageable memory stays rejected. **Pinned** host
+  endpoints do convert (v3.1): the copy kernel reads/writes the pinned
+  buffer directly through its `CU_POINTER_ATTRIBUTE_DEVICE_POINTER`
+  address (under UVA the host VA itself). This is the shape of the
+  8-byte and 1-byte H2D control copies Qwen4-35B-A3B captures in its
+  decode graphs, which previously failed the boot this way; those now
+  fit the accepted shape (an end-to-end Qwen4 boot through the
+  converter has not been run on our hosts — no GPU here is large
+  enough). A kernel copy through pinned host memory is far slower than
+  the DMA engine; the accepted payload is flag/word-sized, not bulk
+  H2D staging;
 - **cross-GPU D2D copies**: replaying the converted kernel copy across GPUs
   is an illegal access unless peer access is enabled, which the converter
-  cannot observe. Each endpoint's `CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL` is
-  compared against `cuCtxGetDevice`; mismatch → −7.
+  cannot observe. Each DEVICE endpoint's `CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL`
+  is compared against `cuCtxGetDevice`; mismatch → −7. (A pinned HOST
+  endpoint has no owning GPU and is exempt from the ordinal check.)
 
-So under `GCPU_MEMCPY_KERNEL_ONLY=1` only **device-to-device copies on the
-current device** are supported; graphs needing host or cross-device copies
-fail at boot with −7.
+So under `GCPU_MEMCPY_KERNEL_ONLY=1` the supported set is **device-to-device
+copies on the current device plus single-row copies to/from pinned host
+memory**; graphs needing pageable-host or cross-device copies fail at boot
+with −7.
 
 Nested-graph structures (legacy child graphs, conditional nodes) that could
 hide MEMCPY nodes from the walker reject the whole graph with **−17**.
@@ -76,8 +86,9 @@ auto-gates on driver capability.
 
 ## What was tested
 
-`core/tests/converter_regress.cu` — currently 18 checks (S0 pinned-symbol
-existence, P0–P3 positive convert+replay byte-parity, N1–N5 rejection arms).
+`core/tests/converter_regress.cu` — currently 22 checks (S0 pinned-symbol
+existence, P1–P5 positive convert+replay byte-parity — P4/P5 pinned-host
+endpoints, N1–N5 rejection arms).
 N5 (cross-device D2D → −7) reports `n/a`, not a pass, on single-GPU hosts
 where the structure cannot exist; skips and failures both exit nonzero.
 
@@ -91,6 +102,14 @@ where the structure cannot exist; skips and failures both exit nonzero.
 | hub WSL2, **RTX 5070 Ti** (`CUDA_VISIBLE_DEVICES=1`) | **sm_120, nvcc 13.1** | 621.47 (WSL) | 17 checks | 17/17 PASS (2026-12-17) |
 | hub WSL2, both Blackwell GPUs visible | **sm_120, nvcc 13.1** | 621.47 (WSL) | 18 checks | **18/18 PASS, N5 live** (2026-12-18, rebased tip) |
 | hub WSL2, each Blackwell GPU pinned | **sm_120, nvcc 13.1** | 621.47 (WSL) | 18 checks | 17/17 PASS, 1 n/a (N5 needs 2 GPUs), exit 0 (2026-12-18) |
+| **X99 native Linux (A2)** v3.1 battery | sm_86, nvcc 12.8 | 595.112.07 (3 A-series GPUs visible) | 22 checks | **22/22 PASS, N5 live** (2026-12-22); `memcpy_fix.so` sha256 prefix `9903994bcd4679b5` |
+| **3060-box WSL2** v3.1 battery | sm_86, nvcc 12.8 | 621.14 (WSL) | 22 checks | **22/22 PASS, N5 live** (2026-12-22); `memcpy_fix.so` sha256 prefix `3fb4e49d3beeb53f` |
+
+Separate probe (2026-12-22, pre-PR): a standalone CUDA probe confirmed on
+both stacks that kernels read AND write mapped pinned host memory, and that
+`cuPointerGetAttribute(CU_POINTER_ATTRIBUTE_DEVICE_POINTER)` returns a usable
+device address for pinned host buffers — on A4000 native Linux and 3060
+WSL2. This is the capability P4/P5 exercise inside the converter itself.
 
 Evidence for the Blackwell rows: current battery run (2026-12-18, from the
 rebased PR branch) `memcpy_fix.so` sha256 prefix `a04d43e17e4f9f3b`, built

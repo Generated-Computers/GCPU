@@ -14,6 +14,10 @@
 // v2.2: N5_cross_device_rejected — a captured D2D copy whose endpoints live on
 // two different GPUs must be rejected (-7). Reports N/A (not counted) on
 // single-GPU hosts, where the arm's structure cannot exist by construction.
+// v2.3 (converter v3.1, pinned host endpoints): P4_pinned_h2d and P5_pinned_d2h
+// convert and replay byte-exact (the kernel reads/writes the pinned buffer via
+// its UVA device address); N2 keeps PAGEABLE host copies rejected with -7.
+// S0 additionally pins cuMemHostGetFlags.
 // Build: nvcc -O2 -std=c++17 -arch=$ARCH converter_regress.cu -o converter_regress -lcuda -ldl
 // Run:   ./converter_regress /abs/path/memcpy_fix.so
 #include <cstdio>
@@ -81,6 +85,14 @@ static void crossDevCopy(cudaStream_t s) {
 }
 static void emptyBody(cudaStream_t) {}
 
+// Pinned-host endpoints (converter v3.1): pPinH2D is filled by the HOST and
+// read by the converted kernel (H2D); pPinD2H is written by the converted
+// kernel and verified by the HOST (D2H). Together they prove the kernel
+// dereferences the pinned buffer's UVA device address in both directions.
+static unsigned char *pPinH2D = nullptr, *pPinD2H = nullptr;
+static void pinnedH2D(cudaStream_t s) { cudaMemcpyAsync(dA, pPinH2D, 4096, cudaMemcpyHostToDevice, s); }
+static void pinnedD2H(cudaStream_t s) { cudaMemcpyAsync(pPinD2H, dS1, 4096, cudaMemcpyDeviceToHost, s); }
+
 // Live libcuda (never the nvcc link-time stub) for direct driver construction.
 static void *LC = nullptr;
 template <typename T>
@@ -105,7 +117,7 @@ int main(int argc, char **argv) {
         const char *pinned[] = {"cuGraphGetNodes", "cuGraphNodeGetType", "cuGraphMemcpyNodeGetParams",
                                 "cuGraphNodeGetDependencies_v2", "cuGraphNodeGetDependentNodes_v2",
                                 "cuGraphAddKernelNode_v2", "cuGraphAddDependencies_v2", "cuGraphDestroyNode",
-                                "cuPointerGetAttribute", "cuCtxGetDevice"};
+                                "cuPointerGetAttribute", "cuCtxGetDevice", "cuMemHostGetFlags"};
         int missing = 0;
         for (const char *nm : pinned)
             if (!dlsym(LC, nm)) { fprintf(stderr, "S0 missing: %s\n", nm); missing++; }
@@ -124,6 +136,11 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < N; ++i) { x = x * 6364136223846793005ULL + 1442695040888963407ULL; host_src[i] = (unsigned char)(x >> 33); }
     cudaMemcpy(dS2, host_src, N, cudaMemcpyHostToDevice);
     cudaMemset(dA, 0, N); cudaMemset(dB, 0, N); cudaMemset(dBeeF, 0, 4096);
+
+    // Pinned host buffers for P4/P5 (default flags: UVA-mapped on all lanes).
+    if (cudaHostAlloc((void **)&pPinH2D, 4096, cudaHostAllocDefault) != cudaSuccess) pPinH2D = nullptr;
+    if (cudaHostAlloc((void **)&pPinD2H, 4096, cudaHostAllocDefault) != cudaSuccess) pPinD2H = nullptr;
+    if (pPinH2D) { unsigned long long xp = 0xBADC0DEULL; for (int i = 0; i < 4096; ++i) { xp = xp * 6364136223846793005ULL + 1442695040888963407ULL; pPinH2D[i] = (unsigned char)(xp >> 33); } }
 
     CUcontext cur = nullptr;
     if (auto pCtxGet = sym<int (*)(CUcontext *)>("cuCtxGetCurrent")) pCtxGet(&cur);
@@ -200,6 +217,53 @@ int main(int argc, char **argv) {
         }
     }
 
+    // P4: positive (v3.1) — pinned-host H2D inside a captured graph converts
+    // (count=1) and replays byte-exact: the converted kernel READS the pinned
+    // buffer through its UVA device address. Poison the device destination
+    // OUTSIDE the capture before replay so a no-op cannot pass vacuously.
+    if (!pPinH2D) row("P4_pinned_h2d_converted", "FAIL", -999);
+    else {
+        cudaGraph_t g = capture(pinnedH2D);
+        if (!g) row("P4_pinned_h2d_converted", "FAIL", -1);
+        else {
+            int rc = CONV((void *)g, 0);
+            if (rc != 1) { row("P4_pinned_h2d_converted", "FAIL", rc); cudaGraphDestroy(g); }
+            else {
+                row("P4_pinned_h2d_converted", "PASS", rc);
+                cudaMemset(dA, 0x5A, 4096);
+                cudaError_t e = replay(g);
+                unsigned char *hb = (unsigned char *)malloc(4096);
+                cudaMemcpy(hb, dA, 4096, cudaMemcpyDeviceToHost);
+                bool ok = (e == cudaSuccess) && memcmp(hb, pPinH2D, 4096) == 0;
+                row("P4_pinned_h2d_parity", ok ? "PASS" : "FAIL", (long long)e);
+                free(hb); cudaGraphDestroy(g);
+            }
+        }
+    }
+
+    // P5: positive (v3.1) — pinned-host D2H: the converted kernel WRITES the
+    // pinned buffer. Poison the pinned host buffer OUTSIDE the capture before
+    // replay; after replay it must equal the freshly fetched dS1 contents.
+    if (!pPinD2H) row("P5_pinned_d2h_converted", "FAIL", -999);
+    else {
+        cudaGraph_t g = capture(pinnedD2H);
+        if (!g) row("P5_pinned_d2h_converted", "FAIL", -1);
+        else {
+            int rc = CONV((void *)g, 0);
+            if (rc != 1) { row("P5_pinned_d2h_converted", "FAIL", rc); cudaGraphDestroy(g); }
+            else {
+                row("P5_pinned_d2h_converted", "PASS", rc);
+                memset(pPinD2H, 0x33, 4096);
+                cudaError_t e = replay(g);
+                unsigned char *hs = (unsigned char *)malloc(4096);
+                cudaMemcpy(hs, dS1, 4096, cudaMemcpyDeviceToHost);
+                bool ok = (e == cudaSuccess) && memcmp(pPinD2H, hs, 4096) == 0;
+                row("P5_pinned_d2h_parity", ok ? "PASS" : "FAIL", (long long)e);
+                free(hs); cudaGraphDestroy(g);
+            }
+        }
+    }
+
     // N1: negative — pitched 2D copy (Height>1) must be rejected (-7) and the
     // graph discarded by the caller (contract: never instantiate). Built with an
     // EXPLICIT cuGraphAddMemcpyNode: under WSL (WDDS) the driver rejects node
@@ -228,7 +292,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    // N2: negative — host-side memcpy node must be rejected (-7)
+    // N2: negative — a PAGEABLE host-side memcpy node must still be rejected
+    // (-7): only PINNED host endpoints convert (v3.1). host_src is malloc'd.
     {
         cudaGraph_t g = capture(hostToDev);
         if (!g) row("N2_capture", "FAIL", -1);
