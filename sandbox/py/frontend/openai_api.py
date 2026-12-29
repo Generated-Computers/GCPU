@@ -555,6 +555,11 @@ def template_messages(msgs):
 EFFORT = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
 
 
+REJECT_WHY = {abi.REJECT_BAD_RECORD: "bad record", abi.REJECT_TOO_LONG: "too long", abi.REJECT_NO_CAPACITY: "no KV capacity",
+              abi.REJECT_NOT_PARKED: "not parked", abi.REJECT_DUPLICATE: "duplicate id",
+              abi.REJECT_LANE_CLOSED: "the server's engine lane was closed"}
+
+
 class ConvCache:
     """The previous answer. A chat request that ends normally stays parked in the engine (its KV and, for a hybrid
     model, its recurrent state after the last token), keyed by all of its tokens: prompt + answer. A later request of
@@ -820,8 +825,9 @@ class ChatService:
                             fresh()
                             break
                         if fl & abi.TOK_REJECTED:
-                            raise BadRequest("the engine rejected the request (reason %d: %s)" % (
-                                tok, {2: "too long", 3: "no KV capacity", 5: "duplicate id"}.get(tok, "?")), 400)
+                            mine = tok in (abi.REJECT_TOO_LONG, abi.REJECT_NO_CAPACITY)   # else the server built a bad record
+                            raise BadRequest("the engine rejected the request (reason %d: %s)" % (tok, REJECT_WHY.get(tok, "?")),
+                                             400 if mine else 500, "invalid_request_error" if mine else "server_error")
                         if fl & abi.TOK_CANCELLED:
                             finish = "cancelled"
                             break

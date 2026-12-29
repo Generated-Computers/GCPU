@@ -195,6 +195,33 @@ def check_parked_n():
     print("PASS --api-parked: n=1 parks its answer; n=3 parks none and keeps none")
 
 
+def check_rejects():
+    """An engine rejection: a prompt too long for the context or the KV is the client's (400); any other reason means the
+    server built a bad record (500), and every reason is named."""
+    class Rejecting(Lane):
+        def __init__(self, why):
+            super().__init__()
+            self.why = why
+
+        def submit(self, rid, ids, max_new, cb, eos, **kw):
+            self.made[rid] = 0
+            threading.Thread(target=lambda: cb([(0, self.why, abi.TOK_REJECTED | abi.TOK_FINAL)]), daemon=True).start()
+    for why, code in ((abi.REJECT_TOO_LONG, 400), (abi.REJECT_NO_CAPACITY, 400), (abi.REJECT_BAD_RECORD, 500),
+                      (abi.REJECT_NOT_PARKED, 500), (abi.REJECT_DUPLICATE, 500), (abi.REJECT_LANE_CLOSED, 500)):
+        chat = service(Rejecting(why))
+
+        async def run():
+            p = chat.prepare(dict(messages=[{"role": "user", "content": "hi"}], max_tokens=3))
+            return await chat.complete(p, asyncio.get_running_loop())
+        try:
+            asyncio.run(run())
+            raise SystemExit("reason %d accepted" % why)
+        except oa.BadRequest as ex:
+            assert ex.code == code and "?" not in str(ex) and ex.etype == ("invalid_request_error" if code == 400 else
+                                                                         "server_error"), (why, ex.code, str(ex), ex.etype)
+    print("PASS engine rejections: too long / no KV -> 400, the server's own bad records -> 500, every reason named")
+
+
 def check_interval():
     """EngineLane with a stream interval: a request's first and final records go out at once, the rest at most every
     interval; a forgotten request's held records are dropped. (Driven through _route, as the poll thread does.)"""
@@ -232,6 +259,7 @@ def check_interval():
 
 if __name__ == "__main__":
     check_requests()
+    check_rejects()
     check_interval()
     check_parked_n()
     check_completions()

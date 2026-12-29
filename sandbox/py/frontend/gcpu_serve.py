@@ -547,7 +547,7 @@ def create_app(rt, chat, agents, model_name, auth=None):
         try:
             p = await loop.run_in_executor(None, prepare, body, scope)
         except BadRequest as ex:
-            return err(ex.code, str(ex))
+            return err(ex.code, str(ex), ex.etype)
         p["scope"] = scope
         if p["stream"]:
             async def gen():
@@ -555,7 +555,7 @@ def create_app(rt, chat, agents, model_name, auth=None):
                     async for s in stream(p, loop):
                         yield s
                 except BadRequest as ex:
-                    yield "data: " + json.dumps({"error": {"message": str(ex), "type": "invalid_request_error"}}) + "\n\n"
+                    yield "data: " + json.dumps({"error": {"message": str(ex), "type": ex.etype, "code": ex.code}}) + "\n\n"
             return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
         job = asyncio.ensure_future(complete(p, loop))
 
@@ -574,7 +574,7 @@ def create_app(rt, chat, agents, model_name, auth=None):
         except asyncio.CancelledError:
             return err(499, "the client closed the request")
         except BadRequest as ex:
-            return err(ex.code, str(ex))
+            return err(ex.code, str(ex), ex.etype)
 
     @app.post("/v1/agent/tasks")
     async def create_task(request: Request):
