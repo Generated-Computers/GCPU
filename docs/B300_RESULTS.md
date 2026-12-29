@@ -99,6 +99,23 @@ and its untimed end went from 55 to 25 us at 1 row and from 112 to 41 us at 64 r
 hybrid model (Qwen3.5-0.8B: the restored state gives the same tokens), and 128 of 128 identical outputs with n-gram
 speculation (old vs new engine, batch-invariant). Not run here: MTP speculation (Qwen4) and tensor parallel.
 
+**Prefill-heavy steps: publishing KV blocks.** 64 prompts of 2,000 distinct tokens (Qwen3-0.6B, `vllm` adapter, max_new
+1) publish ~125 blocks per step, and thread 0 inserted each in the prefix-cache table at ~1.15 us: 144 us of a 281 us
+scheduler, beside a 3.44 ms model step. The block's tokens are now copied in the parallel hashing pass, every block's
+table key is computed by a thread per row (keys depend only on the tokens) with the table bucket and the parent's
+generation prefetched into L2, and the table counters are added once per pass. Thread 0 still inserts in row order, so
+the same blocks win dedups as before.
+
+| 64 x 2,000-token prompts, per busy iteration | before | after |
+|---|---:|---:|
+| publishing blocks (us) | 144 | 65 |
+| scheduler kernel (us) | 281 | 200 |
+| wall time of the 64 prefills (ms) | 240.5 | 234.2 |
+
+Checked: identical tokens old vs new engine with sampling (224 of 224 requests, `vllm` adapter), `acceptance.py` Qwen3-8B
+64/64, `agent_mech.py` 18/18, `tenant_isolation.py` with and without isolation, and the Qwen4 prompt cache (the same hits
+and tokens as the old engine).
+
 ### 256 rows per step
 
 A step held at most 64 rows (sequences), so throughput stopped growing at 64 requests in flight. The limit is 256 now

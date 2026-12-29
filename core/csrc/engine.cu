@@ -623,6 +623,18 @@ __device__ uint64_t block_hash(const Dev *D, const uint32_t *row, uint32_t i) { 
     for (uint32_t j = j0; j < j0 + BS; ++j) c = addm(c, mulm((uint64_t)row[j] + 1, D->rpow[j]));
     return c;
 }
+// the same term, and the block's tokens copied to dst (its bk_tok row): the publishing pass does both in parallel
+__device__ uint64_t block_hash_copy(const Dev *D, const uint32_t *row, uint32_t i, uint32_t *dst) {
+    const uint32_t BS = D->b.block_size, j0 = i * BS;
+    uint64_t c = 0;
+    for (uint32_t j = 0; j < BS; ++j) {
+        const uint32_t t = row[j0 + j];
+        dst[j] = t;
+        c = addm(c, mulm((uint64_t)t + 1, D->rpow[j0 + j]));
+    }
+    return c;
+}
+__device__ __forceinline__ void prefetch_l2(const void *p) { asm volatile("prefetch.global.L2 [%0];" :: "l"(p)); }
 __device__ uint32_t ht_find(const Dev *D, uint64_t key) {   // table index holding key, or NONE32
     uint32_t h = (uint32_t)key & D->ht_mask;
     for (;;) {
@@ -891,14 +903,14 @@ __device__ uint32_t lookup(const Dev *D, uint32_t s, uint64_t *pfx) {
     return hit;
 }
 
-// Publish block i of slot s (full, KV computed) under prefix hash P. If an identical block (same tokens, same
-// parent) is already cached, the slot switches to it and frees its own copy. Thread 0 only.
-__device__ void insert_block(const Dev *D, State *S, uint32_t s, uint32_t i, uint64_t P) {
-    const uint32_t BS = D->b.block_size;
+// Publish block i of slot s (full, KV computed, its tokens already in bk_tok) under its table key
+// (cache_key(P, i, scope)). If an identical block (same tokens, same parent) is already cached, the slot switches to
+// it and frees its own copy. Thread 0 only. The table counters and stats go to n, added to S once per pass.
+struct PubCount { uint32_t ins, dedup, live, tombs; };
+__device__ __forceinline__ void insert_block(const Dev *D, State *S, uint32_t s, uint32_t i, uint64_t key, PubCount &n) {
     uint32_t *blk = D->slot_blocks + (size_t)s * D->b.max_blocks_per_seq;
     const uint32_t *row = D->hist + (size_t)s * D->b.max_model_len;
     const uint32_t b = blk[i], parent = i ? blk[i - 1] : NONE32, pgen = i ? D->bk_gen[parent] : 0u;
-    const uint64_t key = cache_key(P, i, tenant_scope(D, D->slots[s]));
     uint32_t h = (uint32_t)key & D->ht_mask, tomb = NONE32;
     uint64_t k;
     while ((k = D->ht_key[h]) != key && k != HT_EMPTY) {
@@ -911,18 +923,16 @@ __device__ void insert_block(const Dev *D, State *S, uint32_t s, uint32_t i, uin
             if (D->bk_ref[c]++ == 0) { D->bk_lru[c] = NONE32; S->n_evictable--; }   // share the cached copy
             blk[i] = c;
             D->bk_ref[b] = 0; D->free_blocks[S->kv_top++] = b;
-            stat_add(S, GCPU_STAT_CACHE_DEDUPS, 1);
+            n.dedup++;
             return;
         }
         D->bk_ht[c] = NONE32;      // stale entry (orphaned by an eviction, or a key collision): take it over
     } else {
-        if (tomb != NONE32) { h = tomb; S->ht_tombs--; }
-        D->ht_key[h] = key; S->ht_live++;
+        if (tomb != NONE32) { h = tomb; n.tombs++; }
+        D->ht_key[h] = key; n.live++;
     }
     D->ht_val[h] = b; D->bk_ht[b] = h; D->bk_key[b] = key; D->bk_parent[b] = parent; D->bk_pgen[b] = pgen;
-    uint32_t *dst = D->bk_tok + (size_t)b * BS;
-    for (uint32_t j = 0; j < BS; ++j) dst[j] = row[(size_t)i * BS + j];
-    stat_add(S, GCPU_STAT_CACHE_INSERTS, 1);
+    n.ins++;
 }
 
 // Rare upkeep: rebuild the hash table when tombstones pile up; compact the LRU ring when stale entries pile up.
@@ -1327,23 +1337,42 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         for (uint32_t q = tid; q < total; q += blockDim.x) {
             uint32_t lo = 0, hi = nprev - 1;                   // row of pair q: last r with s_po[r] <= q
             while (lo < hi) { const uint32_t mid = (lo + hi + 1) >> 1; if (s_po[mid] <= q) lo = mid; else hi = mid - 1; }
-            const uint32_t s = s_rslot[lo];
-            D->scr64[q] = block_hash(D, D->hist + (size_t)s * L, D->slots[s].cached + (q - s_po[lo]));
+            const uint32_t s = s_rslot[lo], i = D->slots[s].cached + (q - s_po[lo]);
+            const uint32_t b = D->slot_blocks[(size_t)s * MB + i];   // the slot's own block: its tokens go to bk_tok
+            D->scr64[q] = block_hash_copy(D, D->hist + (size_t)s * L, i, D->bk_tok + (size_t)b * BS);
         }
         __syncthreads();
-        if (tid == 0) {
+        // each row's prefix hashes and table keys (they depend on the tokens only), a thread per row; prefetch the
+        // table buckets and the parents' generations, so thread 0's inserts below find them in L2 (~1.1 us -> less
+        // per block: a prefill step publishes ~100 blocks)
+        for (uint32_t pi = tid; pi < npr; pi += blockDim.x) {
+            const uint32_t r = s_prow[pi], s = s_rslot[r];
+            Slot &sl = D->slots[s];
+            const uint64_t scope = tenant_scope(D, sl);
+            const uint32_t *blk = D->slot_blocks + (size_t)s * MB;
+            uint64_t P = sl.pfx;
+            for (uint32_t q = s_po[r], i = sl.cached; q < s_po[r + 1]; ++q, ++i) {
+                P = addm(P, D->scr64[q]);
+                const uint64_t key = cache_key(P, i, scope);
+                D->scr64[q] = key;
+                prefetch_l2(D->ht_key + ((uint32_t)key & D->ht_mask));
+                if (i) prefetch_l2(D->bk_gen + blk[i - 1]);
+            }
+            sl.pfx = P;
+        }
+        __syncthreads();
+        if (tid == 0) {                                        // in row order, as before: the same blocks win dedups
+            PubCount n{0u, 0u, 0u, 0u};
             for (uint32_t pi = 0; pi < npr; ++pi) {
                 const uint32_t r = s_prow[pi];
                 const uint32_t s = s_rslot[r];
                 Slot &sl = D->slots[s];
-                uint64_t P = sl.pfx;
-                for (uint32_t q = s_po[r]; q < s_po[r + 1]; ++q) {
-                    P = addm(P, D->scr64[q]);
-                    insert_block(D, S, s, sl.cached, P);
-                    sl.cached++;
-                }
-                sl.pfx = P;
+                uint32_t cached = sl.cached;
+                for (uint32_t q = s_po[r]; q < s_po[r + 1]; ++q) insert_block(D, S, s, cached++, D->scr64[q], n);
+                sl.cached = cached;
             }
+            S->ht_live += n.live; S->ht_tombs -= n.tombs;
+            stat_add(S, GCPU_STAT_CACHE_INSERTS, n.ins); stat_add(S, GCPU_STAT_CACHE_DEDUPS, n.dedup);
         }
         __syncthreads();
     }
