@@ -592,8 +592,10 @@ The HF adapter now uses the same mixed-step scheduler. Per-graph cost with HF's 
   first token 3.5 s -> 13 ms. On a recurrent-state model (Qwen3.5, Qwen4) a preempted request restarts from its last
   prompt-cache checkpoint, as a preempted parked agent does: Qwen3.5-0.8B, 64 requests in a small pool, 3,503 ->
   10,410 tok/s, slowest first token 11.4 s -> 22 ms (317 preemptions; two such runs give the same tokens for 248 of 256
-  answers; the model is not batch-invariant, so they differ from the run without chunks as other batch shapes do). Not
-  yet for tensor parallel. A request that needs more than the whole KV is rejected.
+  answers; the model is not batch-invariant, so they differ from the run without chunks as other batch shapes do).
+  Without memory pressure it can cost a few percent: on Qwen4 (MTP 3, 64 requests, a fresh pool) steps took 3-5%
+  longer with 64-token chunks, the requests' KV pages interleaved instead of contiguous. Not yet for tensor parallel.
+  A request that needs more than the whole KV is rejected.
 - **The prefix cache works at block granularity** (16 tokens; 64 for Qwen4 with `--kv-block 64`): a shared prefix that ends mid-block shares only its full blocks.
 - **Planned batching optimizes time to first token,** not ITL: ITL p99 is 11–12% higher than vLLM's on the agent workload, and burst throughput up to 1.4% lower.
 - **One KV-cache group with the `vllm` adapter.** Hybrid attention or Mamba models need several, so vLLM's hybrid KV manager is disabled there. Sliding-window layers then keep their full context, which is correct but uses more memory. The `vllm32` adapter does handle per-group block tables (Qwen4: 33 groups); its known limits are listed below.
