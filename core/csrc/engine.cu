@@ -2455,6 +2455,9 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     volatile uint64_t *st = (volatile uint64_t *)ctrl->stat;
     for (uint32_t i = tid; i < GCPU_NSTAT; i += blockDim.x) st[i] = S->stat[i];
     if (tid == 0) {
+        // an iteration that cancelled a closed lane's requests makes its token tails visible before its heartbeat:
+        // a client waiting to claim the lane reads the tail after the heartbeat (abi.claim_lane)
+        if (s_gone) __threadfence_system();
         *(volatile uint64_t *)&ctrl->heartbeat = S->iters;
         if (s_stop0) { __threadfence_system(); *(volatile uint32_t *)&ctrl->state = GCPU_STATE_STOPPED; }
     }

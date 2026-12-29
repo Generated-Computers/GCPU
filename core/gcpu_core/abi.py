@@ -182,8 +182,14 @@ class Client(ClientAPI):
             raise RuntimeError(f"engine ABI version {self.get32('version')} != client ABI version {ABI_VERSION}")
         g = {k: self.get32(k) for k in GEOM[2:]}
         self._lock = threading.Lock()
-        with self._flock():
-            lane = claim_lane(self.u64, g["nlanes"], fd=self.fd)
+        try:
+            lane = claim_lane(self.u64, g["nlanes"], fd=self.fd, wait_s=max(1.0, wait_s - (time.time() - t0)),
+                              flock=self._flock)
+        except BaseException:
+            del self.u32, self.u64
+            self.mm.close()
+            os.close(self.fd)
+            raise
         if lane is None:
             raise RuntimeError(f"no free lane (all {g['nlanes']} in use; boot with more --lanes)")
         self.lane = lane
@@ -282,43 +288,65 @@ def _set_locked(u64, lane, on):
     u64[k] = np.uint64((m | 1 << lane) if on else (m & ~(1 << lane) & 0xFFFFFFFFFFFFFFFF))
 
 
-def claim_lane(u64, nlanes, fd=None, wait_s=10.0):
-    """Claim a free lane (call under the region's flock): one whose token head is OFF and whose request ring is
-    drained. The new owner's token head starts at the lane's current tail. Returns the lane or None.
+def claim_lane(u64, nlanes, fd=None, wait_s=10.0, flock=None):
+    """Claim a free lane: one whose token head is OFF and whose request ring is drained. The new owner's token head
+    starts at the lane's current tail. Returns the lane or None.
 
-    With fd (the region file, opened by this client alone: it must hold no lane yet): first free the lanes of clients that died (their bit in lane_locked is set but
-    nobody holds their lock), then lock the claimed lane for as long as this file is open. Before taking the lane,
-    wait for two engine iterations: the engine cancels the requests a client left behind in the first iteration that
-    sees its lane free, and that iteration must run before the lane has a new owner whose ids could meet them."""
+    Before taking the lane, wait for two engine iterations: the engine cancels the requests a client left behind in
+    the first iteration that sees its lane free, and that iteration must run before the lane has a new owner whose ids
+    could meet them (or whose token head could fall before their CANCELLED records).
+
+    flock: a context manager for the region's flock. It is held to choose the lane and to take it, not during the
+    wait (a client stopped mid-connect must not block every other connect and close). Without it the caller holds
+    the flock throughout.
+
+    With fd (the region file, opened by this client alone: it must hold no lane yet): first free the lanes of clients
+    that died (their bit in lane_locked is set but nobody holds their lock) and clear stale bits of free lanes; reserve
+    the chosen lane with its lock (other clients skip it) and keep the lock for as long as this file is open."""
+    import contextlib
+    held = flock or contextlib.nullcontext
+    hb = OFF["heartbeat"] // 8
+
     def at(c):
         return (OFF["lane_in"] + 16 * c) // 8, (OFF["lane_out"] + 16 * c) // 8
-    if fd is not None:
-        locked = int(u64[OFF["lane_locked"] // 8])
-        for c in range(nlanes):
-            li, _ = at(c)
-            if locked >> c & 1 and int(u64[li + 1]) != CLIENT_OFF and _lane_lock(fd, c):
-                u64[li + 1] = CLIENT_OFF                    # its client died: the engine cancels its requests
-                _set_locked(u64, c, False)
-                _lane_lock(fd, c, False)
-    for c in range(nlanes):
+
+    def free(c):
         li, lo = at(c)
-        if int(u64[li + 1]) != CLIENT_OFF or int(u64[li]) != int(u64[lo]):
-            continue
-        if fd is not None and not _lane_lock(fd, c):
-            continue
-        hb = OFF["heartbeat"] // 8
-        h0, t0 = int(u64[hb]), time.time()
+        return int(u64[li + 1]) == CLIENT_OFF and int(u64[li]) == int(u64[lo])
+    deadline = time.time() + wait_s
+    while True:
+        with held():
+            if fd is not None:
+                locked = int(u64[OFF["lane_locked"] // 8])
+                for c in range(nlanes):
+                    if not locked >> c & 1:
+                        continue
+                    li, _ = at(c)
+                    if int(u64[li + 1]) == CLIENT_OFF:          # stale: its client died while closing or claiming
+                        _set_locked(u64, c, False)
+                    elif _lane_lock(fd, c):
+                        u64[li + 1] = CLIENT_OFF                # its client died: the engine cancels its requests
+                        _set_locked(u64, c, False)
+                        _lane_lock(fd, c, False)
+            lane = next((c for c in range(nlanes) if free(c) and (fd is None or _lane_lock(fd, c))), None)
+            if lane is None:
+                return None
+            h0 = int(u64[hb])
         while int(u64[hb]) < h0 + 2:
-            if time.time() - t0 > wait_s:
+            if time.time() > deadline:
                 if fd is not None:
-                    _lane_lock(fd, c, False)
+                    _lane_lock(fd, lane, False)
                 raise TimeoutError("engine loop is not running (heartbeat stopped)")
             time.sleep(0.0002)
-        u64[li + 1] = u64[lo + 1]
+        with held():
+            if free(lane):                                      # (a claimer that does not lock may have taken it)
+                li, lo = at(lane)
+                if fd is not None:
+                    _set_locked(u64, lane, True)                # before tok_head: a death in between leaves a stale
+                u64[li + 1] = u64[lo + 1]                       # bit on a free lane, which the next claim clears
+                return lane
         if fd is not None:
-            _set_locked(u64, c, True)
-        return c
-    return None
+            _lane_lock(fd, lane, False)
 
 
 def run_requests(client, reqs, poll_s=0.0005, timeout_s=600.0, resume=False):

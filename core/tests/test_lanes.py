@@ -1,7 +1,7 @@
 """Lane ownership (gcpu_core.abi.claim_lane) on a fake region, no engine: a dead client's lane is freed, a live one's
 and an unlocked one's (agentd, gcpu-rdma) are not, two clients of one process hold separate lanes, and a claim waits
 for two engine iterations."""
-import fcntl, mmap, os, signal, subprocess, sys, tempfile, threading, time
+import contextlib, fcntl, mmap, os, signal, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, __file__.rsplit("/tests/", 1)[0])
 import numpy as np
 from gcpu_core import abi
@@ -24,6 +24,15 @@ def region(path):
 
 def head(u64, c):
     return int(u64[(OFF["lane_in"] + 16 * c) // 8 + 1])
+
+
+@contextlib.contextmanager
+def flocked(fd):
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def claim(fd, u64):
@@ -51,11 +60,11 @@ def main():
     fd, mm, u64 = region(path)
     stop = threading.Event()
 
-    def engine():                                   # the resident loop's heartbeat
+    def engine(stop):                               # the resident loop's heartbeat
         while not stop.is_set():
             u64[OFF["heartbeat"] // 8] += 1
             time.sleep(0.001)
-    threading.Thread(target=engine, daemon=True).start()
+    threading.Thread(target=engine, args=(stop,), daemon=True).start()
     try:
         # a claim takes the first free lane, starts at its tail, sets its bit, and waits two iterations
         h0 = int(u64[OFF["heartbeat"] // 8])
@@ -99,7 +108,36 @@ def main():
         except TimeoutError:
             pass
         assert head(u64, 3) == CLIENT_OFF           # the lane was not taken
-        assert abi._lane_lock(os.open(path, os.O_RDWR), 3)   # nor its lock kept
+        probe = os.open(path, os.O_RDWR)
+        assert abi._lane_lock(probe, 3)             # nor its lock kept
+        os.close(probe)
+        fcntl.flock(fd3, fcntl.LOCK_UN)
+
+        # while a claim waits for the loop, it holds no flock (a client stopped mid-connect must not block the
+        # others); a stale bit on a free lane is cleared; a claimer that does not lock (gcpu-rdma) may take the
+        # reserved lane meanwhile, and the claim then retries with another one
+        u64[(OFF["lane_in"] + 32) // 8 + 1] = CLIENT_OFF   # lane 2 free again (lanes 2, 3 free; 0, 1 taken)
+        abi._set_locked(u64, 3, True)                       # stale: lane 3 is free
+        got = {}
+
+        def bg():
+            fdb = os.open(path, os.O_RDWR)
+            got["lane"] = abi.claim_lane(u64, NL, fd=fdb, wait_s=5, flock=lambda: flocked(fdb))
+        t = threading.Thread(target=bg)
+        t.start()
+        time.sleep(0.1)                                     # it reserved lane 2 and waits (the loop is stopped)
+        assert t.is_alive() and head(u64, 2) == CLIENT_OFF
+        assert not int(u64[OFF["lane_locked"] // 8]) >> 3 & 1, "stale bit kept"
+        fdx = os.open(path, os.O_RDWR)
+        fcntl.flock(fdx, fcntl.LOCK_EX | fcntl.LOCK_NB)     # raises if the waiting claim held the flock
+        u64[(OFF["lane_in"] + 32) // 8 + 1] = 102           # a lock-less claim of lane 2
+        fcntl.flock(fdx, fcntl.LOCK_UN)
+        stop2 = threading.Event()
+        threading.Thread(target=engine, args=(stop2,), daemon=True).start()
+        t.join(5)
+        stop2.set()
+        assert got.get("lane") == 3 and head(u64, 3) == 103 and head(u64, 2) == 102, (got, [head(u64, c) for c in range(NL)])
+        assert int(u64[OFF["lane_locked"] // 8]) == 0b1011
     finally:
         stop.set()
     print("lanes: ok")

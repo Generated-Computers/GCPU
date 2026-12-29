@@ -64,10 +64,24 @@ static int claim_lane(void) {       // under the region's flock, the same rule a
     int got = -1;
     volatile GcpuCtrl *c = (volatile GcpuCtrl *)G.ctrl;
     for (uint32_t i = 0; i < c->nlanes && got < 0; ++i)
-        if (c->lane_in[i].tok_head == GCPU_CLIENT_OFF && c->lane_in[i].req_tail == c->lane_out[i].req_head) {
-            c->lane_in[i].tok_head = c->lane_out[i].tok_tail;
-            got = (int)i;
+        if (c->lane_in[i].tok_head == GCPU_CLIENT_OFF && c->lane_in[i].req_tail == c->lane_out[i].req_head) got = (int)i;
+    if (got >= 0) {
+        // two engine iterations first: the one that sees the lane free cancels what its last client left behind
+        // (held under the flock: gcpu-rdma serves one connection at a time anyway)
+        const uint64_t h0 = c->heartbeat;
+        struct timespec t0, t;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        while (c->heartbeat < h0 + 2) {
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            if (t.tv_sec - t0.tv_sec > 10) { got = -1; break; }   // the engine loop has stopped
+            usleep(200);
         }
+    }
+    if (got >= 0) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);               // the tail after the heartbeat
+        c->lane_locked &= ~(1ull << got);   // no lock is held for it: a stale bit must not mark it as dead
+        c->lane_in[got].tok_head = c->lane_out[got].tok_tail;
+    }
     flock(G.shm_fd, LOCK_UN);
     return got;
 }
