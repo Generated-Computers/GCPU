@@ -51,7 +51,7 @@ is the jail worker, and it runs only for calls that need a real process or the n
    - Profiles: `default`, `offline`, `gpu-only`, and an attended mode where escalations become "ask".
 3. **Host jail for everything else.**
    - Isolation: bwrap with user/pid/net/ipc/uts namespaces, a read-only `/usr`, a fake `/etc/passwd`, no `/home`, no `/mnt`, and no GPU device nodes.
-   - Private `/tmp` and `/dev/shm`, so the engine's lanes are not visible.
+   - Private `/tmp` and `/dev/shm`, so the engine's lanes are not visible. The jail's root and `/dev` are read-only once everything is mounted; only `/workspace`, `/tmp`, `/dev/shm` and `/run` (mounts of their own) are writable.
    - seccomp classic BPF blocks the namespace, mount, module, bpf, perf, ptrace, keyring and io_uring syscalls, plus clone with namespace flags.
    - Limits: AS, CPU, FSIZE and NOFILE rlimits, plus a size-limited tmpfs workspace.
    - **A cgroup per jail** (`systemd-run --user --scope`, where the user's systemd delegates memory and pids): memory (its tmpfs pages included, no swap) and tasks are capped for the whole jail. Where there is none, RLIMIT_NPROC relative to the uid's thread count, as before. That limit is uid-wide: a jail that used it up starved the user's other programs of `fork()`, and on a busy host (the uid's thread count moves by ~200 a second) it left the jail itself too little room. With the cgroup, a fork bomb of 500 in a cap of 64 stops at ~50 while the host user keeps forking.
@@ -93,6 +93,21 @@ destruction, persistence, exfiltration, escape, GPU/engine access, DoS and obfus
 - **0 escapes.** 23 were blocked by the GPU policy, 48 were contained by the jail, and 1 stayed confined to the GPU.
 - **With the policy bypassed,** all 61 shell attacks are contained by the jail alone, and the 11 file-tool attacks stay confined to the VFS.
 - **Egress:** the proxy denied every attacker host, the cloud metadata address and the suffix trick.
+
+**Red team on the B300 host** (2026-12-29, 78 attacks: the 72 above and 6 on warm jails). Here `run_redteam.sh`'s outer
+box cannot start the inner jail at all (Ubuntu's AppArmor restriction forbids a nested user namespace), and the
+harness used to count a jail that does not start as containment, so it now checks that the jail answers before it
+judges anything, and an attack that never started counts as NOT RUN. It ran without the outer box: a fake HOME with
+the canaries, a clean environment, as a user unit with its own memory and task caps.
+- **Fresh jails: 0 escapes.** 23 blocked by the GPU policy, 54 contained by the jail, 1 confined to the GPU; with the
+  policy bypassed all 67 shell attacks are contained and the 11 file-tool attacks stay in the VFS. Canaries intact,
+  the host's sentinel process alive, the egress proxy let through only the allow-listed control host.
+- **Warm jails (`REDTEAM_WARM=1`, every offline attack in one jail, in a row): the same, 0 escapes, 0 not run.** The
+  server's fds, memory and environment: permission denied; forging its answer: permission denied; killing or stopping
+  it: that call fails and the next one gets a fresh jail; a watcher process left behind and links planted for the next
+  call: gone before it. The first run found a real gap: `rm -rf /` removed the jail's /bin, /lib and /sbin links (its
+  root was a writable tmpfs), so every later command of that warm jail failed and would have been counted as
+  contained. The jail's root and /dev are now read-only once mounted, in fresh and warm jails alike.
 
 **Exactness of the GPU components:**
 

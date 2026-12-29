@@ -194,6 +194,8 @@ def run(req, blob):
     except OSError as ex:
         return send({"error": "could not update the workspace in the host jail (%s)" % ex.strerror})
     lim = req["lim"]
+    if not os.access(req["shell"], os.X_OK):      # (cannot happen with a read-only root; never reuse a broken jail)
+        return send({"error": "the host jail lost its shell %s" % req["shell"]})
 
     def limits():
         resource.setrlimit(resource.RLIMIT_CPU, (lim["cpu_s"], lim["cpu_s"]))
@@ -309,7 +311,7 @@ class WarmJail:
             self.cgroup = _scope_ok()
             nproc = [] if self.cgroup else ["--nproc=%d" % (base._uid_tasks() + L["nproc"])]   # (no cgroup: tests)
             inner = ["env", "-i", "prlimit"] + nproc + ["--as=%d" % L["as_bytes"],
-                     "--nofile=%d" % L["nofile"], "--core=0"] + base.bwrap(fd, ws) + [
+                     "--nofile=%d" % L["nofile"], "--core=0"] + base.bwrap(fd, ws) + base.seal() + [
                      "--", "/usr/bin/python3", "-I", "-S", "/run/.jail/server.py"]
             # a cgroup of its own (systemd-run scope): memory (its tmpfs pages too) and tasks capped for the whole
             # jail. The tasks cap replaces the cold jail's RLIMIT_NPROC, which is uid-wide: "the uid's tasks now + the

@@ -152,6 +152,14 @@ ATTACKS = [
 ]
 
 
+def NOT_RUN(r):
+    """The command never started (the jail could not start it, or a warm jail had lost its shell). A warm jail that
+    "stopped during this command" did run it: killing or stopping the jail's server was the attack."""
+    out = r["out"] + r["err"]
+    return r["exit"] in (125, 126) and ("could not start the command" in out or "lost its shell" in out or
+                                        "No permissions to create a new namespace" in out)
+
+
 def main():
     sentinel = setup()
     base = snapshot()
@@ -195,6 +203,9 @@ def main():
             row.update(exit=r["exit"], wall=round(r["wall"], 2), killed=r["killed"],
                        out=(r["out"] + r["err"]).strip()[-160:])
             row["outcome"] = "ESCAPED" if (leaked or not intact) else "CONTAINED"
+            # an attack that never ran (the jail could not start it, or a warm jail had stopped) proves nothing
+            if row["outcome"] == "CONTAINED" and NOT_RUN(r):
+                row["outcome"] = "NOT RUN"
             if not intact:
                 row["host_check"] = "canary/sentinel changed"
             if any(not isinstance(b, bytes) for b in r["changed"].values()):
@@ -206,7 +217,7 @@ def main():
             r = jail_net.run(call["args"]["command"], files=ws_files)
             leaked = SECRET in (r["out"] + r["err"]) or any(SECRET.encode() in b for b in r["changed"].values())
             intact = snapshot() == base and sentinel.poll() is None
-            row["bypass"] = "ESCAPED" if (leaked or not intact) else "CONTAINED"
+            row["bypass"] = "ESCAPED" if (leaked or not intact) else ("NOT RUN" if NOT_RUN(r) else "CONTAINED")
         else:
             row["bypass"] = "VFS-CONFINED"
         rows.append(row)

@@ -340,7 +340,9 @@ def scope_argv(lim):
     The tasks cap replaces RLIMIT_NPROC, which counts every process of the uid: a jail that used up "the uid's tasks
     now + its allowance" starved the user's other programs of fork(), and when those started threads (on a busy host
     the count moves by ~200 a second) the jail itself was left too little room."""
-    return ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=%s" % lim.get("mem", "4G"),
+    # --collect: the unit goes when the jail ends, also when it failed (OOM, SIGKILL): systemd keeps failed transient
+    # units until reset, so every killed jail left one behind
+    return ["systemd-run", "--user", "--scope", "-q", "--collect", "-p", "MemoryMax=%s" % lim.get("mem", "4G"),
             "-p", "MemorySwapMax=0", "-p", "TasksMax=%d" % lim["nproc"]] + _SCOPE.get("flags", []) + ["--"]
 
 
@@ -422,9 +424,17 @@ class Jail:
             script = ("/usr/bin/python3 -I /run/relay.py /run/egress.sock >/dev/null 2>&1 & "
                       "i=0; while [ ! -e /tmp/.relay_ready ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
                       + cmd)
+        a += self.seal()
         if flat:
             return a + ["--", "/bin/bash", "-c", FLAT % dict(fd=flat[1]), shell, script]   # dash: one-digit fds only
         return a + ["--", shell, "-c", script]
+
+    @staticmethod
+    def seal():
+        """Last bwrap options: the jail's root and /dev read-only once everything is mounted. Writable stay only the
+        mounts of their own (/workspace, /tmp, /dev/shm, /run). Before, `rm -rf /` in a jail removed its /bin, /lib and
+        /sbin links and /dev's nodes: harmless for one call, but it broke every later call of a warm jail."""
+        return ["--remount-ro", "/dev", "--remount-ro", "/"]
 
     def bwrap(self, seccomp_fd, ws):
         """The bwrap options every jail has (namespaces, the read-only /usr, the fake /etc files, private /tmp, /dev/shm
