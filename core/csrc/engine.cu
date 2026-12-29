@@ -85,6 +85,7 @@ struct Slot {
     uint32_t max_new, gen, priority, flags, cancel, order, park_order;
     uint32_t lane;                    // client lane the request came from (its tokens go to that lane's ring)
     uint32_t owner;                   // lane that submitted it: only that lane may RESUME or CANCEL it
+    uint32_t epoch;                   // the owner lane's client at submission (State.lane_epoch): its tenant scope
     uint32_t ckpt;                    // hybrid prompt cache: checkpoint the state after this many tokens (0: none)
     uint32_t ckpt2;                   //   and at the end of the prompt (whole blocks): the next turn of a conversation
                                       //   starts with this prompt, so it resumes from there instead of the start
@@ -105,6 +106,7 @@ struct State {
     uint32_t lru_head, lru_tail, n_evictable, ht_live, ht_tombs;
     uint32_t lane_rr;             // lane the next admission round starts from (round-robin)
     uint64_t lane_off_seen;       // bit c: lane c had no client (tok_head OFF) at the last iteration
+    uint32_t lane_epoch[GCPU_MAX_CLIENTS];   // clients lane c has lost: a new client is a new tenant
     uint64_t iters, plan_seq;    // plan_seq: tensor-parallel plans published
     uint64_t step_id;            // model steps launched
     uint32_t dbi, dk_run;        // EAGLE: draft bucket of the step in flight, draft replays it runs
@@ -608,10 +610,12 @@ __device__ __forceinline__ uint64_t cache_key(uint64_t P, uint32_t i, uint64_t s
     const uint64_t k = fmix64(P ^ (0x9E3779B97F4A7C15ull * (uint64_t)(i + 1)) ^ scope);
     return k < 2 ? k + 2 : k;
 }
-// --tenant-isolation: cached blocks are found only by requests of the lane that computed them (no cross-tenant
-// prefix sharing, so no timing side channel on other tenants' prompts); agents of one agentd still share theirs.
+// --tenant-isolation: cached blocks are found only by requests of the client that computed them (its lane, while it
+// holds the lane: no cross-tenant prefix sharing, so no timing side channel on other tenants' prompts); agents of one
+// agentd still share theirs.
 __device__ __forceinline__ uint64_t tenant_scope(const Dev *D, const Slot &sl) {
-    return D->tenant_scope ? 0xD6E8FEB86659FD93ull * (uint64_t)(sl.owner + 1) : 0ull;
+    // one scope per client, not per lane: the lane's next client must not hit the last one's prefixes
+    return D->tenant_scope ? 0xD6E8FEB86659FD93ull * ((uint64_t)sl.epoch * GCPU_MAX_CLIENTS + sl.owner + 1) : 0ull;
 }
 __device__ uint64_t block_hash(const Dev *D, const uint32_t *row, uint32_t i) {   // block i's term of P
     const uint32_t BS = D->b.block_size, j0 = i * BS;
@@ -1400,6 +1404,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         s_loff = (unsigned long long)s_loffw[0] | ((unsigned long long)s_loffw[1] << 32);
         s_gone = s_loff & ~S->lane_off_seen;
         S->lane_off_seen = s_loff;
+        for (unsigned long long g = s_gone; g; g &= g - 1) S->lane_epoch[__ffsll((long long)g) - 1]++;
     }
     const bool any_rec = __syncthreads_or(tid < NL && !s_lskip[tid] && s_rhead[tid] < s_rtail[tid]);
     // A client that left (closed its lane, or died and a new client freed its lane) leaves its requests behind:
@@ -1491,7 +1496,7 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                         else {
                             if (type == GCPU_REQ_SUBMIT) {
                                 sl->req_id = req_id; sl->len = 0; sl->kv = 0; sl->nblocks = 0; sl->cached = 0; sl->pfx = 0;
-                                sl->owner = lane;
+                                sl->owner = lane; sl->epoch = S->lane_epoch[lane];
                                 const uint32_t ck = D->n_ck ? h->ckpt / BS * BS : 0u;   // prompt cache checkpoint
                                 sl->ckpt = ck >= BS && ck <= n ? ck : 0u;
                                 const uint32_t ce = D->ck_tail ? n / BS * BS : 0u;   // the end of the prompt

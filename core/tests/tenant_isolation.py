@@ -8,6 +8,8 @@ Boots the engine (no agentd), opens two client lanes A and B, and checks:
   5. The engine region is not world-writable (mode 0600).
   6. With --tenant-isolation, B does not hit the prefix cache filled by A's identical prompt (A itself does);
      without it, B does (the default: prefix sharing across lanes).
+  7. A closes; the next client C takes A's lane: with --tenant-isolation it does not hit A's (or B's) cached
+     prompt either (a new client of a lane is a new tenant), and it hits its own.
 usage: venv-vllm032/bin/python tests/tenant_isolation.py --model FP8_VIEW --gpu 6 [--isolation]
 """
 import argparse
@@ -119,10 +121,10 @@ def main():
         long_p = tok("The following is a long private document. " * 120, add_special_tokens=False)["input_ids"][:1600]
 
         def hits(c, rid):
-            s0 = A.stats()["prefix_hit_tokens"]
+            s0 = B.stats()["prefix_hit_tokens"]
             c.submit(rid, long_p, 2)
             collect(c, rid)
-            return A.stats()["prefix_hit_tokens"] - s0
+            return B.stats()["prefix_hit_tokens"] - s0
 
         h_a1, h_a2, h_b = hits(A, 1001), hits(A, 1002), hits(B, 1003)
         res["6_prefix_hits"] = dict(A_first=h_a1, A_again=h_a2, B_same_prompt=h_b, isolation=a.isolation)
@@ -131,8 +133,15 @@ def main():
             res["6_ok"] = h_b == 0
         else:
             res["6_ok"] = h_a2 > 0 and ((h_b == 0) if a.isolation else (h_b > 0))
-        A.cancel(777)
-        A.close(); B.close()
+        # 7. the lane's next client (A leaves; its parked 777 is cancelled by the engine)
+        lane_a = A.lane
+        A.close()
+        C = abi.Client(shm)
+        h_c, h_c2 = hits(C, 1004), hits(C, 1005)
+        res["7_next_client_of_lane"] = dict(lanes=(lane_a, C.lane), C_same_prompt=h_c, C_again=h_c2)
+        res["7_ok"] = C.lane == lane_a and (not A.geom["prefix_cache"] or
+                                            (h_c2 > 0 and ((h_c == 0) if a.isolation else (h_c > 0))))
+        C.close(); B.close()
     finally:
         try:
             c = abi.Client(shm, wait_s=5)

@@ -17,7 +17,7 @@ GCPU collapses the inference control plane and the agent's computer into GPU HBM
 │                                                                              │
 │  1. Core LLM Engine (`GCPU_CC_EXPLICIT=1`, `core/csrc/engine.cu`)            │
 │     • Decrypts prompt tokens in HBM -> resident CUDA graph -> seals tokens   │
-│     • Per-lane KV prefix isolation (`GCPU_TENANT_ISOLATION=1`)               │
+│     • Per-client KV prefix isolation (`GCPU_TENANT_ISOLATION=1`)             │
 │                                                                              │
 │  2. Anti-Injection Tool & Policy Layer (`sbx_agent.h`, `agentd.cu`)          │
 │     • Tool calls parsed from model token IDs (`allow_special=false`)         │
@@ -40,7 +40,7 @@ GCPU collapses the inference control plane and the agent's computer into GPU HBM
 | **Full-stack zero-plaintext 35B LLM + `agentd` OS** | HBM-only `agentd` rings + in-GPU X25519/HKDF-SHA256/ChaCha20-Poly1305 gateway ([cc_enclave_api.py](../sandbox/py/frontend/cc_enclave_api.py), [agentd_cc_client.py](../sandbox/py/agentd_cc_client.py)) | Live on **`Qwen4-35B-A3B FP8`** + native GPU Python 3.12 (`bench/cc_full_stack_35b_results.json`): sealed 35B LLM inference in **150 ms**, tamper rejected `403`, autonomous 3-tool GPU financial audit agent in **2.98 s** (**0 host jail calls**, **0 B host plaintext**) |
 | **End-to-end HBM AEAD crypto** | Table-free X25519 (RFC 7748) + HKDF-SHA256 + ChaCha20-Poly1305 (RFC 8439) inside GPU kernels | Official RFC 8439 / RFC 7748 GPU self-test **PASS**; 1-bit tamper rejected (`-13` / `HTTP 403`); replay rejected (`-2` / `HTTP 400`) |
 | **Prompt-injection & jail safety** | Token-ID tool parsing (`allow_special=false`), GPU capability policy, seccomp allow-list host jail | **72/72** red-team attacks blocked (**0 escapes**); **36.6 M** fuzz runs (**36 bugs fixed**, [security_report.md](../sandbox/results/security_report.md)) |
-| **Multi-tenant API & KV isolation** | Constant-time Bearer auth + per-tenant quotas ([auth.py](../sandbox/py/frontend/auth.py)), per-lane KV prefix cache (`GCPU_TENANT_ISOLATION=1`), `/v1/metrics` Prometheus metering | Unauth `401`, cross-tenant read/exec/fork/delete `404`, quota breach `429` (`examples/04_multitenant_cloud_node.py` **PASS**) |
+| **Multi-tenant API & KV isolation** | Constant-time Bearer auth + per-tenant quotas ([auth.py](../sandbox/py/frontend/auth.py)), per-client KV prefix cache (`GCPU_TENANT_ISOLATION=1`), `/v1/metrics` Prometheus metering | Unauth `401`, cross-tenant read/exec/fork/delete `404`, quota breach `429` (`examples/04_multitenant_cloud_node.py` **PASS**) |
 | **Memory isolation for GPU Python** | Isolated CUDA MPS sidecar (`npyvm-mps`, 4% SMs) + hardware MMU separation | `test_npyvm_mps.py` **7/7 PASS**; memory protection compiled into python3 (`vm/native/sandbox_pass.cpp`), because MPS isolates memory but not faults: `agentd_crash.py` **66/66** |
 | **CC hardware posture reporting** | NVML `nvmlSystemGetConfComputeState` + `nvidia-smi` via `GET /v1/cc/attestation` ([cc_attest.py](../sandbox/py/cc_attest.py)) | Reports exact GPU model, driver, MIG mode, `explicit_copy_dma`, and GPU AEAD self-test status |
 

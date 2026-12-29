@@ -71,5 +71,5 @@ Useful boot options (`python -m gcpu_core.boot --help`):
 - `--spec-mtp 3`: MTP speculative decoding.
 - `--kv-block 64`: KV page packing; this is the default.
 - `--prompt-cache N`: recurrent-state checkpoints of shared prompts; the default is 4.
-- `--tenant-isolation`: no prefix sharing across client lanes.
+- `--tenant-isolation`: no prefix sharing across clients (nor with a lane's previous client).
 - `--gpu-mem F`: the fraction of GPU memory the engine takes; agentd's agents use part of the rest.

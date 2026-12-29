@@ -305,7 +305,8 @@ lazy-loading launch-order hazard of two separate launches is gone. Stopping the 
 - **Token ids** must be within the vocabulary.
 - **Temperature.** A NaN or out-of-range temperature is rejected.
 - **Shared memory.** The engine's region is 0600 (it was 0666).
-- **`--tenant-isolation`.** Scopes the prefix cache per lane: cross-lane hit tokens 960 → 0.
+- **`--tenant-isolation`.** Scopes the prefix cache per client: cross-lane hit tokens 960 → 0. A lane's next client is a new tenant too: after A closes, the client that takes A's lane hits 0 of A's 960 cached tokens (it was 960 while the scope was per lane).
+- **A client that leaves leaves nothing behind.** Its running and parked requests are cancelled when its lane goes free (close, or the next connect after a crash), so the lane's next client cannot RESUME them; before, it could continue the previous client's conversation.
 
 **Tests.** `tests/agentd_fake.py` checks:
 - 5/5 RESUMEs equal to the host reference;
