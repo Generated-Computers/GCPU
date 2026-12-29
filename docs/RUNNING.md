@@ -66,6 +66,15 @@ curl -s -H 'Content-Type: application/json' localhost:8811/v1/chat/completions -
 curl -s -H 'Content-Type: application/json' localhost:8811/v1/completions -d '{"model":"gcpu","prompt":"The capital of France is","max_tokens":8}'
 ```
 
+### Many requests at once
+
+- `--api-slots N`: requests the chat API runs at once (with GPU agents on, the default leaves 4 for the API).
+- `--decode-buckets ...,128,256`: steps of up to 256 rows (the default stops at 32).
+- `--kv-chunk 256`: give each request KV 256 tokens at a time instead of its whole `max_tokens` at once. Many more
+  requests fit; when the pool runs short a running request waits and continues later from the prefix cache (the
+  same tokens). In a small pool: 1.6x (Qwen3-0.6B) to 3x (Qwen3.5-0.8B) the throughput, first tokens in ms not s.
+- `--stream-interval-ms 20`: fewer, larger stream chunks, less server CPU.
+
 ### Several GPUs: one endpoint
 
 One server per GPU behind one router; clients use the router's address (here :8811, the servers 8812-8815):
