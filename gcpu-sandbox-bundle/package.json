@@ -1,0 +1,21 @@
+{
+  "name": "gcpu-sandbox-bundle",
+  "version": "1.0.0",
+  "description": "GCPU GPU sandbox MCP server integration",
+  "keywords": ["gcpu", "gpu", "sandbox", "mcp", "dsh"],
+  "author": "GCPU Team",
+  "license": "SEE LICENSE IN ../LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Generated-Computers/GCPU.git",
+    "directory": "gcpu-sandbox-bundle"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-mcp-client": "0.3.0-rc.4"
+  }
+}
