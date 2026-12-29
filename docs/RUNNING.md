@@ -73,6 +73,7 @@ curl -s -H 'Content-Type: application/json' localhost:8811/v1/completions -d '{"
 - `--kv-chunk 256`: give each request KV 256 tokens at a time instead of its whole `max_tokens` at once. Many more
   requests fit; when the pool runs short a running request waits and continues later from the prefix cache (the
   same tokens). In a small pool: 1.6x (Qwen3-0.6B) to 3x (Qwen3.5-0.8B) the throughput, first tokens in ms not s.
+  With plenty of KV, 512-token chunks cost nothing measurable.
 - `--stream-interval-ms 20`: fewer, larger stream chunks, less server CPU.
 
 ### Several GPUs: one endpoint
