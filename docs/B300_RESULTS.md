@@ -132,7 +132,11 @@ scheduler beside a 2.84 ms model step. Three serial parts on thread 0, now paral
 | scheduler kernel | 661-677 | 307-314 | 200-204 | 177-178 |
 | wall time of the burst (ms) | 15.0-15.2 | 13.5 | 234.7 | 232.6-233.4 |
 
-The same tokens as the previous engine with sampling (224 of 224).
+The same tokens as the previous engine with sampling (224 of 224). A follow-up moved what the step choice reads of each
+prefill row (remaining prompt, KV position, priority, deadline) and the totals over them into the same parallel pass,
+and counts the step's statistics once: the step choice 76 -> 70 us (short prompts) and 47 -> 42 us (long), the same
+tokens again. What remains for a burst is mostly the planner's dynamic program on thread 0 (~2k dependent steps for
+64 prompts) and the per-request KV admission (~125 us per iteration).
 
 ### 256 rows per step
 

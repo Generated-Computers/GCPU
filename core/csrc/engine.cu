@@ -1847,19 +1847,30 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     __shared__ uint32_t s_fill;                                // plain decode step: its rows are written below
     // prefill rows in scheduling order (ties: round-robin, the order of s_pfl): a thread per row computes its key and
     // its rank (thread 0 reading every row's slot and insertion-sorting them took ~50 us at 64 prefill rows)
-    __shared__ unsigned long long s_now, s_pk[MAX_SLOTS];
-    __shared__ uint32_t s_pfs[MAX_SLOTS];
-    if (tid == 0) s_now = globaltimer();
+    // With them, in that order, what thread 0's choice reads of each row (remaining prompt, priority, deadline), and
+    // over all prefill rows the oldest arrival, the pending tokens and the top priority: thread 0 read them from every
+    // row's slot in three more loops.
+    __shared__ unsigned long long s_now, s_pk[MAX_SLOTS], s_pfdl[MAX_SLOTS], s_pf_old, s_pf_pend;
+    __shared__ uint32_t s_pfs[MAX_SLOTS], s_pfrem[MAX_SLOTS], s_pfkv[MAX_SLOTS], s_pfpri[MAX_SLOTS], s_pf_top, s_pf_urg;
+    if (tid == 0) { s_now = globaltimer(); s_pf_old = ~0ull; s_pf_pend = 0; s_pf_top = 0; s_pf_urg = 0; }
     __syncthreads();
     {
         const uint32_t npfl = s_npfl;
-        if (tid < npfl) s_pk[tid] = prefill_key(D, D->slots[s_pfl[tid]], s_now);
+        uint32_t rem = 0, kv = 0, pri = 0;
+        uint64_t dl = 0;
+        if (tid < npfl) {
+            const Slot &sl = D->slots[s_pfl[tid]];
+            s_pk[tid] = prefill_key(D, sl, s_now);
+            rem = sl.len - sl.kv; kv = sl.kv; pri = sl.priority; dl = sl.deadline;
+            atomicMin(&s_pf_old, (unsigned long long)sl.t_ready); atomicAdd(&s_pf_pend, (unsigned long long)rem);
+            atomicMax(&s_pf_top, pri); atomicOr(&s_pf_urg, pri);
+        }
         __syncthreads();
         if (tid < npfl) {
             const uint64_t kj = s_pk[tid];
             uint32_t rank = 0;
             for (uint32_t k = 0; k < npfl; ++k) { const uint64_t kk = s_pk[k]; rank += kk < kj || (kk == kj && k < tid); }
-            s_pfs[rank] = s_pfl[tid];
+            s_pfs[rank] = s_pfl[tid]; s_pfrem[rank] = rem; s_pfkv[rank] = kv; s_pfpri[rank] = pri; s_pfdl[rank] = dl;
         }
         __syncthreads();
     }
@@ -1896,13 +1907,8 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         const bool can_pf = D->hybrid && npf > 0 && D->n_pf > 0;
         if (!stop && (can_mx || can_pf) && ndec == 0 && D->b.coalesce_us) {
             const uint64_t win = 1000ull * D->b.coalesce_us;
-            uint64_t oldest = ~0ull, pend = 0;
-            uint32_t urgent = 0;
-            for (uint32_t k = 0; k < npf; ++k) {
-                const Slot &sl = D->slots[pf[k]];
-                oldest = (oldest < sl.t_ready ? oldest : sl.t_ready);
-                pend += sl.len - sl.kv; urgent |= sl.priority;
-            }
+            const uint64_t oldest = s_pf_old, pend = s_pf_pend;   // over every prefill row (above)
+            const uint32_t urgent = s_pf_urg;
             uint64_t cap_tok = 0; uint32_t cap_rows = 0;        // the largest step
             if (can_pf) {
                 for (uint32_t k = 0; k < D->n_pf; ++k) {
@@ -2053,30 +2059,30 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             // small-first in a few steps instead of all waiting for one long step (a step costs a fixed weight
             // pass plus a per-token part). Requests whose deadline the long step would miss, longer prompts
             // (chunked), and engines without graph timings use the order above instead (priority, deadline, FIFO).
-            uint32_t m = 0, top = 0, pick = 0;
-            uint32_t cand[MAXB], csz[MAXB], pre[MAXB + 1];
+            uint32_t m = 0, pick = 0;
+            const uint32_t top = s_pf_top;
+            uint32_t cand[MAXB], csz[MAXB], cix[MAXB], pre[MAXB + 1];   // cix: the candidate's index in pf
+            uint64_t mindl = ~0ull;                            // the candidates' earliest deadline
             bool fits = D->plan != 0;
-            for (uint32_t k = 0; k < npf; ++k) top = max(top, D->slots[pf[k]].priority);
             for (uint32_t k = 0; k < npf && fits; ++k) {
-                const Slot &sl = D->slots[pf[k]];
-                if (sl.priority != top) continue;
-                if (m == R - n || sl.len - sl.kv > T - used) fits = false;
-                else { cand[m] = pf[k]; csz[m] = sl.len - sl.kv; ++m; }
+                if (s_pfpri[k] != top) continue;
+                if (m == R - n || s_pfrem[k] > T - used) fits = false;
+                else {
+                    cand[m] = pf[k]; csz[m] = s_pfrem[k]; cix[m] = k; ++m;
+                    if (s_pfdl[k]) mindl = min(mindl, (uint64_t)s_pfdl[k]);
+                }
             }
             if (fits && m >= 2 && m <= 64) {                  // (O(m^2) on one thread: more prefills use the order)
                 for (uint32_t i = 1; i < m; ++i) {             // shortest first
-                    const uint32_t c = cand[i], z = csz[i];
+                    const uint32_t c = cand[i], z = csz[i], x = cix[i];
                     uint32_t k = i;
-                    while (k > 0 && csz[k - 1] > z) { cand[k] = cand[k - 1]; csz[k] = csz[k - 1]; --k; }
-                    cand[k] = c; csz[k] = z;
+                    while (k > 0 && csz[k - 1] > z) { cand[k] = cand[k - 1]; csz[k] = csz[k - 1]; cix[k] = cix[k - 1]; --k; }
+                    cand[k] = c; csz[k] = z; cix[k] = x;
                 }
                 pre[0] = 0;
                 for (uint32_t i = 0; i < m; ++i) pre[i + 1] = pre[i] + csz[i];
                 const uint64_t t_all = mixed_cost(D, S, used + pre[m], n + m);
-                for (uint32_t i = 0; i < m && fits; ++i) {
-                    const Slot &sl = D->slots[cand[i]];
-                    if (sl.deadline && sl.deadline < now + 2 * t_all) fits = false;   // deadline-critical: no plan
-                }
+                if (mindl < now + 2 * t_all) fits = false;    // a deadline-critical candidate: no plan
                 if (fits) {
                     uint64_t f[MAXB + 1]; uint32_t ch[MAXB + 1];
                     f[m] = 0;
@@ -2103,29 +2109,29 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                     stat_add(S, GCPU_STAT_PLANNED_STEPS, pick < m);
                 }
             }
+            const uint32_t n_dec_rows = n, used_dec = used;   // (stats once, below: per-row read-modify-writes of
+            uint32_t pad_fill = 0;                             // global counters cost ~0.3 us each on one thread)
             if (pick) {
                 uint32_t k = 0;                                // graph that holds the planned step: its padding
                 while (k + 1 < D->n_mx && (D->mx_size[k] < used + pre[pick] || D->mx_rows[k] < n + pick)) ++k;
                 const uint32_t cap = D->mx_size[k], rcap = D->mx_rows[k];
                 for (uint32_t j = 0; j < m && n < rcap && used < cap; ++j) {   // goes to the next jobs (partly)
-                    if (j >= pick && j > 0) stat_add(S, GCPU_STAT_PAD_FILL_TOKENS, min(csz[j], cap - used));
-                    const Slot &sl = D->slots[cand[j]];
+                    if (j >= pick && j > 0) pad_fill += min(csz[j], cap - used);
                     const uint32_t take = min(csz[j], cap - used);
-                    S->rows[n] = cand[j]; S->row_n[n] = take; S->row_p0[n] = sl.kv; S->row_sample[n] = take == csz[j];
+                    S->rows[n] = cand[j]; S->row_n[n] = take; S->row_p0[n] = s_pfkv[cix[j]]; S->row_sample[n] = take == csz[j];
                     D->slots[cand[j]].begun = 1;
                     S->row_qs[n] = used; S->row_d[n] = 0; S->row_lg[n] = nlg++; ++n; used += take;
-                    stat_add(S, GCPU_STAT_MIXED_PREFILL_ROWS, 1); stat_add(S, GCPU_STAT_PREFILL_TOKENS, take);
                 }
             } else {
                 for (uint32_t k = 0; k < npf && n < R && used < T; ++k) {
-                    const Slot &sl = D->slots[pf[k]];
-                    const uint32_t rem = sl.len - sl.kv, take = min(rem, T - used);
-                    S->rows[n] = pf[k]; S->row_n[n] = take; S->row_p0[n] = sl.kv; S->row_sample[n] = take == rem;
+                    const uint32_t rem = s_pfrem[k], take = min(rem, T - used);
+                    S->rows[n] = pf[k]; S->row_n[n] = take; S->row_p0[n] = s_pfkv[k]; S->row_sample[n] = take == rem;
                     D->slots[pf[k]].begun = 1;
                     S->row_qs[n] = used; S->row_d[n] = 0; S->row_lg[n] = nlg++; ++n; used += take;
-                    stat_add(S, GCPU_STAT_MIXED_PREFILL_ROWS, 1); stat_add(S, GCPU_STAT_PREFILL_TOKENS, take);
                 }
             }
+            if (pad_fill) stat_add(S, GCPU_STAT_PAD_FILL_TOKENS, pad_fill);
+            stat_add(S, GCPU_STAT_MIXED_PREFILL_ROWS, n - n_dec_rows); stat_add(S, GCPU_STAT_PREFILL_TOKENS, used - used_dec);
             S->row_qs[n] = used;
             uint32_t k = 0;                                    // smallest mixed graph that holds the step
             while (k + 1 < D->n_mx && (D->mx_size[k] < used || D->mx_rows[k] < n)) ++k;
