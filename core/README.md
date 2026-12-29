@@ -71,6 +71,7 @@ This covers steps 1–5 of [../SIMPLIFY_PLAN.md](../SIMPLIFY_PLAN.md).
 - **For vLLM**, the adapter builds each graph's attention metadata once with vLLM's own builder, from views of these buffers.
   - It then checks that the metadata references **nothing else** (kernel scratch buffers aside).
   - A backend that does per-step work on the host is refused at boot. FlashAttention and Triton attention pass; FlashInfer's CPU-side planning would not.
+  - The adapter picks FlashAttention itself (Triton in fp32; vLLM's choice for MLA models). vLLM's own choice on Blackwell is FlashInfer, whose plan and decode/prefill split hide inside nested metadata where the check did not look: on a B300 the `vllm` adapter decoded `!!!!` until this (the `vllm32` adapter, the default with vLLM >= 0.32, was not affected). FlashInfer is now refused by name.
   - KV blocks: gcpu's block 0 is the trash block, the same as vLLM's null block.
   - The model is compiled at the full token budget first. A first trace at one token would fix the token dimension at 1 for every graph.
 

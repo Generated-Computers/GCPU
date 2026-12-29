@@ -201,8 +201,9 @@ def _vllm_version():
 
 def adapter_for_type(mtype):
     """gcpu_core adapter for a config.json model_type. With vLLM >= 0.32: vllm32 (vLLM's V2 model runner) for every
-    model; the older vllm adapter decodes garbage through the server there (seen on a B300: Qwen3-8B, Qwen3-0.6B
-    answered "!!!!"), while vllm32 runs Qwen3, Llama and the hybrid Qwen3.5/Qwen4 models. Older vLLM: vllm32 only for
+    model (Qwen3, Llama and the hybrid Qwen3.5/Qwen4 models). The older vllm adapter decoded "!!!!" on a B300 with
+    vLLM's default attention backend there (FlashInfer, planned on the host per batch); it now picks FlashAttention
+    itself and refuses FlashInfer. Older vLLM: vllm32 only for
     the hybrid models."""
     v = _vllm_version()
     if v is not None and v >= (0, 32):

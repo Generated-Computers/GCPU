@@ -87,10 +87,18 @@ class VLLMAdapter:
         if self.draft_path:
             kw["speculative_config"] = {"method": "eagle3", "model": self.draft_path,
                                         "num_speculative_tokens": self.draft_k}
+        passthrough = "FLASH_ATTN" if self.dtype_name in ("bfloat16", "float16") else "TRITON_ATTN"
         if os.environ.get("VLLM_BATCH_INVARIANT") == "1":   # batch-invariant mode needs an explicit backend
-            kw["attention_backend"] = "FLASH_ATTN" if self.dtype_name in ("bfloat16", "float16") else "TRITON_ATTN"
+            kw["attention_backend"] = passthrough
         kw.update(self.engine_kwargs)
-        self.cfg = cfg = EngineArgs(**{k: v for k, v in kw.items() if v is not None}).create_engine_config()
+        make = lambda: EngineArgs(**{k: v for k, v in kw.items() if v is not None}).create_engine_config()  # noqa: E731
+        cfg = make()
+        if not kw.get("attention_backend") and not cfg.model_config.use_mla:
+            # not vLLM's own choice: on Blackwell that is FlashInfer, which plans each batch on the host (see the
+            # check after init_attn_backend); FlashAttention and Triton read everything from the metadata tensors
+            kw["attention_backend"] = passthrough
+            cfg = make()
+        self.cfg = cfg
         cfg.cache_config.num_gpu_blocks_override = self.nblocks
         # vLLM keys its compile cache by this rank (torch_compile_cache/<hash>/rank_<r>_<dp>): compiled code is
         # specific to the rank's device, so each rank must have its own entry
@@ -137,6 +145,13 @@ class VLLMAdapter:
                 backends = self.attn_backends.values()
         self.kv_bytes = sum(t.numel() * t.element_size() for t in {id(t): t for t in self.kv_caches}.values())
         self.backend = sorted({b.get_name() for b in backends})
+        if any("FLASHINFER" in n for n in self.backend):
+            # its wrappers are planned on the host for one batch, and its metadata splits the rows into decodes and
+            # prefills by host-side counts: both fixed at capture, so later steps run on a stale plan (a B300 decoded
+            # "!!!!" with it)
+            raise NotImplementedError(f"attention backend {self.backend}: FlashInfer plans every batch on the host and "
+                                      f"cannot run GPU-resident; use --attention-backend FLASH_ATTN or TRITON_ATTN, "
+                                      f"or --adapter vllm32")
         self.vocab = cfg.model_config.get_vocab_size()
         if self.tp == 1:                                           # logits columns this rank holds and samples
             self.lg_off, self.lg_width, self.lg_stride = 0, self.vocab, self.vocab
@@ -289,14 +304,24 @@ class VLLMAdapter:
 
     def _check_passthrough(self, md):
         ours = {t.untyped_storage().data_ptr() for t in self.abi.all()}
-        for m in {id(m): m for m in md.values()}.values():
-            fields = dataclasses.fields(m) if dataclasses.is_dataclass(m) else []
-            for f in fields:
+
+        def visit(m, depth):                                       # nested metadata objects too
+            if not dataclasses.is_dataclass(m) or depth > 3:
+                return
+            for f in dataclasses.fields(m):
                 v = getattr(m, f.name)
-                if isinstance(v, torch.Tensor) and v.untyped_storage().data_ptr() not in ours and f.name not in _SCRATCH_FIELDS:
-                    raise NotImplementedError(
-                        f"{type(m).__name__}.{f.name} is not a view of gcpu's buffers: this attention backend "
-                        f"needs per-step host work and cannot run GPU-resident yet")
+                if isinstance(v, torch.Tensor):
+                    if v.untyped_storage().data_ptr() not in ours and f.name not in _SCRATCH_FIELDS:
+                        raise NotImplementedError(
+                            f"{type(m).__name__}.{f.name} is not a view of gcpu's buffers: this attention backend "
+                            f"needs per-step host work and cannot run GPU-resident yet")
+                elif dataclasses.is_dataclass(v):
+                    visit(v, depth + 1)
+                elif v is not None and type(v).__module__.split(".")[0] in ("flashinfer",):
+                    raise NotImplementedError(f"{type(m).__name__}.{f.name} is a {type(v).__name__}: planned on the host "
+                                              f"for one batch, it cannot run GPU-resident")
+        for m in {id(m): m for m in md.values()}.values():
+            visit(m, 0)
 
     # ---- one model step (what gets captured) ------------------------------------------------------
     def _step(self, kind, size, rows):

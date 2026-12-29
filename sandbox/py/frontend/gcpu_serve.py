@@ -829,9 +829,6 @@ def main(argv=None):
     a.work_dir = a.work_dir or os.path.join(a.log_dir, "work")
 
     agents_off = plan_agents(a)
-    if a.adapter == "vllm" and model_tok.adapter_for_type("") == "vllm32":
-        log(event="warn", msg="--adapter vllm with vLLM >= 0.32: it decodes garbage with vLLM's default attention kernels "
-                              "on a B300 (VLLM_BATCH_INVARIANT=1 avoids it); the default vllm32 adapter has no such issue")
     if a.api_slots is None:                            # a chat-only server serves more API requests at once
         a.api_slots = 4 if a.agents else 32
     if a.api_parked is None:
