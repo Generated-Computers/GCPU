@@ -230,7 +230,7 @@ struct Dev {
     // graph's tokens go to its pf_rows padding rows (null blocks, at most pf_size tokens each)
     uint32_t pf_pad;
     uint32_t kv_chunk;         // GCPU_KV_CHUNK (blocks; 0: off): KV a chunk at a time instead of the whole turn (see the
-                               // extension pass in sched_kernel); not with recurrent-state groups or tensor parallel yet
+                               // extension pass in sched_kernel); not with tensor parallel yet
     uint32_t n_pf, pf_size[GCPU_MAX_GRAPHS], pf_rows[GCPU_MAX_GRAPHS], pf_graph[GCPU_MAX_GRAPHS];
     uint32_t n_pc, pc_size[GCPU_MAX_GRAPHS], pc_rows[GCPU_MAX_GRAPHS], pc_graph[GCPU_MAX_GRAPHS];
     cudaGraphConditionalHandle dr_h[MAX_DRAFT][GCPU_MAX_GRAPHS];   // replay j, draft bucket g
@@ -3350,12 +3350,12 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     }
     { const char *ct = getenv("GCPU_PROMPT_CACHE_TAIL"); d.ck_tail = d.n_ck && !(ct && ct[0] == '0') ? 1u : 0u; }
     { const char *sp = getenv("GCPU_PREFILL_SRPT"); d.srpt = sp && *sp ? (uint32_t)atoi(sp) : 0u; }
-    {   // KV a chunk at a time (tokens); off for models with recurrent-state groups (a preempted request's state is not in
-        // its cached KV blocks) and for tensor parallel
+    {   // KV a chunk at a time (tokens); not for tensor parallel yet. A recurrent-state model's preempted request restarts
+        // from its last prompt-cache checkpoint (its state is not in the cached KV blocks), as a preempted parked agent does
         const char *kc = getenv("GCPU_KV_CHUNK");
         const uint32_t v = kc && *kc ? (uint32_t)atoi(kc) : 0u;
-        d.kv_chunk = v && !b.nfg && b.tp_size <= 1 ? (v + b.block_size - 1) / b.block_size : 0u;
-        if (v && !d.kv_chunk) fprintf(stderr, "gcpu: GCPU_KV_CHUNK ignored (recurrent-state model or tensor parallel)\n");
+        d.kv_chunk = v && b.tp_size <= 1 ? (v + b.block_size - 1) / b.block_size : 0u;
+        if (v && !d.kv_chunk) fprintf(stderr, "gcpu: GCPU_KV_CHUNK ignored (tensor parallel)\n");
         else if (d.kv_chunk) fprintf(stderr, "gcpu: KV in chunks of %u blocks\n", d.kv_chunk);
     }
     { const char *sf = getenv("GCPU_SPEC_DEPTH"); d.spec_force = sf && *sf ? (uint32_t)atoi(sf) : 0u; }

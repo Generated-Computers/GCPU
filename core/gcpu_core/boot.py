@@ -132,7 +132,7 @@ def main(argv=None):
     ap.add_argument("--kv-chunk", type=int, default=0, metavar="TOKENS",
                     help="give requests KV this many tokens at a time instead of their whole turn (prompt + max_new); "
                          "when the pool is short, a running request waits and later continues from the prefix cache. "
-                         "0 (default): the whole turn at admission. Not for recurrent-state models or tensor parallel")
+                         "0 (default): the whole turn at admission. Not for tensor parallel")
     ap.add_argument("--tenant-isolation", action="store_true",
                     help="prefix cache per client lane: no cross-tenant prefix sharing (and no timing side channel on it)")
     ap.add_argument("--agentd", type=int, default=0, metavar="N",
