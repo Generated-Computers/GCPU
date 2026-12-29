@@ -1674,21 +1674,22 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     if (__syncthreads_or(tid == 0 && (s_taken || S->stat[GCPU_STAT_WAITING]))) {   // (also orders s_nwait0 = 0)
         for (uint32_t s = tid; s < NS; s += blockDim.x)            // waiting requests (parallel scan)
             if (D->slots[s].state == SLOT_WAIT) s_wait_s[atomicAdd(&s_nwait0, 1u)] = s;
+        // the best ALLOC_PER_ITER in scheduling order: a thread per waiting request computes its key and rank (keys
+        // are unique: they end with the admission order). Thread 0 reading every request's slot and insertion-sorting
+        // them took ~0.5 us per request in a burst.
+        __shared__ unsigned long long s_wk[MAX_SLOTS], s_wnow;
+        if (tid == 0) s_wnow = globaltimer();
         __syncthreads();
-        if (tid == 0) {
-            const uint64_t now = globaltimer();
-            uint64_t keys[ALLOC_PER_ITER];
-            uint32_t n = 0;
-            for (uint32_t w = 0; w < s_nwait0; ++w) {
-                const uint32_t s = s_wait_s[w];
-                const uint64_t key = sched_key(D->slots[s], now);
-                uint32_t k = n < ALLOC_PER_ITER ? n++ : n;          // keep the best ALLOC_PER_ITER
-                if (k == ALLOC_PER_ITER) { if (key >= keys[k - 1]) continue; --k; }
-                while (k > 0 && keys[k - 1] > key) { keys[k] = keys[k - 1]; s_wl[k] = s_wl[k - 1]; --k; }
-                keys[k] = key; s_wl[k] = s;
-            }
-            s_nw = n;
+        const uint32_t nw0 = s_nwait0;
+        if (tid < nw0) s_wk[tid] = sched_key(D->slots[s_wait_s[tid]], s_wnow);
+        __syncthreads();
+        if (tid < nw0) {
+            const uint64_t kj = s_wk[tid];
+            uint32_t rank = 0;
+            for (uint32_t k = 0; k < nw0; ++k) { const uint64_t kk = s_wk[k]; rank += kk < kj || (kk == kj && k < tid); }
+            if (rank < ALLOC_PER_ITER) s_wl[rank] = s_wait_s[tid];
         }
+        if (tid == 0) s_nw = min(nw0, (uint32_t)ALLOC_PER_ITER);
         __syncthreads();
         for (uint32_t w = 0; w < s_nw; ++w) {
             const uint32_t s = s_wl[w];
