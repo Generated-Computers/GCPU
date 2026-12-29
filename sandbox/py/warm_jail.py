@@ -306,15 +306,16 @@ class WarmJail:
         try:
             ws = ["--size", str(_jail.size_bytes(L["disk"])), "--perms", "0755", "--tmpfs", "/workspace",
                   "--ro-bind", self.stage, "/run/.jail"]
-            inner = ["env", "-i", "prlimit", "--as=%d" % L["as_bytes"],
+            self.cgroup = _scope_ok()
+            nproc = [] if self.cgroup else ["--nproc=%d" % (base._uid_tasks() + L["nproc"])]   # (no cgroup: tests)
+            inner = ["env", "-i", "prlimit"] + nproc + ["--as=%d" % L["as_bytes"],
                      "--nofile=%d" % L["nofile"], "--core=0"] + base.bwrap(fd, ws) + [
                      "--", "/usr/bin/python3", "-I", "-S", "/run/.jail/server.py"]
             # a cgroup of its own (systemd-run scope): memory (its tmpfs pages too) and tasks capped for the whole
             # jail. The tasks cap replaces the cold jail's RLIMIT_NPROC, which is uid-wide: "the uid's tasks now + the
             # jail's allowance" leaves the jail too little room when the user's other programs start threads later
             # (on a busy host the count moves by ~200 a second), and a jail lives for many calls.
-            self.cgroup = True
-            argv = _jail.scope_argv(L) + _jail.cpu_argv(L) + inner
+            argv = (_jail.scope_argv(L) if self.cgroup else []) + _jail.cpu_argv(L) + inner
             self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                       pass_fds=(fd,), start_new_session=True, env=_scope_env() if self.cgroup else {},
                                       bufsize=0)
@@ -447,14 +448,17 @@ class WarmPool:
     `spares` blank jails are kept started (never used by anyone), so an agent's first call does not wait for a jail to
     start (~50 ms: the scope, bwrap and the server); a new one starts in the background whenever one is taken."""
 
-    def __init__(self, base, size=32, idle_s=600.0, spares=2):
+    def __init__(self, base, size=32, idle_s=600.0, spares=2, require_cgroup=True):
+        """require_cgroup=False (tests only, e.g. the red team in its outer box, where no user systemd runs): warm
+        jails without a cgroup, with the cold jail's uid-relative RLIMIT_NPROC."""
         self.base, self.size, self.idle_s, self.n_spares = base, size, idle_s, spares
+        self.require_cgroup = require_cgroup
         self.jails = {}
         self.spares = []
         self.lock = threading.Lock()
         self._refill_ev = threading.Event()
         self._closed = False
-        if spares > 0 and _scope_ok():
+        if spares > 0 and (_scope_ok() or not require_cgroup):
             threading.Thread(target=self._refill, name="warm-jail-spares", daemon=True).start()
             self._refill_ev.set()
 
@@ -507,7 +511,7 @@ class WarmPool:
             return j
 
     def run(self, key, cmd, files=None, stdin=b"", shell="/bin/sh", dirs=()):
-        if not _scope_ok():               # no cgroup of its own: the cold jail (and its per-call limits)
+        if self.require_cgroup and not _scope_ok():   # no cgroup of its own: the cold jail (per-call limits)
             return self.base.run(cmd, files=files, stdin=stdin, shell=shell, dirs=dirs)
         try:
             j = self._get(key)
