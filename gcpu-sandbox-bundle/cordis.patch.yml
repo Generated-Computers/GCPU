@@ -1,0 +1,19 @@
+# GCPU GPU sandbox MCP server — portable bundle.
+# Requires GCPU_ROOT to be set in the environment of the DSH host process
+# (e.g. exported in ~/.bashrc before starting `dsh web`).
+# The !!js tag is evaluated by the DSH Loader at config-load time, so the
+# path resolves from the environment without hardcoding any installation dir.
+- insert:
+    - id: mcp-gcpu-sandbox
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: gcpu
+        transport: stdio
+        command: python3
+        args:
+          - !!js process.env.GCPU_ROOT + '/sandbox/py/gcpu_mcp_server.py'
+          - '--local-gpu'
+          - '0'
+        cwd: !!js process.env.GCPU_ROOT
+        failOnStartupError: false
+        toolCallTimeoutMs: 60000

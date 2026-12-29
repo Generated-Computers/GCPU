@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 *.so
 *.o
+node_modules/
 core/gcpu_core/gcpu-rdma
 sandbox/csrc/sh_gpu_test
 sandbox/csrc/tok_gpu_test
