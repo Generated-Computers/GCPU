@@ -304,6 +304,66 @@ def jail_mode():
     return _MODE[0]
 
 
+_SCOPE = {}
+
+
+def scope_env():
+    """What systemd-run needs to reach the user's systemd (nothing else of the host environment)."""
+    return {k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
+
+
+def scope_ok():
+    """A jail can get a cgroup of its own (systemd-run --user --scope, where the user's systemd delegates the memory
+    and pids controllers); probed once per process. GCPU_JAIL_CGROUP=0 turns it off.
+    systemd-run substitutes $VAR and ${VAR} in the command it runs (systemd 259 turned `echo ${X}x` into `echo x`):
+    the probe requires a literal ${HOME} to come through untouched, with --expand-environment=no (systemd >= 254) or
+    without it, and otherwise gives no jail a cgroup."""
+    if "ok" not in _SCOPE:
+        _SCOPE["ok"], _SCOPE["flags"] = False, []
+        if os.environ.get("GCPU_JAIL_CGROUP", "1") != "0":
+            lit = "${HOME}x $HOME"
+            for flags in (["--expand-environment=no"], []):
+                try:
+                    r = subprocess.run(["systemd-run", "--user", "--scope", "-q", "-p", "TasksMax=16"] + flags +
+                                       ["--", "/bin/echo", lit], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       timeout=10, env=scope_env())
+                except (OSError, subprocess.TimeoutExpired):
+                    break
+                if r.returncode == 0 and r.stdout == (lit + "\n").encode():
+                    _SCOPE["ok"], _SCOPE["flags"] = True, flags
+                    break
+    return _SCOPE["ok"]
+
+
+def scope_argv(lim):
+    """The jail in a cgroup of its own: its memory (tmpfs pages included) and its tasks capped for the whole jail.
+    The tasks cap replaces RLIMIT_NPROC, which counts every process of the uid: a jail that used up "the uid's tasks
+    now + its allowance" starved the user's other programs of fork(), and when those started threads (on a busy host
+    the count moves by ~200 a second) the jail itself was left too little room."""
+    return ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=%s" % lim.get("mem", "4G"),
+            "-p", "MemorySwapMax=0", "-p", "TasksMax=%d" % lim["nproc"]] + _SCOPE.get("flags", []) + ["--"]
+
+
+_CPU = {"next": 0}
+
+
+def cpu_argv(lim):
+    """Pin the jail to a window of lim["cpus"] CPUs (taskset), the windows rotating over this process's CPUs: a jail
+    cannot occupy every core of the host, and what sizes itself by the CPU count (`make -j$(nproc)`, the thread pools
+    of the Rust coreutils) sizes itself by the window. On a 128-CPU host those pools asked for 128 threads, above a
+    jail's task cap. lim["cpus"] = 0: no pinning."""
+    want = int(lim.get("cpus", 16) or 0)
+    if want <= 0 or not shutil.which("taskset"):
+        return []
+    cpus = sorted(os.sched_getaffinity(0))
+    if want >= len(cpus):
+        return []
+    with _NPROC_LOCK:
+        k = _CPU["next"]
+        _CPU["next"] = (k + want) % len(cpus)
+    return ["taskset", "-c", ",".join(str(cpus[(k + i) % len(cpus)]) for i in range(want))]
+
+
 def size_bytes(q):
     """A tmpfs size= value ("512m", "1g", "16384") in bytes."""
     q = str(q).strip().lower()
@@ -336,7 +396,7 @@ class Jail:
         self.net_sock = net_sock
         self.seccomp = seccomp
         self.lim = dict(nproc=256, as_bytes=8 << 30, cpu_s=120, fsize=1 << 30, nofile=1024, wall_s=120,
-                        disk="1g", inodes=262144)
+                        disk="1g", inodes=262144, mem="4G", cpus=16)
         self.lim.update(limits or {})
         self._tmp = tempfile.mkdtemp(prefix="gcpu-jail-")
         for name, body in (("passwd", FAKE_PASSWD), ("group", FAKE_GROUP), ("bpf", None), ("relay.py", RELAY)):
@@ -352,7 +412,24 @@ class Jail:
                   "--ro-bind", flat[0], "/run/.jail"]
         else:
             ws = ["--bind", self.mnt, "/workspace"]
-        a = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+        a = self.bwrap(seccomp_fd, ws)
+        script = cmd
+        if self.net_sock:
+            a += ["--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind", self.net_sock, "/run/egress.sock",
+                  "--ro-bind", os.path.join(self._tmp, "relay.py"), "/run/relay.py"]
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
+                a += ["--setenv", k, "http://127.0.0.1:3128"]
+            script = ("/usr/bin/python3 -I /run/relay.py /run/egress.sock >/dev/null 2>&1 & "
+                      "i=0; while [ ! -e /tmp/.relay_ready ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
+                      + cmd)
+        if flat:
+            return a + ["--", "/bin/bash", "-c", FLAT % dict(fd=flat[1]), shell, script]   # dash: one-digit fds only
+        return a + ["--", shell, "-c", script]
+
+    def bwrap(self, seccomp_fd, ws):
+        """The bwrap options every jail has (namespaces, the read-only /usr, the fake /etc files, private /tmp, /dev/shm
+        and /run, the environment, the seccomp filter), with `ws` mounting the workspace."""
+        return ["bwrap", "--unshare-all", "--die-with-parent", "--new-session",
              "--uid", "1000", "--gid", "1000", "--hostname", "agent",
              "--ro-bind", "/usr", "/usr",
              "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
@@ -368,18 +445,6 @@ class Jail:
              "--setenv", "HOME", "/workspace", "--setenv", "TMPDIR", "/tmp",
              "--setenv", "LANG", "C.UTF-8", "--setenv", "USER", "agent",
              "--seccomp", str(seccomp_fd)]
-        script = cmd
-        if self.net_sock:
-            a += ["--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind", self.net_sock, "/run/egress.sock",
-                  "--ro-bind", os.path.join(self._tmp, "relay.py"), "/run/relay.py"]
-            for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"):
-                a += ["--setenv", k, "http://127.0.0.1:3128"]
-            script = ("/usr/bin/python3 -I /run/relay.py /run/egress.sock >/dev/null 2>&1 & "
-                      "i=0; while [ ! -e /tmp/.relay_ready ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
-                      + cmd)
-        if flat:
-            return a + ["--", "/bin/bash", "-c", FLAT % dict(fd=flat[1]), shell, script]   # dash: one-digit fds only
-        return a + ["--", shell, "-c", script]
 
     @staticmethod
     def _uid_tasks():
@@ -474,16 +539,22 @@ exit $rc
                     os.set_inheritable(wfd, True)
                 # env -i: bwrap 0.4 has no --clearenv, so the host environment
                 # (tokens, proxies, CUDA vars) is dropped before bwrap starts
-                inner = ["env", "-i", "prlimit", "--nproc=%d" % (self._uid_tasks() + L["nproc"]),
+                cg = scope_ok()
+                nproc = [] if cg else ["--nproc=%d" % (self._uid_tasks() + L["nproc"])]   # (cgroup: TasksMax)
+                inner = ["env", "-i", "prlimit"] + nproc + [
                          "--as=%d" % L["as_bytes"], "--cpu=%d" % L["cpu_s"], "--fsize=%d" % L["fsize"],
                          "--nofile=%d" % L["nofile"], "--core=0"] + self.argv(cmd, fd, shell,
                                                                              flat=(stage, wfd) if flat else None)
                 outer = inner if flat else \
                     ["unshare", "--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", self.OUTER, "outer",
                      self.mnt, stage, L["disk"], "%d" % int(L["inodes"])] + inner
+                outer = cpu_argv(L) + outer
+                if cg:
+                    outer = scope_argv(L) + outer
                 t0 = time.time()
                 p = subprocess.Popen(outer, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     pass_fds=(fd, wfd) if flat else (fd,), start_new_session=True, env={})
+                                     pass_fds=(fd, wfd) if flat else (fd,), start_new_session=True,
+                                     env=scope_env() if cg else {})
             finally:
                 os.close(fd)
                 if wfd is not None:
