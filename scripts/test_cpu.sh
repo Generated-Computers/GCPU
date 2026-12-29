@@ -40,6 +40,8 @@ $PY sandbox/tests/test_gpu_diff.py
 if [ $JAIL = 1 ]; then
   echo "== host jail: tmpfs limits, cleanup on errors"
   $PY sandbox/tests/test_jail_unit.py
+  echo "== warm host jails: same results as the cold jail, isolation kept across calls"
+  $PY sandbox/tests/test_warm_jail.py
 fi
 echo "== lane ownership: a dead client's lane is freed, live and unlocked lanes are not"
 $PY core/tests/test_lanes.py

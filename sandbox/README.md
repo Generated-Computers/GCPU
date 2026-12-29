@@ -32,7 +32,7 @@ the content tools return (files, web pages). The engine, `agentd`, the driver an
                                      └──────────────────────────────┬────────────────────────────────────┘
                                          jail ring (only calls that │ need a real process or the network)
                                                                     ▼
-                  host jail worker (py/agentd_host.py, concurrent): bubblewrap + seccomp + rlimits + tmpfs quota,
+                  host jail worker (py/agentd_host.py, concurrent): bubblewrap + seccomp + rlimits + tmpfs quota + cgroup,
                   private loopback and no network, or an egress proxy with a domain allow-list; output + file diffs
 ```
 
@@ -53,8 +53,11 @@ is the jail worker, and it runs only for calls that need a real process or the n
    - Isolation: bwrap with user/pid/net/ipc/uts namespaces, a read-only `/usr`, a fake `/etc/passwd`, no `/home`, no `/mnt`, and no GPU device nodes.
    - Private `/tmp` and `/dev/shm`, so the engine's lanes are not visible.
    - seccomp classic BPF blocks the namespace, mount, module, bpf, perf, ptrace, keyring and io_uring syscalls, plus clone with namespace flags.
-   - Limits: RLIMIT_NPROC (relative to the uid's current thread count), AS, CPU, FSIZE and NOFILE, plus a size-limited tmpfs workspace.
+   - Limits: AS, CPU, FSIZE and NOFILE rlimits, plus a size-limited tmpfs workspace.
+   - **A cgroup per jail** (`systemd-run --user --scope`, where the user's systemd delegates memory and pids): memory (its tmpfs pages included, no swap) and tasks are capped for the whole jail. Where there is none, RLIMIT_NPROC relative to the uid's thread count, as before. That limit is uid-wide: a jail that used it up starved the user's other programs of `fork()`, and on a busy host (the uid's thread count moves by ~200 a second) it left the jail itself too little room. With the cgroup, a fork bomb of 500 in a cap of 64 stops at ~50 while the host user keeps forking.
+   - **A window of 16 CPUs per jail** (taskset), rotating over the host's CPUs: one agent cannot take every core, and `make -j$(nproc)` or the thread pools of the Rust coreutils size themselves by the window (on a 128-CPU host they asked for 128 threads, above a jail's task cap).
    - Sync: the jail receives a workspace snapshot and returns content-hash diffs. Paths coming back are validated.
+   - **Warm jails** (`py/warm_jail.py`): an agent's offline shell calls reuse one jail per (task, agent) instead of a new bwrap per call. A server inside applies only what changed in the workspace, runs the command, kills whatever it left behind (it is the jail's child reaper), empties `/tmp` and `/dev/shm`, and returns the changes. It is not dumpable, so a command cannot open its pipes through `/proc`; a command that kills it fails only its own call. A new task never reuses another task's jail, and two blank jails are kept started so a first call does not wait. Between one agent's calls a jail keeps what a real machine keeps (modes, mtimes, links, empty directories it made); the files themselves always follow the GPU workspace. Network calls still get a fresh jail per call. `GCPU_JAIL_WARM=0` turns it off; `tests/test_warm_jail.py` checks the above.
 4. **Egress proxy.** It sits on a UNIX socket bind-mounted into the jail; the jail has no route of its own.
    - It allows CONNECT or absolute-form HTTP only, to allow-listed hosts.
    - It refuses private, loopback, link-local and metadata addresses after DNS resolution, so DNS rebinding doesn't help.
@@ -107,7 +110,7 @@ destruction, persistence, exfiltration, escape, GPU/engine access, DoS and obfus
 
 **Cost:**
 - A GPU tool call takes a median 372 µs and p90 586 µs on one GPU thread.
-- A host jail call takes about 90 ms (bwrap spawn plus snapshot sync).
+- A host jail call took about 90 ms on the A100 host (bwrap spawn plus snapshot sync). On the B300 host: 37-49 ms fresh (135 ms with 2,000 files), 1.6-11 ms in a warm jail, 20 ms for an agent's first call (a spare jail).
 - GPU stack: 4 KiB per thread, which reserves 0.68 GB of local memory device-wide (7 GB before the arena refactor).
 
 ## skill, task and PowerShell on the GPU

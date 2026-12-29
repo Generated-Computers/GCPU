@@ -301,12 +301,19 @@ def jail_worker(name, log=None, limits=None, poll_s=0.0005, threads=8):
     sys.path.insert(0, HERE)
     import egress
     import jail
+    import warm_jail
     r = Region(name)
     sock = "/tmp/agentd-%s-egress.sock" % name
     eg = egress.Egress(sock, log_path=(log + ".egress") if log else None)
     lim = dict(wall_s=120, cpu_s=120, disk="1g")
     lim.update(limits or {})
     jl_off, jl_net = jail.Jail(limits=lim), jail.Jail(net_sock=sock, limits=lim)
+    # offline shell calls run in a warm jail per (task, agent) (GCPU_JAIL_WARM=0: a fresh jail per call, as network
+    # calls always do); GCPU_JAIL_WARM_MAX jails at most, closed after GCPU_JAIL_WARM_IDLE_S idle seconds
+    warm = None
+    if os.environ.get("GCPU_JAIL_WARM", "1") != "0":
+        warm = warm_jail.WarmPool(jl_off, size=int(os.environ.get("GCPU_JAIL_WARM_MAX", "64")),
+                                  idle_s=float(os.environ.get("GCPU_JAIL_WARM_IDLE_S", "600")))
     pub, logl = threading.Lock(), threading.Lock()
     any_net = {}
 
@@ -330,8 +337,10 @@ def jail_worker(name, log=None, limits=None, poll_s=0.0005, threads=8):
         elif tname != "bash":                             # e.g. PowerShell the GPU shell declined: no pwsh on the host
             res = dict(out="Error: this %s command is not supported in the GPU sandbox, and the host has no %s." % (tname, tname),
                        exit=1, killed=False, changed={}, deleted=[])
-        else:
+        elif net or warm is None:
             res = (jnet if net else jl_off).run("exec 2>&1; cd /workspace; " + cmd, files=files, shell="/bin/bash")
+        else:
+            res = warm.run((task, agent), "exec 2>&1; cd /workspace; " + cmd, files=files, shell="/bin/bash")
         publish(task, agent, call, res)                   # last step that may fail: exactly one answer per call
         if log:
             try:
@@ -414,6 +423,8 @@ def jail_worker(name, log=None, limits=None, poll_s=0.0005, threads=8):
         else:
             pool.submit(serve_safe, task, agent, call, tool, place, cmd, files)
     pool.shutdown(wait=False)
+    if warm is not None:
+        warm.close()
 
 
 def _sq(s):

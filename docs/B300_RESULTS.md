@@ -177,6 +177,20 @@ The turn latency was 1.45 s before this branch: the Python API allocated and zer
 (~0.8 ms; 5x the GPU time of a small command). The bwrap baseline is much faster on this host than on the A100's,
 so the speedup over it is smaller (8x, not 130x); GCPU's own times are better than on the A100.
 
+**Host jail calls** (the shell commands the GPU cannot run; `sandbox/py/jail.py`, `warm_jail.py`), median per call:
+
+| workspace | fresh jail (before) | fresh jail (now: + cgroup) | warm jail | agent's first call (spare jail) |
+|---|---:|---:|---:|---:|
+| empty | 37 ms | 49 ms | 1.7 ms | |
+| 20 files | 42 ms | | 1.6 ms | 20 ms (`python3 -c`) |
+| 500 files, 5 MB | 70 ms | | 2.7 ms | |
+| 2,000 files, 10 MB | 135 ms | | 11 ms | |
+
+187 shell commands (`sh_diff.py`'s corpus) through one warm jail and through fresh ones: the same exit status,
+output, changed and deleted files, except 6 that show what a warm jail keeps between calls (real mtimes in `ls -l`,
+directories an earlier command made); 3.1 s instead of 10.1 s. `agentd_fake.py` (agentd on the GPU, real jail
+worker) gives the same RESUMEs with warm and fresh jails.
+
 ## Host CPU
 
 The engine's boot process stays frozen (state `T`, 0 CPU ticks) in every run; the host CPU that remains is the API
