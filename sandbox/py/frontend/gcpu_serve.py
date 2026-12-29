@@ -94,7 +94,7 @@ def boot_args(a):
             "--agentd", str(a.agents)] + spec + (["--agentd-gpu-only"] if a.gpu_only else []) + \
         (["--agentd-tok", a.agent_tok] if a.agents and a.agent_tok else []) + \
         (["--agentd-python", a.python] if a.python else []) + (["--agentd-py-cubin", a.py_cubin] if a.py_cubin else []) + \
-        shlex.split(a.boot_extra)
+        (["--kv-chunk", str(a.kv_chunk)] if a.kv_chunk > 0 else []) + shlex.split(a.boot_extra)
 
 
 def boot_engine(a, shm, log_dir, keep=False, timeout_s=1800):
@@ -770,6 +770,9 @@ def main(argv=None):
     ap.add_argument("--decode-buckets", default=None,
                     help="decode batch sizes with a graph each (default: 1, 2, 4, ... up to agents + API slots, at most 64)")
     ap.add_argument("--gpu-mem", type=float, default=0.80)
+    ap.add_argument("--kv-chunk", type=int, default=0, metavar="TOKENS",
+                    help="KV for each request this many tokens at a time, not its whole max_tokens at once: many more "
+                         "requests fit; a running request may wait (and continue) when the pool is short. 0: off")
     ap.add_argument("--adapter", default="auto", choices=["auto", "vllm", "vllm32"],
                     help="engine adapter: auto (vllm32 for every model with vLLM >= 0.32; on older vLLM vllm32 for "
                          "Qwen3.5/Qwen4 and vllm for the others)")

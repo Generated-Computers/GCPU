@@ -584,7 +584,13 @@ The HF adapter now uses the same mixed-step scheduler. Per-graph cost with HF's 
 - **At most 256 rows per step** (decode buckets up to 256; 1024 logits rows with drafts) and 256 requests in flight
   (`--slots`): the scheduler gives each slot and each row one of its 256 threads. The default buckets stop at 32; pass
   `--decode-buckets ...,128,256` for large batches.
-- **KV is reserved per turn** (history + `max_new`). Running requests are never preempted, only parked ones; a request that needs more than the whole KV is rejected.
+- **KV is reserved per turn** (history + `max_new`) by default, so a request that may write 8192 tokens holds 8192
+  tokens of KV from its start. `--kv-chunk N` (boot and `gcpu_serve`; `GCPU_KV_CHUNK`) gives KV N tokens at a time
+  instead: when the pool is short, an idle parked agent gives its KV up first, else the running request scheduled
+  last waits with its history and later continues from the prefix cache (same tokens: the sampling noise is keyed by
+  position). Qwen3-0.6B on B300, 64 requests of up to 2048 tokens in a small pool: 7,648 -> 12,589 tok/s, slowest
+  first token 3.5 s -> 13 ms. Not yet for recurrent-state models or tensor parallel. A request that needs more than
+  the whole KV is rejected.
 - **The prefix cache works at block granularity** (16 tokens; 64 for Qwen4 with `--kv-block 64`): a shared prefix that ends mid-block shares only its full blocks.
 - **Planned batching optimizes time to first token,** not ITL: ITL p99 is 11–12% higher than vLLM's on the agent workload, and burst throughput up to 1.4% lower.
 - **One KV-cache group with the `vllm` adapter.** Hybrid attention or Mamba models need several, so vLLM's hybrid KV manager is disabled there. Sliding-window layers then keep their full context, which is correct but uses more memory. The `vllm32` adapter does handle per-group block tables (Qwen4: 33 groups); its known limits are listed below.

@@ -129,6 +129,10 @@ def main(argv=None):
                          "shared system + tools prompt), the end of every new prompt, where the next turn of a "
                          "conversation resumes (GCPU_PROMPT_CACHE_TAIL=0: off), and every GCPU_PROMPT_CACHE_STRIDE "
                          "(16384) tokens of a prefill (0: off); 0 = no cache")
+    ap.add_argument("--kv-chunk", type=int, default=0, metavar="TOKENS",
+                    help="give requests KV this many tokens at a time instead of their whole turn (prompt + max_new); "
+                         "when the pool is short, a running request waits and later continues from the prefix cache. "
+                         "0 (default): the whole turn at admission. Not for recurrent-state models or tensor parallel")
     ap.add_argument("--tenant-isolation", action="store_true",
                     help="prefix cache per client lane: no cross-tenant prefix sharing (and no timing side channel on it)")
     ap.add_argument("--agentd", type=int, default=0, metavar="N",
@@ -165,6 +169,8 @@ def main(argv=None):
     reserve_resident_sms(a)
     if a.kv_block and a.adapter == "vllm32" and not os.environ.get("GCPU_KV_BLOCK"):
         os.environ["GCPU_KV_BLOCK"] = str(a.kv_block)    # read by the vllm32 adapter when it builds vLLM's config
+    if a.kv_chunk > 0:
+        os.environ["GCPU_KV_CHUNK"] = str(a.kv_chunk)  # read by the engine library when it builds the system
     if a.tenant_isolation:
         os.environ["GCPU_TENANT_ISOLATION"] = "1"     # read by the engine library when it builds the system
     cc_explicit = bool(a.cc_explicit or int(os.environ.get("GCPU_CC_EXPLICIT", "0")))

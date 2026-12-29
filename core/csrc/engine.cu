@@ -229,6 +229,8 @@ struct Dev {
     // runs exactly pf_size tokens. pf_pad 1: up to pf_rows rows of 1..pf_size tokens each, packed; the rest of the
     // graph's tokens go to its pf_rows padding rows (null blocks, at most pf_size tokens each)
     uint32_t pf_pad;
+    uint32_t kv_chunk;         // GCPU_KV_CHUNK (blocks; 0: off): KV a chunk at a time instead of the whole turn (see the
+                               // extension pass in sched_kernel); not with recurrent-state groups or tensor parallel yet
     uint32_t n_pf, pf_size[GCPU_MAX_GRAPHS], pf_rows[GCPU_MAX_GRAPHS], pf_graph[GCPU_MAX_GRAPHS];
     uint32_t n_pc, pc_size[GCPU_MAX_GRAPHS], pc_rows[GCPU_MAX_GRAPHS], pc_graph[GCPU_MAX_GRAPHS];
     cudaGraphConditionalHandle dr_h[MAX_DRAFT][GCPU_MAX_GRAPHS];   // replay j, draft bucket g
@@ -565,6 +567,21 @@ __device__ __forceinline__ uint64_t sched_key(const Slot &sl, uint64_t now) {
     uint64_t slack = 0xFFFFFFull;
     if (sl.deadline) slack = sl.deadline > now ? min((unsigned long long)((sl.deadline - now) >> 16), 0xFFFFFEull) : 0ull;   // 65.5 us units
     return ((uint64_t)(255u - min(sl.priority, 255u)) << 56) | (slack << 32) | sl.order;
+}
+
+// KV a step may write past a row's history: its last token and up to spec_k drafts
+__device__ __forceinline__ uint32_t step_room(const Dev *D) {
+    return 1u + min(max(D->spec_k, D->b.spec_k), (uint32_t)MAX_DRAFT);
+}
+// Blocks slot s needs for the rest of its turn (its history plus the tokens it may still generate), at most a sequence
+__device__ __forceinline__ uint32_t turn_blocks(const Dev *D, const Slot &sl) {
+    const uint32_t BS = D->b.block_size, rem = sl.max_new > sl.gen ? sl.max_new - sl.gen : 0u;
+    return min((sl.len + rem + step_room(D) - 1 + BS - 1) / BS, D->b.max_blocks_per_seq);
+}
+// With GCPU_KV_CHUNK: what slot s holds for now (its history, the next step and one chunk), at most its turn
+__device__ __forceinline__ uint32_t chunk_blocks(const Dev *D, const Slot &sl) {
+    const uint32_t BS = D->b.block_size;
+    return min(turn_blocks(D, sl), (sl.len + step_room(D) + BS - 1) / BS + D->kv_chunk);
 }
 
 // Prefill rows with GCPU_PREFILL_SRPT set (off by default): priority, then deadline, then a prefill already running,
@@ -1509,6 +1526,77 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     }
     const uint64_t t_ph2 = globaltimer();
 
+    // GCPU_KV_CHUNK: a running request gets KV a chunk at a time. One without room for its next step gets the next
+    // chunk, in scheduling order; when the pool is short, an idle parked agent gives its KV up first, else the running
+    // request scheduled last (it may be this one): its blocks stay cached and it waits with its history, then
+    // continues from the prefix cache where it was (the sampling noise is keyed by position, so the same tokens).
+    if (D->kv_chunk) {
+        __shared__ uint32_t s_xl[MAX_SLOTS], s_nx;
+        __shared__ int s_xok, s_xv, s_xrun;
+        const uint32_t room = step_room(D);
+        if (tid == 0) s_nx = 0;
+        __syncthreads();
+        for (uint32_t s = tid; s < NS; s += blockDim.x) {
+            const Slot &sl = D->slots[s];
+            if (sl.state == SLOT_RUN && sl.nblocks * BS < sl.len + room && sl.nblocks < turn_blocks(D, sl))
+                s_xl[atomicAdd(&s_nx, 1u)] = s;
+        }
+        __syncthreads();
+        if (tid == 0 && s_nx > 1) {                              // scheduling order (few: one chunk lasts many steps)
+            const uint64_t now = globaltimer();
+            for (uint32_t i = 1; i < s_nx; ++i) {
+                const uint32_t x = s_xl[i];
+                const uint64_t kx = sched_key(D->slots[x], now);
+                uint32_t k = i;
+                while (k > 0 && sched_key(D->slots[s_xl[k - 1]], now) > kx) { s_xl[k] = s_xl[k - 1]; --k; }
+                s_xl[k] = x;
+            }
+        }
+        __syncthreads();
+        for (uint32_t w = 0; w < s_nx; ++w) {
+            const uint32_t s = s_xl[w];
+            if (D->slots[s].state != SLOT_RUN) continue;         // preempted for an earlier one (read after a barrier)
+            const uint32_t want = chunk_blocks(D, D->slots[s]) - D->slots[s].nblocks;
+            for (;;) {
+                if (tid == 0) {
+                    s_xok = (uint64_t)want <= (uint64_t)S->kv_top + S->n_evictable;
+                    s_xv = -1;
+                    if (!s_xok) {
+                        uint64_t best = ~0ull;                   // an idle agent: lowest priority, least recently parked
+                        for (uint32_t v = 0; v < NS; ++v) {
+                            const Slot &o = D->slots[v];
+                            if (o.state != SLOT_PARKED || o.nblocks == 0) continue;
+                            const uint64_t key = ((uint64_t)min(o.priority, 255u) << 32) | o.park_order;
+                            if (key < best) { best = key; s_xv = (int)v; }
+                        }
+                        if (s_xv < 0) {                          // else the running request scheduled last
+                            const uint64_t now = globaltimer();
+                            uint64_t worst = 0;
+                            for (uint32_t v = 0; v < NS; ++v) {
+                                const Slot &o = D->slots[v];
+                                if (o.state != SLOT_RUN || o.nblocks == 0) continue;
+                                const uint64_t key = sched_key(o, now);
+                                if (s_xv < 0 || key > worst) { worst = key; s_xv = (int)v; }
+                            }
+                        }
+                    }
+                    s_xrun = s_xv >= 0 && D->slots[s_xv].state == SLOT_RUN;
+                }
+                __syncthreads();
+                if (s_xok || s_xv < 0) break;
+                release_blocks(D, S, (uint32_t)s_xv);
+                if (tid == 0) {
+                    if (s_xrun) D->slots[s_xv].state = SLOT_WAIT;  // back to the queue, its history kept
+                    stat_add(S, GCPU_STAT_PREEMPTIONS, 1);
+                }
+                __syncthreads();
+                if (s_xv == (int)s) break;                       // it was itself the one to wait
+            }
+            if (s_xok && D->slots[s].state == SLOT_RUN) alloc_blocks(D, S, s, want);
+            __syncthreads();
+        }
+    }
+
     // KV for waiting requests, in scheduling order. A fresh request (or one whose KV was preempted) first
     // looks its history up in the prefix cache. Strict order: when the first one cannot get its blocks, later
     // ones wait too (no starvation of large requests).
@@ -1548,7 +1636,8 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
             // emitted, but their KV and the side caches derived from it are written); at most max_blocks_per_seq
             const uint32_t slack = D->hybrid && D->n_ver ? min(D->spec_k, (uint32_t)MAX_DRAFT) : 0u;
             const uint32_t have = fresh ? hit : sl.nblocks,
-                           total = min((sl.len + sl.max_new - 1 + slack + BS - 1) / BS, MB);
+                           total = D->kv_chunk ? max(chunk_blocks(D, sl), have)   // GCPU_KV_CHUNK: one chunk for now
+                                               : min((sl.len + sl.max_new - 1 + slack + BS - 1) / BS, MB);
             const uint32_t need = total > have ? total - have : 0u;
             for (;;) {   // enough free + evictable blocks? (found blocks that are evictable now do not count)
                 if (tid == 0) s_cnt = 0;
@@ -3261,6 +3350,14 @@ extern "C" int gcpu_engine_create(const GcpuBoot *bp, const char *shm_name, void
     }
     { const char *ct = getenv("GCPU_PROMPT_CACHE_TAIL"); d.ck_tail = d.n_ck && !(ct && ct[0] == '0') ? 1u : 0u; }
     { const char *sp = getenv("GCPU_PREFILL_SRPT"); d.srpt = sp && *sp ? (uint32_t)atoi(sp) : 0u; }
+    {   // KV a chunk at a time (tokens); off for models with recurrent-state groups (a preempted request's state is not in
+        // its cached KV blocks) and for tensor parallel
+        const char *kc = getenv("GCPU_KV_CHUNK");
+        const uint32_t v = kc && *kc ? (uint32_t)atoi(kc) : 0u;
+        d.kv_chunk = v && !b.nfg && b.tp_size <= 1 ? (v + b.block_size - 1) / b.block_size : 0u;
+        if (v && !d.kv_chunk) fprintf(stderr, "gcpu: GCPU_KV_CHUNK ignored (recurrent-state model or tensor parallel)\n");
+        else if (d.kv_chunk) fprintf(stderr, "gcpu: KV in chunks of %u blocks\n", d.kv_chunk);
+    }
     { const char *sf = getenv("GCPU_SPEC_DEPTH"); d.spec_force = sf && *sf ? (uint32_t)atoi(sf) : 0u; }
     { const char *sr = getenv("GCPU_SPEC_REQ"); d.spec_req = sr && *sr ? (uint32_t)atoi(sr) : 1u; }
     { const char *sw = getenv("GCPU_SPEC_WINDOW"); d.spec_win = sw && *sw ? (float)atof(sw) : 16.0f; }
