@@ -118,8 +118,10 @@ single numbers are noisy; GCPU and vLLM ran one after the other:
   checks pass and the boot process stays frozen.
 - **Nothing is lost at small batches:** at 1 row the scheduler (28.6 us) and the sampler (10.1 us) take what they did
   with the 64-row build; the model step is the same graph.
-- **Per step at 256 rows:** scheduler 106 us, sampler 47 us (6.6 ms steps). The 256 prompts of a round arrive at once
-  and are prefilled in 64-row steps (first token after at most 394 ms).
+- **Per step at 256 rows:** scheduler 106 us, sampler 47 us (6.6 ms steps). The 256 prompts of a round arrive at once;
+  prefill graphs of 128 prompt rows (in the default list since; used when the decode buckets reach 128) take them in
+  fewer steps: Qwen3-8B 19 -> 17 prefill steps, slowest first token 191 -> 175 ms, +2.0% tok/s; Qwen3-0.6B 12 -> 8
+  steps, +0.6% (same tokens with batch-invariant kernels, 768/768).
 
 ### Sandbox (`bench/sandbox_scale_bench.py`, no model)
 

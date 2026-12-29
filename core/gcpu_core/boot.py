@@ -82,8 +82,9 @@ def main(argv=None):
     ap.add_argument("--prefill-sizes", default="1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192,16384",
                     help="vllm32: prefill graph sizes per row (rows of up to this many tokens; GCPU_PREFILL_PAD=0: "
                          "exactly, a prompt is split into these; with padding rows, sizes <= 1 + spec_k are skipped)")
-    ap.add_argument("--prefill-rows", default="1,2,4,8,16,32,64",
-                    help="vllm32: prompt rows of the prefill graphs (P rows x T tokens, P*T <= the largest size)")
+    ap.add_argument("--prefill-rows", default="1,2,4,8,16,32,64,128",
+                    help="vllm32: prompt rows of the prefill graphs (P rows x T tokens, P*T <= the largest size; "
+                         "only P <= the largest decode bucket: 128 needs buckets up to 128 or more)")
     ap.add_argument("--gpu-mem", type=float, default=0.85, help="vllm32: gpu_memory_utilization for the KV pool")
     ap.add_argument("--debug-steps", action="store_true",
                     help="debugging: the GPU loop stops after each iteration; this process relaunches it, syncs and logs "
