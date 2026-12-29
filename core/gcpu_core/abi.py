@@ -8,9 +8,11 @@ Agents: submit(..., park=True) keeps the request's KV on the GPU when its turn e
 the last record has TOK_FINAL | TOK_PARKED). resume(req_id, tool_tokens, max_new) appends tokens to its context
 and starts the next turn with a prefill of only those tokens. cancel(req_id) ends a request in any state.
 """
+import errno
 import fcntl
 import mmap
 import os
+import struct
 import threading
 import time
 
@@ -21,6 +23,7 @@ REQ_SUBMIT, REQ_CANCEL, REQ_RESUME = 1, 2, 3
 REQF_PARK = 1
 TOK_FINAL, TOK_EOS, TOK_LENGTH, TOK_CANCELLED, TOK_REJECTED, TOK_PARKED = 1, 2, 4, 8, 16, 32
 REJECT_BAD_RECORD, REJECT_TOO_LONG, REJECT_NO_CAPACITY, REJECT_NOT_PARKED, REJECT_DUPLICATE = 1, 2, 3, 4, 5
+REJECT_LANE_CLOSED = 6
 STATE_BOOTING, STATE_RUNNING, STATE_STOPPED = 0, 1, 2
 MAX_LANES, MAX_EOS, CLIENT_OFF = 64, 8, 0xFFFFFFFFFFFFFFFF
 REQ_HEADER_WORDS, REQ_CHECK_WORDS = 32, 24
@@ -39,7 +42,7 @@ GEOM = ("magic", "version", "req_cap", "req_rec_bytes", "tok_cap", "tok_rec_byte
 
 # GcpuCtrl byte offsets (checked against the C layout by tests/test_abi.py). Lane c: lane_in + 16c holds
 # (req_tail, tok_head), client-written; lane_out + 16c holds (req_head, tok_tail), GPU-written.
-OFF = dict({k: 4 * i for i, k in enumerate(GEOM)}, stop=64, lane_in=128, lane_out=128 + 16 * MAX_LANES,
+OFF = dict({k: 4 * i for i, k in enumerate(GEOM)}, stop=64, lane_locked=72, lane_in=128, lane_out=128 + 16 * MAX_LANES,
            heartbeat=128 + 32 * MAX_LANES, state=136 + 32 * MAX_LANES, stat=144 + 32 * MAX_LANES)
 CTRL_BYTES = OFF["stat"] + 8 * len(STATS)
 TOK_DTYPE = np.dtype([("seq", "<u8"), ("req_id", "<u8"), ("index", "<u4"), ("token", "<u4"), ("flags", "<u4"),
@@ -180,7 +183,7 @@ class Client(ClientAPI):
         g = {k: self.get32(k) for k in GEOM[2:]}
         self._lock = threading.Lock()
         with self._flock():
-            lane = claim_lane(self.u64, g["nlanes"])
+            lane = claim_lane(self.u64, g["nlanes"], fd=self.fd)
         if lane is None:
             raise RuntimeError(f"no free lane (all {g['nlanes']} in use; boot with more --lanes)")
         self.lane = lane
@@ -247,20 +250,74 @@ class Client(ClientAPI):
         self.u32[OFF["stop"] // 4] = 1
 
     def close(self):
-        self.u64[self._li + 1] = CLIENT_OFF
-        del self.tok, self.u32, self.u64
+        """Give the lane back. The engine cancels whatever this client left running or parked."""
+        with self._flock():
+            self.u64[self._li + 1] = CLIENT_OFF
+            _set_locked(self.u64, self.lane, False)
+        del self.tok, self.u32, self.u64            # (closing the file drops the lane's lock)
         self.mm.close()
         os.close(self.fd)
 
 
-def claim_lane(u64, nlanes):
+F_OFD_SETLK = getattr(fcntl, "F_OFD_SETLK", 37)   # Linux; Python's fcntl names it from 3.13 on
+
+
+def _lane_lock(fd, lane, take=True):
+    """Lock (or unlock) byte `lane` of the region file with an OFD lock: it belongs to this open file, not to the
+    process, so two clients in one process do not share it, and the kernel drops it when the file is closed or the
+    process dies. Returns False when another open file holds it."""
+    arg = struct.pack("=hh4xqqi4x", fcntl.F_WRLCK if take else fcntl.F_UNLCK, os.SEEK_SET, lane, 1, 0)
+    try:
+        fcntl.fcntl(fd, F_OFD_SETLK, arg)
+        return True
+    except OSError as e:
+        if e.errno in (errno.EAGAIN, errno.EACCES):
+            return False
+        raise
+
+
+def _set_locked(u64, lane, on):
+    k = OFF["lane_locked"] // 8
+    m = int(u64[k])
+    u64[k] = np.uint64((m | 1 << lane) if on else (m & ~(1 << lane) & 0xFFFFFFFFFFFFFFFF))
+
+
+def claim_lane(u64, nlanes, fd=None, wait_s=10.0):
     """Claim a free lane (call under the region's flock): one whose token head is OFF and whose request ring is
-    drained. The new owner's token head starts at the lane's current tail. Returns the lane or None."""
+    drained. The new owner's token head starts at the lane's current tail. Returns the lane or None.
+
+    With fd (the region file, opened by this client alone: it must hold no lane yet): first free the lanes of clients that died (their bit in lane_locked is set but
+    nobody holds their lock), then lock the claimed lane for as long as this file is open. Before taking the lane,
+    wait for two engine iterations: the engine cancels the requests a client left behind in the first iteration that
+    sees its lane free, and that iteration must run before the lane has a new owner whose ids could meet them."""
+    def at(c):
+        return (OFF["lane_in"] + 16 * c) // 8, (OFF["lane_out"] + 16 * c) // 8
+    if fd is not None:
+        locked = int(u64[OFF["lane_locked"] // 8])
+        for c in range(nlanes):
+            li, _ = at(c)
+            if locked >> c & 1 and int(u64[li + 1]) != CLIENT_OFF and _lane_lock(fd, c):
+                u64[li + 1] = CLIENT_OFF                    # its client died: the engine cancels its requests
+                _set_locked(u64, c, False)
+                _lane_lock(fd, c, False)
     for c in range(nlanes):
-        li, lo = (OFF["lane_in"] + 16 * c) // 8, (OFF["lane_out"] + 16 * c) // 8
-        if int(u64[li + 1]) == CLIENT_OFF and int(u64[li]) == int(u64[lo]):
-            u64[li + 1] = u64[lo + 1]
-            return c
+        li, lo = at(c)
+        if int(u64[li + 1]) != CLIENT_OFF or int(u64[li]) != int(u64[lo]):
+            continue
+        if fd is not None and not _lane_lock(fd, c):
+            continue
+        hb = OFF["heartbeat"] // 8
+        h0, t0 = int(u64[hb]), time.time()
+        while int(u64[hb]) < h0 + 2:
+            if time.time() - t0 > wait_s:
+                if fd is not None:
+                    _lane_lock(fd, c, False)
+                raise TimeoutError("engine loop is not running (heartbeat stopped)")
+            time.sleep(0.0002)
+        u64[li + 1] = u64[lo + 1]
+        if fd is not None:
+            _set_locked(u64, c, True)
+        return c
     return None
 
 

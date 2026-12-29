@@ -41,6 +41,8 @@ if [ $JAIL = 1 ]; then
   echo "== host jail: tmpfs limits, cleanup on errors"
   $PY sandbox/tests/test_jail_unit.py
 fi
+echo "== lane ownership: a dead client's lane is freed, live and unlocked lanes are not"
+$PY core/tests/test_lanes.py
 if [ -f core/gcpu_core/libgcpu_core.so ]; then
   echo "== engine ABI layout (C vs Python mirror)"
   $PY core/tests/test_abi.py

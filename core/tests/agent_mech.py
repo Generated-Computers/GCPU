@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -105,6 +106,59 @@ c.cancel(13)
 r = collect(c, [13])[13]
 check("cancel_running", r[-1][3] & abi.TOK_CANCELLED, tokens_before_cancel=len(r) - 1)
 time.sleep(0.05)
+# a client that leaves (close() or death) leaves nothing behind, and the next client of its lane starts clean: the
+# engine cancels a lane's requests in the first iteration that sees the lane free (with the boot process frozen)
+c2 = abi.Client(shm)
+c2.submit(21, prompt(30, 21), 4, park=True)
+c2.submit(22, prompt(300, 22), 2000)
+collect(c2, [21])
+time.sleep(0.05)                                                   # 22 is decoding
+st0 = c.stats()
+c2.close()
+time.sleep(0.05)
+st = c.stats()
+check("close_cancels_left_requests", st0["parked"] == 1 and st0["active"] == 1 and st["parked"] == 0 and
+      st["active"] == 0 and st["cancelled"] - st0["cancelled"] == 2, before=(st0["parked"], st0["active"]),
+      after=(st["parked"], st["active"]), cancelled=st["cancelled"] - st0["cancelled"])
+c3 = abi.Client(shm)
+c3.submit(22, prompt(10, 23), 3)                                   # the last client's ids are free again
+c3.resume(21, prompt(5, 24), 3)                                    # and its parked request is gone
+res = collect(c3, [21, 22])
+check("new_owner_starts_clean", c3.lane == c2.lane and len(res[22]) == 3 and not res[22][-1][3] & abi.TOK_REJECTED
+      and res[21][-1][3] & abi.TOK_REJECTED and res[21][-1][2] == abi.REJECT_NOT_PARKED,
+      lane=(c2.lane, c3.lane), rec22=res[22][-1][1:], rec21=res[21][-1][1:])
+c3.close()
+CHILD = """
+import sys, time
+sys.path.insert(0, sys.argv[2])
+from gcpu_core import abi
+c = abi.Client(sys.argv[1])
+c.submit(31, [1000 + i for i in range(30)], 4, park=True)
+c.submit(32, [3000 + i for i in range(300)], 2000)
+while not any(r == 31 and f & abi.TOK_FINAL for r, _, _, f in c.poll()):
+    time.sleep(0.0005)
+time.sleep(0.05)
+print(c.lane, flush=True)
+time.sleep(600)
+"""
+kid = subprocess.Popen([sys.executable, "-c", CHILD, shm, ROOT], stdout=subprocess.PIPE, text=True,
+                       env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
+dead_lane = int(kid.stdout.readline())
+st0 = c.stats()
+os.kill(kid.pid, signal.SIGKILL); kid.wait()
+probe, t0 = os.open("/dev/shm/" + shm, os.O_RDWR), time.time()   # its lock goes with its mapping (some ms)
+while not abi._lane_lock(probe, dead_lane) and time.time() - t0 < 5:
+    time.sleep(0.001)
+os.close(probe)
+time.sleep(0.05)
+st1 = c.stats()                                                    # dead, but nobody has looked yet
+c4 = abi.Client(shm)                                               # connecting frees the dead client's lane
+time.sleep(0.05)
+st = c.stats()
+check("dead_client_lane_freed", st0["parked"] == 1 and st1["parked"] == 1 and st["parked"] == 0 and st["active"] == 0,
+      parked=(st0["parked"], st1["parked"], st["parked"]), active=(st0["active"], st["active"]),
+      cancelled=st["cancelled"] - st1["cancelled"], lanes=(dead_lane, c4.lane))
+c4.close()
 st = c.stats()
 check("no_kv_leak", st["kv_free_blocks"] + st["kv_cached_blocks"] == nb - 1 and st["parked"] == 0 and st["active"] == 0,
       free=st["kv_free_blocks"], cached=st["kv_cached_blocks"], total=nb - 1)

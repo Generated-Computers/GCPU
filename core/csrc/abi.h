@@ -45,6 +45,7 @@ enum {
     GCPU_REJECT_BAD_RECORD = 1, GCPU_REJECT_TOO_LONG = 2, GCPU_REJECT_NO_CAPACITY = 3,
     GCPU_REJECT_NOT_PARKED = 4,   /* RESUME for a request that is not parked */
     GCPU_REJECT_DUPLICATE = 5,    /* SUBMIT with the id of a live request */
+    GCPU_REJECT_LANE_CLOSED = 6,  /* SUBMIT/RESUME left in the ring of a lane whose client has gone */
 };
 enum { GCPU_STATE_BOOTING = 0, GCPU_STATE_RUNNING = 1, GCPU_STATE_STOPPED = 2 };
 /* Graph kinds. DECODE(size B): B rows of one token each. MIXED(size T, rows R): up to T tokens packed varlen into
@@ -111,7 +112,11 @@ typedef struct {
     uint32_t max_prompt, vocab, max_model_len, nslots;
     uint32_t block_size, nblocks, prefix_cache, nlanes;
     /* client-written */
-    uint32_t stop, pad1[15];
+    uint32_t stop, pad1;
+    uint64_t lane_locked;      /* bit c: lane c's client holds an OFD lock on byte c of the region file, so a client
+                                  that finds the lock free knows it died and frees the lane (gcpu_core.abi.claim_lane).
+                                  Clients that do not lock (agentd, gcpu-rdma) leave their bit 0. The engine ignores it. */
+    uint32_t pad1b[12];
     GcpuLaneIn lane_in[GCPU_MAX_CLIENTS];
     /* GPU-written */
     GcpuLaneOut lane_out[GCPU_MAX_CLIENTS];

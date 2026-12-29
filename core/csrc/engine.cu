@@ -104,6 +104,7 @@ struct State {
     uint32_t op, graph, nrows, ntok, rr, last_was_mixed, kv_top, admit_counter, park_counter;
     uint32_t lru_head, lru_tail, n_evictable, ht_live, ht_tombs;
     uint32_t lane_rr;             // lane the next admission round starts from (round-robin)
+    uint64_t lane_off_seen;       // bit c: lane c had no client (tok_head OFF) at the last iteration
     uint64_t iters, plan_seq;    // plan_seq: tensor-parallel plans published
     uint64_t step_id;            // model steps launched
     uint32_t dbi, dk_run;        // EAGLE: draft bucket of the step in flight, draft replays it runs
@@ -1379,6 +1380,12 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
         s_lfull[c] = used + D->lane_reserve > D->b.tok_cap;
         s_lskip[c] = s_lfull[c];
     }
+    __shared__ uint32_t s_loffw[2];                            // lanes without a client (two warps' ballots)
+    if (tid >= 128 + GCPU_MAX_CLIENTS && tid < 128 + 2 * GCPU_MAX_CLIENTS) {   // warps 6-7, whole warps
+        const uint32_t c = tid - 128 - GCPU_MAX_CLIENTS;
+        const uint32_t b = __ballot_sync(0xFFFFFFFFu, c < NL && lane_rd == GCPU_CLIENT_OFF);
+        if ((c & 31) == 0) s_loffw[c >> 5] = b;
+    }
     if (tid < NL) s_rhead[tid] = S->req_head[tid];
     if (tid == 127) s_stop0 = (uint32_t)lane_rd;
     __syncthreads();
@@ -1387,8 +1394,25 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
     __shared__ unsigned long long s_rid;
     __shared__ const volatile uint32_t *s_rec;
     __shared__ uint32_t s_ncan;                                // a CANCEL record marked a slot this iteration
-    if (tid == 0) { s_taken = 0; s_ncan = 0; }
+    __shared__ unsigned long long s_loff, s_gone;              // lanes without a client; of them, newly so
+    if (tid == 0) {
+        s_taken = 0; s_ncan = 0;
+        s_loff = (unsigned long long)s_loffw[0] | ((unsigned long long)s_loffw[1] << 32);
+        s_gone = s_loff & ~S->lane_off_seen;
+        S->lane_off_seen = s_loff;
+    }
     const bool any_rec = __syncthreads_or(tid < NL && !s_lskip[tid] && s_rhead[tid] < s_rtail[tid]);
+    // A client that left (closed its lane, or died and a new client freed its lane) leaves its requests behind:
+    // running ones would decode for nobody, parked ones would hold a slot until the engine stops, and the next
+    // client of the lane would meet them (its ids are per lane: DUPLICATE, or a RESUME of someone else's
+    // conversation). The iteration that first sees the lane free cancels them all. A client claims a free lane only
+    // after two iterations (gcpu_core.abi.claim_lane), so this iteration always runs in between.
+    if (s_gone) {                                              // (block-uniform)
+        for (uint32_t s = tid; s < NS; s += blockDim.x) {
+            Slot &sl = D->slots[s];
+            if (sl.state != SLOT_FREE && (((s_gone >> sl.owner) | (s_gone >> sl.lane)) & 1ull)) { sl.cancel = 1; s_ncan = 1; }
+        }
+    }
     for (int k = 0; any_rec && k < ADMIT_PER_ITER + GCPU_MAX_CLIENTS; ++k) {   // bounded: everything that has arrived packs
         if (tid == 0) {                                              // into one step
             s_have = 0; s_sum = 0; s_n = 0; s_free = NONE32; s_match = NONE32; s_badtok = 0;
@@ -1442,6 +1466,9 @@ __global__ void __launch_bounds__(SCHED_THREADS) sched_kernel(const Dev *__restr
                                    ((type == GCPU_REQ_SUBMIT && n >= 1) || type == GCPU_REQ_RESUME ||
                                     (type == GCPU_REQ_CANCEL && n == 0));
                 if (!valid) reject = GCPU_REJECT_BAD_RECORD;
+                else if (type != GCPU_REQ_CANCEL && ((s_loff >> lane) & 1ull) &&   // left behind by a client that
+                         ld_relaxed_sys(&ctrl->lane_in[lane].tok_head) == GCPU_CLIENT_OFF)   // closed (re-read after
+                    reject = GCPU_REJECT_LANE_CLOSED;                                    // the record's fence)
                 else if (type == GCPU_REQ_CANCEL) {
                     if (s_match != NONE32) { D->slots[s_match].cancel = 1; s_ncan = 1; }
                 } else {
@@ -3751,5 +3778,6 @@ extern "C" int gcpu_ctrl_offsets(uint32_t *o) {   // for the Python mirror test
     o[0] = offsetof(GcpuCtrl, lane_in); o[1] = offsetof(GcpuCtrl, lane_out); o[2] = offsetof(GcpuCtrl, stop);
     o[3] = offsetof(GcpuCtrl, nlanes); o[4] = sizeof(GcpuCtrl); o[5] = offsetof(GcpuCtrl, heartbeat);
     o[6] = offsetof(GcpuCtrl, state); o[7] = offsetof(GcpuCtrl, stat); o[8] = offsetof(GcpuCtrl, nblocks);
-    return 9;
+    o[9] = offsetof(GcpuCtrl, lane_locked);
+    return 10;
 }

@@ -103,6 +103,8 @@ This covers steps 1–5 of [../SIMPLIFY_PLAN.md](../SIMPLIFY_PLAN.md).
   - A client needs no locks or atomics. One-sided RDMA could not provide them across clients anyway.
   - **Backpressure is per lane.** A lane whose token ring is nearly full stops running and admitting its own requests; other lanes are unaffected. Before step 4, one slow client held back everyone.
   - The GPU takes records **round-robin over lanes**, so a burst on one lane cannot starve the others. A request's tokens go to the lane that sent its latest SUBMIT or RESUME.
+  - **A client that leaves leaves nothing behind.** The first GPU iteration that sees a lane free cancels the requests still on it, running or parked, and rejects records left in its ring (`LANE_CLOSED`). Before, parked agents kept their slots until the engine stopped, and the lane's next client met them: its ids are per lane, so it got `DUPLICATE`, or a RESUME continued the old client's conversation. A new `abi.Client` takes a lane only after two iterations, so that one always runs in between (`gcpu-rdma` does not wait yet: untested here, no RDMA NIC).
+  - **A local client that dies** (SIGKILL, crash) is noticed by the next client that connects. Each `abi.Client` holds an OFD lock on its lane's byte of the region file. The kernel drops the lock with the dead process's mapping, a few ms after it exits. Lanes whose bit in `lane_locked` is set but whose lock is free are freed, and the engine cancels their requests. agentd and `gcpu-rdma` do not lock, so their lanes are never taken for dead.
 - **Records that land late or out of order.** Every record carries its ring index (lap tag) and a checksum.
   - A record whose tail is visible but whose bytes are not complete is **waited for**, up to `--record-wait-us` (default 2 ms), and only then rejected as `BAD_RECORD`.
   - This matters because neither RDMA nor PCIe orders the bytes for the GPU. On the client side, a token record is used only if its own lap tag and checksum match.
@@ -501,8 +503,9 @@ The planner trades up to 1.4% of burst throughput for a 20–36% lower median ti
 - vLLM alone, batch 1: re-prefilling 32 decoded tokens reproduces the decoded continuation 6/6, so decode-computed KV is not the issue.
 - An agent's resume is by nature a continuation chunk of its history, so bf16 near-ties can flip. In fp32 there are no such near-ties, and every turn matches.
 
-**Mechanism tests** (`tests/agent_mech.py`, engine frozen): **15/15 pass.**
+**Mechanism tests** (`tests/agent_mech.py`, engine frozen): **18/18 pass** (B300, Qwen3-0.6B).
 - **API:** RESUME of a request that isn't parked is rejected (NOT_PARKED); a duplicate live id is rejected (DUPLICATE); a context overflow is rejected (TOO_LONG) and the request stays parked and resumes normally after; cancel works on a parked and on a running request; no KV block leaks.
+- **Clients that leave:** a client that closes with a parked and a running request leaves neither; the lane's next client reuses its ids and cannot resume its parked request; a client killed with SIGKILL holds its requests until the next client connects, which frees them.
 - **Ordering:** a priority-1 request gets the first token among 10 despite 8 long prompts ahead of it; a normal one waits behind the backlog; EDF serves the earliest deadline first.
 - **Preemption:** with KV for about 3 agents, 5 parked agents trigger preemptions, and the preempted agents produce exactly the tokens they produce with ample KV (fp32).
 
@@ -622,7 +625,7 @@ The HF adapter now uses the same mixed-step scheduler. Per-graph cost with HF's 
   - a per-start secret (file mode 0600) gates the handshake, which listens on 127.0.0.1 unless `--listen` says otherwise;
   - the NIC confines each client to its own lane's memory;
   - RoCE traffic is not encrypted.
-- **Lanes:** at most 64 clients per engine, one lane each. A lane is freed when its client disconnects (shared memory: `close()`; RDMA: by `gcpu-rdma`). While `gcpu-rdma` is stopped, a disconnected client's lane stays taken; other lanes are unaffected. A SUBMIT that finds no free slot waits in order within its own lane.
+- **Lanes:** at most 64 clients per engine, one lane each. A lane is freed when its client disconnects (shared memory: `close()`, or the next client's connect after a crash; RDMA: by `gcpu-rdma`). While `gcpu-rdma` is stopped, a disconnected client's lane stays taken; other lanes are unaffected. A dead local client's lane stays taken until another client connects. A SUBMIT that finds no free slot waits in order within its own lane.
 - **Boot time:** the first boot of a model includes torch.compile, ~10–20 s. Later boots use the compile cache.
 
 ## Run it
